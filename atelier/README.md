@@ -13,6 +13,12 @@ Em **Contas locais**, abra uma conta de aluno para desativar, reativar, redefini
 
 Para compatibilidade no Brave, prefira MP4 com vídeo H.264 e áudio AAC ou WebM. A duração pode ser preenchida manualmente ou calculada no envio. A pasta de dados padrão é `dados`, configurável com `ATELIER_DATA`.
 
+## Recuperar a senha de administrador
+
+Abra `Gerenciar-Admin.cmd` na pasta `atelier`. O menu mostra qual acervo foi aberto e os nomes de seus administradores. Escolha **2** para redefinir uma senha ou **3** para criar outro administrador. A senha é digitada duas vezes, sem aparecer no terminal. A redefinição mantém os cursos e os dados de estudo e invalida as sessões e conexões MCP anteriores da conta.
+
+Para uma cópia de teste, abra o menu no mesmo terminal em que você configurou `ATELIER_DATA`, ou passe a pasta explicitamente, por exemplo `.\Gerenciar-Admin.cmd --dados .\dados-teste`. O utilitário exige acesso local ao arquivo do banco. Para um ambiente hospedado, defina um processo de recuperação com verificação da identidade do administrador.
+
 ## IA local
 
 - **Assistente:** instale o Ollama, mantenha o serviço em loopback e baixe `qwen2.5:0.5b` com `ollama pull qwen2.5:0.5b`. Use `ATELIER_OLLAMA_MODEL` se preferir outro modelo local. Após baixar, pode consultar suas aulas sem internet. Configure `OLLAMA_NO_CLOUD=1` antes de iniciar o serviço para desativar recursos remotos.
