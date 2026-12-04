@@ -3,11 +3,19 @@
 <title>Ateliê · Biblioteca de desenho</title><script src="{{ url_for('static', filename='theme.js') }}"></script><link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 <script defer src="{{ url_for('static', filename='study.js') }}"></script></head>
 {% macro csrf() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
+{% macro file_picker(name, label, accept='', multiple=false, preview='') %}
+<label class="drop-field" data-drop-field>{{ label }}
+<input type="file" name="{{ name }}" {% if accept %}accept="{{ accept }}"{% endif %} {% if multiple %}multiple{% endif %} {% if preview %}data-cover="{{ preview }}"{% endif %}>
+<span class="drop-hint" aria-live="polite">Escolha {{ 'os arquivos ou arraste até aqui' if multiple else 'um arquivo ou arraste até aqui' }}.</span></label>
+<details class="path-picker"><summary>Usar caminho no PC</summary>
+<label>{{ 'Um caminho completo por linha' if multiple else 'Caminho completo do arquivo' }}
+{% if multiple %}<textarea name="{{ name }}_path" rows="2"></textarea>{% else %}<input name="{{ name }}_path">{% endif %}</label></details>
+{% endmacro %}
 {% macro formation_fields(item) %}
 <label>Nome da formação<input name="title" required value="{{ item.title|default('') }}"></label>
-<label>Capa horizontal para desktop<input type="file" name="formation_cover" accept="image/jpeg,image/png,image/webp"></label>
+{{ file_picker('formation_cover','Capa horizontal para desktop','image/jpeg,image/png,image/webp') }}
 <p class="field-help"><strong>1080 × 607 px</strong> para a capa horizontal da formação.</p>
-<label>Capa vertical para celular (opcional)<input type="file" name="formation_mobile" accept="image/jpeg,image/png,image/webp"></label>
+{{ file_picker('formation_mobile','Capa vertical para celular (opcional)','image/jpeg,image/png,image/webp') }}
 <p class="field-help"><strong>607 × 1080 px</strong> para a capa vertical. Se enviar só uma imagem, ela será recortada ao centro para o outro formato.</p>
 <label>Descrição da capa<input name="cover_alt" value="{{ item.cover_alt|default('') }}"></label>
 {% if item.cover|default('') %}<label class="check"><input type="checkbox" name="remove_cover">Remover capa desktop</label>{% endif %}
@@ -18,12 +26,13 @@
 <label>Ordem de {{ item.title }}<input name="position" type="number" min="0" required value="{{ item.position }}"></label><button name="action" value="order">Salvar ordem</button></form>
 {% endmacro %}
 {% macro course_fields(item, trails) %}
-<label>Trilha<select name="trail_id"><option value="">Usar nome de trilha abaixo</option>{% for trail in trails %}<option value="{{ trail.id }}" {% if item.trail_id|default(0) == trail.id or request.form.get('trail_id') == trail.id|string %}selected{% endif %}>{{ trail.formation_title }} / {{ trail.title }}</option>{% endfor %}</select></label>
+{% set chosen_trail = item.trail_id|default(request.form.get('trail_id') or request.args.get('trilha') or '') %}
+<label>Trilha<select name="trail_id"><option value="">Usar nome de trilha abaixo</option>{% for trail in trails %}<option value="{{ trail.id }}" {% if chosen_trail|string == trail.id|string %}selected{% endif %}>{{ trail.formation_title }} / {{ trail.title }}</option>{% endfor %}</select></label>
 <label>Nova trilha na formação padrão<input name="trail" value="{{ item.trail|default(request.form.get('trail','')) }}"></label>
-<label>Capa vertical do curso<input type="file" name="cover" accept="image/jpeg,image/png,image/webp" data-cover="vertical"></label>
+{{ file_picker('cover','Capa vertical do curso','image/jpeg,image/png,image/webp',preview='vertical') }}
 <p class="field-help"><strong>607 × 1080 px</strong> para o carrossel. Aceita JPEG, PNG e WebP.</p>
 <img class="cover-preview" data-cover-preview="vertical" alt="Prévia vertical" {% if item.cover|default('') or item.horizontal_cover|default('') %}src="{{ url_for('file',kind='capa',identifier=item.id) }}"{% else %}hidden{% endif %}>
-<label>Capa horizontal do curso<input type="file" name="horizontal_cover" accept="image/jpeg,image/png,image/webp" data-cover="horizontal"></label>
+{{ file_picker('horizontal_cover','Capa horizontal do curso','image/jpeg,image/png,image/webp',preview='horizontal') }}
 <p class="field-help"><strong>1080 × 607 px</strong> para a apresentação do curso. Se enviar só uma capa, ela será usada nos dois formatos, com recorte conforme o enquadramento.</p>
 <img class="cover-preview horizontal" data-cover-preview="horizontal" alt="Prévia horizontal" {% if item.cover|default('') or item.horizontal_cover|default('') %}src="{{ url_for('file',kind='capa-horizontal',identifier=item.id) }}"{% else %}hidden{% endif %}>
 <label>Descrição da imagem<input name="cover_alt" value="{{ item.cover_alt|default('') }}"></label>
@@ -40,10 +49,10 @@
 <label>Nome do novo módulo<input name="section" value="{{ item.section|default('') }}"></label>
 <label>Título da aula<input name="title" required value="{{ item.title|default('') }}"></label>
 <label>Descrição da aula<textarea name="description" rows="2">{{ item.description|default('') }}</textarea></label>
-<label>{{ 'Substituir vídeo' if item.video|default('') else 'Enviar vídeo' }}<input type="file" name="video" accept="video/*"></label>
+{{ file_picker('video','Substituir vídeo' if item.video|default('') else 'Enviar vídeo','video/*') }}
 <label>Duração em minutos<input type="number" name="duration" min="0" step=".01" value="{{ (item.duration|default(0)/60)|round(2) }}"></label>
-<label>Materiais da aula<input type="file" name="assets" multiple></label>
-<label>Arquivo de transcrição<input type="file" name="subtitle" accept=".srt,.vtt,.txt"></label>
+{{ file_picker('assets','Materiais da aula',multiple=true) }}
+{{ file_picker('subtitle','Arquivo de transcrição','.srt,.vtt,.txt') }}
 <p class="field-help">Use TXT para texto corrido ou SRT/VTT para trechos com tempo. O arquivo enviado substitui o texto abaixo.</p>
 <label>Transcrição (ou cole o texto aqui)<textarea name="transcript">{{ item.transcript|default('') }}</textarea></label>
 <label>Prompt ou código<textarea name="prompt">{{ item.prompt|default('') }}</textarea></label>
@@ -84,27 +93,28 @@
 <div class="headline"><div><h1>{{ {'favoritos':'Favoritos', 'historico':'Histórico', 'anotacoes':'Anotações'}.get(mode,'Biblioteca') }}</h1><p>Seus cursos e materiais de desenho.</p></div>
 {% if g.user.role == 'root' %}<a class="primary button" href="/admin">Adicionar curso</a>{% endif %}</div>
 {% endif %}
-<form class="search"><input type="hidden" name="ver" value="{{ mode }}"><input aria-label="Buscar aulas" name="q" placeholder="Buscar aulas por título ou curso" value="{{ term }}"><button>Buscar</button></form>
+{% if trail_page %}<p><a href="{{ url_for('home',formacao=trail_page.formation) }}">← Voltar à formação</a></p><div class="headline"><h1>{{ trail_page.title }}</h1>{% if g.user.role == 'root' %}<a class="button primary" href="{{ url_for('admin',trilha=trail_page.id,_anchor='criar-curso') }}">Adicionar curso à trilha</a>{% endif %}</div>{% endif %}
+<form class="search" action="{{ url_for('home') }}"><input type="hidden" name="ver" value="{{ mode }}"><input id="library-search" aria-label="Buscar aulas" name="q" placeholder="Buscar aulas por título ou curso (Ctrl+K)" value="{{ term }}"><button>Buscar</button></form>
 {% if mode or term %}
 <section class="card"><ul class="entries">{% for item in rows %}<li><a href="{{ url_for('lesson', identifier=item.id) }}">{{ item.title }} <small>{{ item.course }}</small></a>{% if mode == 'anotacoes' %}<p class="note-excerpt">{{ item.note|truncate(240) }}</p>{% endif %}</li>{% else %}<li>Nenhuma aula encontrada.</li>{% endfor %}</ul></section>
 {% else %}
-{% if last %}<section class="resume"><div><small>CONTINUE ASSISTINDO</small><h2>{{ last.title }}</h2><p>{{ last.course }}</p></div><a class="button primary" href="{{ url_for('lesson', identifier=last.id) }}">Retomar aula</a></section>{% endif %}
+{% if last and not trail_page %}<section class="resume"><div><small>CONTINUE ASSISTINDO</small><h2>{{ last.title }}</h2><p>{{ last.course }}</p></div><a class="button primary" href="{{ url_for('lesson', identifier=last.id) }}">Retomar aula</a></section>{% endif %}
 {% set grouped = courses|trails %}
-{% if grouped %}<section class="trail-index" aria-label="Trilhas">
+{% if listed_trails and not trail_page %}<section class="trail-index" aria-label="Trilhas">
 <h2>Trilhas</h2><div class="trail-strip">
-{% for trail, items in grouped %}<a class="trail-card" href="#grupo-{{ trail[0] }}" data-open-trail>
-{% if items[0].trail_cover %}<img src="{{ url_for('file',kind='trilha',identifier=trail[0]) }}" alt="" loading="lazy">{% endif %}
-<span>{{ trail[1] }}</span></a>{% endfor %}
+{% for item in listed_trails %}<a class="trail-card" href="{{ url_for('home',trail_id=item.id) }}">
+{% if item.cover %}<img src="{{ url_for('file',kind='trilha',identifier=item.id) }}" alt="" loading="lazy">{% endif %}
+<span>{{ item.title }}</span></a>{% endfor %}
 </div></section>{% endif %}
 {% for trail, items in grouped %}
 <details class="trail" id="grupo-{{ trail[0] }}" open>
 <summary><h2>{{ trail[1] }}</h2></summary>
-<div class="trail-controls" data-trail-controls hidden>
-<button type="button" data-scroll="-1" aria-label="Cursos anteriores em {{ trail[1] }}">←</button>
-<button type="button" data-scroll="1" aria-label="Mais cursos em {{ trail[1] }}">→</button>
-<button type="button" data-expand aria-expanded="false" aria-controls="trail-{{ trail[0] }}">Ver todos</button>
-</div>
-<div class="course-strip" id="trail-{{ trail[0] }}">
+{% if not trail_page %}<div class="trail-controls" data-trail-controls>
+<button type="button" data-scroll="-1" aria-label="Cursos anteriores em {{ trail[1] }}" hidden>←</button>
+<button type="button" data-scroll="1" aria-label="Mais cursos em {{ trail[1] }}" hidden>→</button>
+<a class="button" href="{{ url_for('home',trail_id=trail[0]) }}">Ver todos</a>
+</div>{% endif %}
+<div class="course-strip{% if trail_page %} expanded{% endif %}" id="trail-{{ trail[0] }}">
 {% for item in items %}
 <a class="course-card" href="{{ url_for('course', identifier=item.id) }}">
 {% if item.cover or item.horizontal_cover %}<img class="cover" loading="lazy" src="{{ url_for('file',kind='capa',identifier=item.id) }}" alt="{{ item.cover_alt }}">{% else %}<span class="course-icon" aria-hidden="true">✎</span>{% endif %}
@@ -187,15 +197,19 @@
 <section class="card"><h2>Formações e trilhas</h2>
 <details><summary>Nova formação</summary><form class="stack" method="post" enctype="multipart/form-data">{{ csrf() }}{{ formation_fields({}) }}<button name="action" value="formation">Criar formação</button></form></details>
 {% for item in formations %}<details><summary>Editar formação · {{ item.title }}</summary><form class="stack" method="post" enctype="multipart/form-data">{{ csrf() }}<input type="hidden" name="id" value="{{ item.id }}">{{ formation_fields(item) }}<div class="actions"><button name="action" value="edit_formation">Salvar formação</button><a class="button" href="{{ url_for('home',formacao=item.id) }}">Ver formação como aluno</a></div></form></details>{% endfor %}
-<form class="actions" method="post">{{ csrf() }}<label>Formação<select name="formation">{% for item in formations %}<option value="{{ item.id }}">{{ item.title }}</option>{% endfor %}</select></label><label>Nova trilha<input name="title" required></label><button name="action" value="trail">Criar trilha</button></form>
-{% for item in trails %}<details><summary>{{ item.formation_title }} · {{ item.title }}</summary>
+<details open><summary>Nova trilha</summary><form class="stack" method="post" enctype="multipart/form-data">{{ csrf() }}<label>Formação<select name="formation">{% for item in formations %}<option value="{{ item.id }}">{{ item.title }}</option>{% endfor %}</select></label><label>Nome da trilha<input name="title" required></label>
+{{ file_picker('trail_cover','Capa da trilha · 1080 × 607 px','image/jpeg,image/png,image/webp') }}<button name="action" value="trail">Criar trilha</button></form></details>
+{% for item in trails %}<details><summary>Editar trilha · {{ item.formation_title }} / {{ item.title }}</summary>
 <form class="stack" method="post" enctype="multipart/form-data">{{ csrf() }}<input type="hidden" name="id" value="{{ item.id }}">
 <label>Nome da trilha<input name="title" value="{{ item.title }}" required></label>
-<label>Capa da trilha (1080 × 607 px)<input type="file" name="trail_cover" accept="image/jpeg,image/png,image/webp"></label>
+{{ file_picker('trail_cover','Capa da trilha · 1080 × 607 px','image/jpeg,image/png,image/webp') }}
 {% if item.cover %}<label class="check"><input type="checkbox" name="remove_cover">Remover capa da trilha</label>{% endif %}
-<button name="action" value="edit_trail">Salvar trilha</button></form>{{ order('trails',item) }}</details>{% endfor %}</section>
+<button name="action" value="edit_trail">Salvar trilha</button></form>
+<a class="button" href="{{ url_for('admin',trilha=item.id,_anchor='criar-curso') }}">Adicionar curso à trilha</a>
+<a class="button" href="{{ url_for('home',trail_id=item.id) }}">Ver trilha</a>
+{{ order('trails',item) }}</details>{% endfor %}</section>
 <div class="grid admin">
-<section class="card"><h2>Criar ou importar curso</h2><form method="post" enctype="multipart/form-data" class="stack">{{ csrf() }}
+<section class="card" id="criar-curso"><h2>Criar ou importar curso</h2><form method="post" enctype="multipart/form-data" class="stack">{{ csrf() }}
 <label>Título<input name="title" required value="{{ request.form.get('title','') if preview else '' }}"></label>
 {{ course_fields({},trails) }}
 <label>Descrição<textarea name="description">{{ request.form.get('description','') if preview else '' }}</textarea></label>

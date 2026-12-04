@@ -2,20 +2,52 @@ const status = document.querySelector('#feedback');
 for (const trail of document.querySelectorAll('.trail')) {
   const controls = trail.querySelector('[data-trail-controls]');
   const strip = trail.querySelector('.course-strip');
-  const expand = controls.querySelector('[data-expand]');
+  if (!controls || !strip) continue;
   const arrows = controls.querySelectorAll('[data-scroll]');
-  controls.hidden = false;
   for (const arrow of arrows) {
+    arrow.hidden = false;
     arrow.addEventListener('click', () => strip.scrollBy({
       left: Number(arrow.dataset.scroll) * strip.clientWidth * 0.85,
       behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
     }));
   }
-  expand.addEventListener('click', () => {
-    const expanded = strip.classList.toggle('expanded');
-    expand.setAttribute('aria-expanded', expanded);
-    expand.textContent = expanded ? 'Mostrar carrossel' : 'Ver todos';
-    for (const arrow of arrows) arrow.hidden = expanded;
+}
+const searchBox = document.querySelector('#library-search');
+if (searchBox && new URLSearchParams(location.search).has('buscar')) searchBox.focus();
+if (document.querySelector('.top')) {
+  document.addEventListener('keydown', event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      if (searchBox) searchBox.focus();
+      else location.assign('/?buscar=1');
+    }
+  });
+}
+for (const zone of document.querySelectorAll('[data-drop-field]')) {
+  const input = zone.querySelector('input[type=file]');
+  const hint = zone.querySelector('.drop-hint');
+  const defaultText = hint.textContent;
+  input.addEventListener('change', () => {
+    hint.textContent = Array.from(input.files).map(file => file.name).join(', ') || defaultText;
+  });
+  zone.addEventListener('dragover', event => {
+    if (!event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    zone.classList.add('dragging');
+    event.dataTransfer.dropEffect = 'copy';
+  });
+  zone.addEventListener('dragleave', event => {
+    if (!zone.contains(event.relatedTarget)) zone.classList.remove('dragging');
+  });
+  zone.addEventListener('drop', event => {
+    event.preventDefault();
+    zone.classList.remove('dragging');
+    if (!event.dataTransfer.files.length) return;
+    const selection = new DataTransfer();
+    const files = Array.from(event.dataTransfer.files);
+    for (const file of input.multiple ? files : files.slice(0,1)) selection.items.add(file);
+    input.files = selection.files;
+    input.dispatchEvent(new Event('change', {bubbles:true}));
   });
 }
 const sidebar = document.querySelector('#lesson-syllabus');

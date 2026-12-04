@@ -23,6 +23,12 @@ Abra `Gerenciar-Admin.bat` na pasta `atelier`. O menu mostra qual acervo foi abe
 
 Para uma cópia de teste, abra o menu no mesmo terminal em que você configurou `ATELIER_DATA`, ou passe a pasta explicitamente, por exemplo `.\Gerenciar-Admin.bat --dados .\dados-teste`. O utilitário exige acesso local ao arquivo do banco. Para um ambiente hospedado, defina um processo de recuperação com verificação da identidade do administrador.
 
+## Montar uma trilha com capa
+
+Em **Administração → Formações e trilhas → Nova trilha**, selecione a formação, dê um nome e envie a capa horizontal de **1080 × 607 px**. Você pode selecionar o arquivo, arrastá-lo para o campo ou abrir **Usar caminho no PC** e colar o caminho completo. Depois de salvar, abra **Editar trilha** e clique em **Adicionar curso à trilha**. A administração abre com a trilha já selecionada. Esse fluxo também está disponível na página da trilha pela biblioteca.
+
+Nas aulas, o seletor, a área de soltar e o caminho completo também estão disponíveis para vídeos, materiais e transcrições. Enviar pelo caminho copia o vídeo ou material para a pasta de dados da instalação. **Importar uma pasta** continua referenciando os vídeos em seus caminhos de origem.
+
 ## IA local
 
 - **Assistente:** instale o Ollama, mantenha o serviço em loopback e baixe `qwen2.5:0.5b` com `ollama pull qwen2.5:0.5b`. Use `ATELIER_OLLAMA_MODEL` se preferir outro modelo local. Após baixar, pode consultar suas aulas sem internet. Configure `OLLAMA_NO_CLOUD=1` antes de iniciar o serviço para desativar recursos remotos.

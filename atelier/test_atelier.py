@@ -43,7 +43,13 @@ class OfflineFlow(unittest.TestCase):
             self.assertEqual(post("/admin",action="edit_formation",id=2,title="Desenho",
                                   formation_cover=(banner,"banner.png")).status_code,302)
             self.assertIn("Abrir área do aluno",client.get("/admin").get_data(as_text=True))
-            self.assertEqual(post("/admin",action="trail",formation=2,title="Fundamentos").status_code,302)
+            trail_cover = root / "capa da trilha.png"
+            Image.new("RGB",(320,180),"teal").save(trail_cover)
+            self.assertEqual(post("/admin",action="trail",formation=2,title="Fundamentos",
+                                  trail_cover_path=f'"{trail_cover}"').status_code,302)
+            self.assertIn("/arquivo/trilha/1",client.get("/?formacao=2").get_data(as_text=True))
+            with client.get("/arquivo/trilha/1") as response:
+                self.assertEqual(Image.open(io.BytesIO(response.data)).size,(1080,607))
             cover = io.BytesIO()
             Image.new("RGB",(64,36),"brown").save(cover,"PNG")
             cover.seek(0)
@@ -60,8 +66,10 @@ class OfflineFlow(unittest.TestCase):
                 output.mux(stream.encode(av.VideoFrame.from_image(frame)))
                 output.mux(stream.encode(None))
             video_bytes = sample.read_bytes()
+            handout = root / "Exercício.txt"
+            handout.write_text("Exercício de perspectiva.",encoding="utf-8")
             self.assertEqual(post("/admin",action="lesson",course=1,module=1,title="Linha",
-                                  video=(io.BytesIO(video_bytes),"aula.mp4"),
+                                  video_path=str(sample),assets_path=str(handout),
                                   description="Comece pelo ponto de fuga.",duration="7",
                                   transcript="00:00:02.000 --> 00:00:03.000\nExercício de perspectiva.",
                                   tasks="Praticar").status_code,302)
@@ -74,7 +82,9 @@ class OfflineFlow(unittest.TestCase):
             self.assertIn("formation-switch",catalog)
             self.assertNotIn("formation-banner",catalog)
             self.assertIn("formation-card",client.get("/formacoes").get_data(as_text=True))
-            self.assertIn('href="#grupo-1"',catalog)
+            self.assertIn('href="/trilha/1"',catalog)
+            self.assertIn('course-strip expanded',client.get("/trilha/1").get_data(as_text=True))
+            self.assertIn('value="1" selected',client.get("/admin?trilha=1").get_data(as_text=True))
             for variant, dimensions in (("formacao",(1080,607)),("formacao-mobile",(607,1080))):
                 with client.get(f"/arquivo/{variant}/2") as response:
                     self.assertEqual(response.mimetype,"image/webp")
@@ -93,6 +103,8 @@ class OfflineFlow(unittest.TestCase):
             self.assertIn("1 aula · 7 min",lesson)
             self.assertIn("Traços básicos",lesson)
             self.assertIn("Pratique linhas paralelas.",lesson)
+            with client.get("/arquivo/recurso/1") as resource:
+                self.assertEqual(resource.data,handout.read_bytes())
             with client.get("/arquivo/video/1",headers={"Range":"bytes=2-4"}) as response:
                 self.assertEqual(response.status_code,206)
                 self.assertEqual(response.data,video_bytes[2:5])

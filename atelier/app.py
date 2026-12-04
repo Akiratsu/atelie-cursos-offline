@@ -14,6 +14,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from flask import Flask, abort, g, redirect, render_template, request, send_file, session, url_for
+from werkzeug.datastructures import FileStorage
 from werkzeug.security import check_password_hash, generate_password_hash
 from catalog import migrate, named_group
 from media_jobs import inspect_video, process
@@ -317,8 +318,10 @@ def logout():
 
 
 @app.get("/")
+@app.get("/trilha/<int:trail_id>")
 @signed_in
-def home():
+def home(trail_id=None):
+    trail_row = get("trails",trail_id) if trail_id is not None else None
     mode = request.args.get("ver", "")
     term = request.args.get("q", "").strip()
     rows = db().execute("""
@@ -340,14 +343,23 @@ def home():
         GROUP BY c.id ORDER BY t.position,t.id,c.position,c.id
     """, (g.user["id"],)).fetchall()
     formations = available_formations()
-    selected = request.args.get("formacao", type=int) or session.get("formation")
+    selected = trail_row["formation"] if trail_row else request.args.get("formacao", type=int) or session.get("formation")
     formation = next((row for row in formations if row["id"] == selected), formations[0] if formations else None)
     selected = formation["id"] if formation else None
     if selected:
         session["formation"] = selected
     courses = [row for row in courses if row["formation"] == selected and allowed(g.user,row["id"])]
+    if trail_row:
+        courses = [row for row in courses if row["trail_id"] == trail_id]
+        if g.user["role"] != "root" and not courses:
+            abort(404)
+    listed_trails = db().execute("SELECT * FROM trails WHERE formation=? ORDER BY position,id",(selected,)).fetchall()
+    if g.user["role"] != "root":
+        visible_trails = {row["trail_id"] for row in courses}
+        listed_trails = [row for row in listed_trails if row["id"] in visible_trails]
     return render_template("app.html", page="home", courses=courses, last=last, rows=visible, mode=mode, term=term,
-                           formations=formations, selected=selected, formation=formation)
+                           formations=formations, selected=selected, formation=formation,
+                           trail_page=trail_row, listed_trails=listed_trails)
 
 
 def lesson_context(course_id):
@@ -583,10 +595,26 @@ def file(kind, identifier):
                      download_name=get("resources", identifier)["title"] if kind == "recurso" else None)
 
 
+def local_file(value):
+    path = Path(value.strip().strip('"')).expanduser()
+    if not path.is_absolute() or str(path).startswith(("\\\\","//")) or not path.is_file():
+        raise ValueError("Informe o caminho completo de um arquivo existente neste PC.")
+    return path
+
+
 def save_upload(field, extensions):
     item = request.files.get(field)
-    if not item or not item.filename:
-        return ""
+    if item and item.filename:
+        return store_upload(item,field,extensions)
+    value = request.form.get(field+"_path","").strip()
+    if value:
+        path = local_file(value)
+        with path.open("rb") as stream:
+            return store_upload(FileStorage(stream,filename=path.name),field,extensions)
+    return ""
+
+
+def store_upload(item, field, extensions):
     suffix = Path(item.filename).suffix.lower()
     if suffix not in extensions:
         raise ValueError("Formato de arquivo incompatível.")
@@ -664,7 +692,11 @@ def admin():
                     title, = fields("title")
                     if not title:
                         raise ValueError("Informe o nome da trilha.")
-                    named_group(connection,"trails","formation",formation["id"],title)
+                    if connection.execute("SELECT 1 FROM trails WHERE formation=? AND title=?",(formation["id"],title)).fetchone():
+                        raise ValueError("Já existe uma trilha com esse nome na formação. Abra Editar trilha para trocar a capa.")
+                    trail_id = named_group(connection,"trails","formation",formation["id"],title)
+                    cover = save_upload("trail_cover",{".jpg",".jpeg",".png",".webp"})
+                    connection.execute("UPDATE trails SET cover=? WHERE id=?",(cover,trail_id))
                 elif action == "edit_trail":
                     trail_row = get("trails",request.form.get("id",type=int))
                     title, = fields("title")
@@ -800,6 +832,12 @@ def admin():
                         if Path(subtitle.filename).suffix.lower() not in TRANSCRIPT_EXTENSIONS:
                             raise ValueError("Envie a transcrição em TXT, SRT ou VTT.")
                         transcript = read_transcript(subtitle.stream)
+                    elif request.form.get("subtitle_path","").strip():
+                        path = local_file(request.form["subtitle_path"])
+                        if path.suffix.lower() not in TRANSCRIPT_EXTENSIONS:
+                            raise ValueError("Envie a transcrição em TXT, SRT ou VTT.")
+                        with path.open("rb") as stream:
+                            transcript = read_transcript(stream)
                     existing = get("lessons", request.form.get("id", type=int)) if action == "edit_lesson" else None
                     course_id = existing["course"] if existing else get("courses",request.form.get("course",type=int))["id"]
                     module_id = request.form.get("module",type=int)
@@ -836,6 +874,15 @@ def admin():
                         field.save(target)
                         connection.execute("INSERT INTO resources(lesson,title,path) VALUES(?,?,?)",
                                            (lesson_id, Path(field.filename).name, str(target.resolve())))
+                    for value in request.form.get("assets_path","").splitlines():
+                        if not value.strip():
+                            continue
+                        path = local_file(value)
+                        target = MEDIA / uuid4().hex
+                        with path.open("rb") as stream:
+                            FileStorage(stream,filename=path.name).save(target)
+                        connection.execute("INSERT INTO resources(lesson,title,path) VALUES(?,?,?)",
+                                           (lesson_id,path.name,str(target.resolve())))
                 else:
                     abort(400)
             if action != "preview":
