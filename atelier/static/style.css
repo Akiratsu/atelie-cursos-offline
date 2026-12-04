@@ -59,9 +59,24 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22rem;overflow:auto;b
 .error{background:#f3d8d1;padding:1rem;border-radius:7px;color:#6e2619}
 .field-help{font-size:.9rem;margin:0}
 .transcript-text{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto;padding:.8rem 0;line-height:1.7}
-.formation-banner{display:block;margin:.75rem 0 1.5rem;border-radius:14px;overflow:hidden;background:var(--paper)}
-.formation-banner img{display:block;width:100%;aspect-ratio:1080/607;object-fit:cover}
-@media(max-width:650px){.formation-banner img{aspect-ratio:607/1080}}
+.formation-switch{position:relative;z-index:4;padding:0;border:0}
+.formation-switch>summary{display:flex;align-items:center;gap:.5rem;max-width:13rem;padding:.4rem .6rem;background:var(--paper);border:1px solid var(--line);border-radius:8px;font-size:.85rem}
+.formation-switch>summary::after{content:"⌄";margin-left:auto}
+.formation-switch img{width:2.2rem;aspect-ratio:1080/607;object-fit:cover;border-radius:4px}
+.formation-switch ul{position:absolute;top:100%;left:0;margin:.35rem 0 0;padding:.35rem;min-width:min(15rem,80vw);list-style:none;border:1px solid var(--line);border-radius:8px;background:var(--paper);box-shadow:0 .4rem 1rem #0003}
+.formation-switch li a{display:block;padding:.45rem .55rem}
+.formations-index{max-width:60rem;margin:1rem auto;text-align:center}
+.formation-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13.5rem),15rem));justify-content:center;gap:1.25rem;margin-top:1.5rem}
+.formation-card{display:flex;flex-direction:column;align-items:stretch;gap:.75rem;text-align:left;overflow:hidden;border-radius:12px;background:var(--paper);border:1px solid var(--line)}
+.formation-card img{width:100%;aspect-ratio:1080/607;object-fit:cover}
+.formation-card h2{font:650 1.05rem/1.3 "Segoe UI",sans-serif;margin:.15rem .9rem 0}
+.formation-card .button{margin:auto .9rem .9rem;text-align:center}
+.library-layout{max-width:1500px;padding-inline:clamp(1rem,3vw,3rem)}
+.trail-strip{display:grid;grid-auto-flow:column;grid-auto-columns:clamp(13rem,27vw,19rem);gap:1rem;overflow-x:auto;padding:.35rem 0 .7rem;scroll-snap-type:x proximity}
+.trail-card{position:relative;display:grid;align-items:end;isolation:isolate;overflow:hidden;aspect-ratio:1080/607;border-radius:10px;background:linear-gradient(145deg,#8d6041,#33251e);color:#fff7ed;scroll-snap-align:start}
+.trail-card img{position:absolute;inset:0;z-index:-1;width:100%;height:100%;object-fit:cover}
+.trail-card span{display:block;padding:1.25rem .75rem .65rem;background:linear-gradient(transparent,#17120fe6);font-weight:650}
+.trail:target{scroll-margin-top:1rem}
 :root[data-theme="dark"]{color-scheme:dark;color:#e9e9e9;background:#000;--ink:#e9e9e9;--paper:#101010;--line:#383838;--accent:#efb891;--muted:#b8b8b8}
 [data-theme="dark"] input,[data-theme="dark"] select,[data-theme="dark"] textarea{background:#171717}
 [data-theme="dark"] .primary{color:#261813;background:#ecaa85}
@@ -78,14 +93,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22rem;overflow:auto;b
 .trail>summary h2{display:inline;font-size:1.45rem}
 .trail-controls{display:flex;gap:.4rem;justify-content:flex-end;margin:.4rem 0}
 .trail-controls[hidden],.player-tools[hidden],.syllabus[hidden]{display:none}
-.course-strip{display:grid;grid-auto-flow:column;grid-auto-columns:clamp(11rem,20vw,14rem);gap:1rem;overflow:auto;padding:.65rem .25rem .95rem;scroll-snap-type:x proximity}
-.course-strip.expanded{grid-auto-flow:row;grid-template-columns:repeat(auto-fill,minmax(min(100%,11rem),1fr));overflow:visible}
+.course-strip{display:grid;grid-auto-flow:column;grid-auto-columns:clamp(9.5rem,17vw,12rem);gap:clamp(.85rem,2vw,1.65rem);overflow:auto;padding:.65rem .25rem .95rem;scroll-snap-type:x proximity}
+.course-strip.expanded{grid-auto-flow:row;grid-template-columns:repeat(auto-fill,minmax(min(100%,9.5rem),12rem));overflow:visible}
 .course-card{position:relative;isolation:isolate;display:block;aspect-ratio:607/1080;overflow:hidden;scroll-snap-align:start;border-radius:12px;background:#4c3426;color:#fff5e7;box-shadow:0 4px 12px #35221826}
 .course-card:hover,.course-card:focus-visible{color:#fff5e7;text-decoration:none;outline:3px solid #995a3d;outline-offset:2px}
 .course-card .cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .course-card .course-icon{position:absolute;inset:0;display:grid;place-items:center;width:auto;height:auto;margin:0;border-radius:0;color:#fff0d9;background:linear-gradient(148deg,#b98954,#59382c 72%);font-size:4rem}
 .course-caption{position:absolute;inset:auto 0 0;padding:2.1rem .85rem .9rem;background:linear-gradient(transparent,#231611f5 55%)}
-.course-caption h3{margin:0;font-size:1.2rem;overflow-wrap:anywhere}
+.course-caption h3{margin:0;font:650 1rem/1.25 "Segoe UI",sans-serif;overflow-wrap:anywhere}
 .course-reveal{display:grid;gap:.55rem}
 .course-reveal p{color:#f9e9d6;margin:.2rem 0 0;font-size:.87rem;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .course-reveal progress{margin:0}

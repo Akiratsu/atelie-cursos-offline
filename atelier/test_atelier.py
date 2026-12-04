@@ -71,6 +71,10 @@ class OfflineFlow(unittest.TestCase):
             catalog = client.get("/?formacao=2").get_data(as_text=True)
             self.assertIn("/arquivo/capa/1",catalog)
             self.assertIn("/arquivo/formacao/2",catalog)
+            self.assertIn("formation-switch",catalog)
+            self.assertNotIn("formation-banner",catalog)
+            self.assertIn("formation-card",client.get("/formacoes").get_data(as_text=True))
+            self.assertIn('href="#grupo-1"',catalog)
             for variant, dimensions in (("formacao",(1080,607)),("formacao-mobile",(607,1080))):
                 with client.get(f"/arquivo/{variant}/2") as response:
                     self.assertEqual(response.mimetype,"image/webp")

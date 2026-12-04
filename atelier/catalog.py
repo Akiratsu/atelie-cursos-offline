@@ -20,6 +20,7 @@ def migrate(db):
         ):
             db.execute(statement)
         for table, columns in {
+            "trails": {"cover": "TEXT NOT NULL DEFAULT ''"},
             "users": {"active": "INTEGER NOT NULL DEFAULT 1", "auth_epoch": "INTEGER NOT NULL DEFAULT 0"},
             "modules": {"copilot": "TEXT NOT NULL DEFAULT ''"},
             "formations": {"cover": "TEXT NOT NULL DEFAULT ''", "mobile_cover": "TEXT NOT NULL DEFAULT ''",

@@ -51,7 +51,13 @@
 {% endmacro %}
 <body>
 {% if g.user %}
-<header class="top"><a class="brand" href="/">◩ Ateliê</a><nav><a href="/">Biblioteca</a><a href="/?ver=favoritos">Favoritos</a><a href="/?ver=historico">Histórico</a><a href="/?ver=anotacoes">Anotações</a><a href="/assistente">Assistente</a>{% if g.user.role == 'root' %}<a href="/admin">Administração</a>{% endif %}</nav>
+<header class="top"><a class="brand" href="{{ url_for('formations_index') }}">◩ Ateliê</a>
+{% if nav_formation %}<details class="formation-switch"><summary>
+{% if nav_formation.cover or nav_formation.mobile_cover %}<img src="{{ url_for('file',kind='formacao',identifier=nav_formation.id) }}" alt="">{% endif %}
+<span>{{ nav_formation.title }}</span></summary><div class="formation-menu">
+{% for item in nav_formations %}<a href="{{ url_for('home',formacao=item.id) }}"{% if item.id == nav_formation.id %} aria-current="true"{% endif %}>{{ item.title }}</a>{% endfor %}
+<a href="{{ url_for('formations_index') }}">Ver todas as formações</a></div></details>{% endif %}
+<nav><a href="/">Biblioteca</a><a href="/?ver=favoritos">Favoritos</a><a href="/?ver=historico">Histórico</a><a href="/?ver=anotacoes">Anotações</a><a href="/assistente">Assistente</a>{% if g.user.role == 'root' %}<a href="/admin">Administração</a>{% endif %}</nav>
 <a href="/agenda">Agenda</a><a href="/perfil">Perfil · {{ xp }} XP</a><button type="button" data-theme-toggle aria-pressed="false">Tema escuro</button><form method="post" action="/sair">{{ csrf() }}<button class="plain">Sair · {{ g.user.name }}</button></form></header>
 <div class="level-bar" aria-label="Progresso de estudo">
 <a href="{{ url_for('progress') }}"><strong>Nível {{ level }}</strong></a>
@@ -59,27 +65,39 @@
 <span>{{ streak }} {{ 'dia' if streak == 1 else 'dias' }} de sequência</span>
 </div>
 {% endif %}
-<main>
+<main{% if page == 'home' %} class="library-layout"{% endif %}>
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 {% if page == 'login' %}
 <section class="card login"><span class="brand">◩ Ateliê</span><h1>{{ 'Criar conta Root' if first else 'Entrar no Ateliê' }}</h1>
 <form method="post" class="stack">{{ csrf() }}<label>Nome de usuário<input name="name" required autocomplete="username"></label>
 <label>Senha<input type="password" name="password" required {% if first %}minlength="8"{% endif %} autocomplete="{{ 'new-password' if first else 'current-password' }}"></label>
 <button class="primary">{{ 'Criar e entrar' if first else 'Entrar' }}</button></form></section>
+{% elif page == 'formations' %}
+<section class="formations-index"><h1>Formações</h1><div class="formation-grid">
+{% for item in formations %}<article class="formation-card">
+{% if item.cover or item.mobile_cover %}<img src="{{ url_for('file',kind='formacao',identifier=item.id) }}" alt="{{ item.cover_alt }}">{% else %}<div class="formation-placeholder" aria-hidden="true">◩</div>{% endif %}
+<div><h2>{{ item.title }}</h2><a class="button primary" href="{{ url_for('home',formacao=item.id) }}">Acessar formação</a></div></article>
+{% else %}<p>Nenhuma formação disponível para sua conta.</p>{% endfor %}
+</div></section>
 {% elif page == 'home' %}
-{% if formations %}<form class="actions"><label>Formação<select name="formacao">{% for item in formations %}<option value="{{ item.id }}" {% if item.id == selected %}selected{% endif %}>{{ item.title }}</option>{% endfor %}</select></label><button>Selecionar</button></form>{% endif %}
+{% if mode or term %}
 <div class="headline"><div><h1>{{ {'favoritos':'Favoritos', 'historico':'Histórico', 'anotacoes':'Anotações'}.get(mode,'Biblioteca') }}</h1><p>Seus cursos e materiais de desenho.</p></div>
 {% if g.user.role == 'root' %}<a class="primary button" href="/admin">Adicionar curso</a>{% endif %}</div>
+{% endif %}
 <form class="search"><input type="hidden" name="ver" value="{{ mode }}"><input aria-label="Buscar aulas" name="q" placeholder="Buscar aulas por título ou curso" value="{{ term }}"><button>Buscar</button></form>
 {% if mode or term %}
 <section class="card"><ul class="entries">{% for item in rows %}<li><a href="{{ url_for('lesson', identifier=item.id) }}">{{ item.title }} <small>{{ item.course }}</small></a>{% if mode == 'anotacoes' %}<p class="note-excerpt">{{ item.note|truncate(240) }}</p>{% endif %}</li>{% else %}<li>Nenhuma aula encontrada.</li>{% endfor %}</ul></section>
 {% else %}
-{% if formation and (formation.cover or formation.mobile_cover) %}<picture class="formation-banner">
-<source media="(max-width: 650px)" srcset="{{ url_for('file',kind='formacao-mobile',identifier=formation.id) }}">
-<img src="{{ url_for('file',kind='formacao',identifier=formation.id) }}" alt="{{ formation.cover_alt }}"></picture>{% endif %}
 {% if last %}<section class="resume"><div><small>CONTINUE ASSISTINDO</small><h2>{{ last.title }}</h2><p>{{ last.course }}</p></div><a class="button primary" href="{{ url_for('lesson', identifier=last.id) }}">Retomar aula</a></section>{% endif %}
-{% for trail, items in courses|trails %}
-<details class="trail" open>
+{% set grouped = courses|trails %}
+{% if grouped %}<section class="trail-index" aria-label="Trilhas">
+<h2>Trilhas</h2><div class="trail-strip">
+{% for trail, items in grouped %}<a class="trail-card" href="#grupo-{{ trail[0] }}" data-open-trail>
+{% if items[0].trail_cover %}<img src="{{ url_for('file',kind='trilha',identifier=trail[0]) }}" alt="" loading="lazy">{% endif %}
+<span>{{ trail[1] }}</span></a>{% endfor %}
+</div></section>{% endif %}
+{% for trail, items in grouped %}
+<details class="trail" id="grupo-{{ trail[0] }}" open>
 <summary><h2>{{ trail[1] }}</h2></summary>
 <div class="trail-controls" data-trail-controls hidden>
 <button type="button" data-scroll="-1" aria-label="Cursos anteriores em {{ trail[1] }}">←</button>
@@ -170,7 +188,12 @@
 <details><summary>Nova formação</summary><form class="stack" method="post" enctype="multipart/form-data">{{ csrf() }}{{ formation_fields({}) }}<button name="action" value="formation">Criar formação</button></form></details>
 {% for item in formations %}<details><summary>Editar formação · {{ item.title }}</summary><form class="stack" method="post" enctype="multipart/form-data">{{ csrf() }}<input type="hidden" name="id" value="{{ item.id }}">{{ formation_fields(item) }}<div class="actions"><button name="action" value="edit_formation">Salvar formação</button><a class="button" href="{{ url_for('home',formacao=item.id) }}">Ver formação como aluno</a></div></form></details>{% endfor %}
 <form class="actions" method="post">{{ csrf() }}<label>Formação<select name="formation">{% for item in formations %}<option value="{{ item.id }}">{{ item.title }}</option>{% endfor %}</select></label><label>Nova trilha<input name="title" required></label><button name="action" value="trail">Criar trilha</button></form>
-{% for item in trails %}{{ order('trails',item) }}{% endfor %}</section>
+{% for item in trails %}<details><summary>{{ item.formation_title }} · {{ item.title }}</summary>
+<form class="stack" method="post" enctype="multipart/form-data">{{ csrf() }}<input type="hidden" name="id" value="{{ item.id }}">
+<label>Nome da trilha<input name="title" value="{{ item.title }}" required></label>
+<label>Capa da trilha (1080 × 607 px)<input type="file" name="trail_cover" accept="image/jpeg,image/png,image/webp"></label>
+{% if item.cover %}<label class="check"><input type="checkbox" name="remove_cover">Remover capa da trilha</label>{% endif %}
+<button name="action" value="edit_trail">Salvar trilha</button></form>{{ order('trails',item) }}</details>{% endfor %}</section>
 <div class="grid admin">
 <section class="card"><h2>Criar ou importar curso</h2><form method="post" enctype="multipart/form-data" class="stack">{{ csrf() }}
 <label>Título<input name="title" required value="{{ request.form.get('title','') if preview else '' }}"></label>
