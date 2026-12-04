@@ -1,0 +1,58 @@
+:root{font-family:"Segoe UI",sans-serif;color:#241e18;background:#f6f1e7;line-height:1.55;--ink:#241e18;--paper:#fffcf5;--line:#dfd3c2;--accent:#783b29;--muted:#6b5b50}
+*{box-sizing:border-box}
+body{margin:0}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+button,.button{display:inline-block;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:.55rem .9rem;font:inherit;cursor:pointer}
+button:hover,.button:hover{border-color:var(--accent)}
+.primary{background:var(--accent);border-color:var(--accent);color:white}
+.primary:hover{background:#632c1e;text-decoration:none}
+.top{display:flex;align-items:center;gap:2rem;padding:.65rem clamp(1rem,5vw,5rem);border-bottom:1px solid var(--line);background:var(--paper);flex-wrap:wrap}
+.top nav{display:flex;gap:1.2rem;flex-wrap:wrap;flex:1}
+.brand{font:700 1.55rem Georgia,serif;color:var(--ink)}
+.plain{border:0}
+main{max-width:1330px;margin:auto;padding:2rem clamp(1rem,4vw,4rem) 4rem}
+h1,h2,h3{font-family:Georgia,serif;line-height:1.14;margin:0 0 .6em}
+h1{font-size:clamp(2.1rem,4vw,3.35rem)}
+h2{font-size:1.45rem}
+p{margin:.45rem 0 1rem;color:var(--muted)}
+section{margin-bottom:1.4rem}
+.card{background:var(--paper);border:1px solid var(--line);border-radius:13px;padding:1.2rem}
+.login{max-width:420px;margin:8vh auto}
+.login h1{font-size:2rem;margin-top:1rem}
+.headline,.resume{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}
+.resume{background:#eadcca;border:1px solid #dbc5ad;border-radius:14px;margin:1.6rem 0 2rem;padding:1.5rem}
+.resume h2{margin:.4rem 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:1rem;margin-bottom:2rem}
+.course-card{display:block;color:var(--ink)}
+.course-icon{display:grid;place-items:center;width:48px;height:48px;border-radius:50%;background:#e9d9bf;font-size:1.6rem;margin-bottom:1rem}
+.course-card small,.resume small,.study small{color:var(--muted)}
+progress{display:block;width:100%;accent-color:var(--accent);margin:.5rem 0 1rem}
+.search,.actions{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+.search{margin:1rem 0 1.4rem}
+.search input{flex:1;min-width:200px}
+input,textarea{font:inherit;color:var(--ink);padding:.55rem .7rem;border:1px solid var(--line);border-radius:7px;background:white;width:100%;min-width:0}
+select{font:inherit;color:var(--ink);padding:.55rem .7rem;border:1px solid var(--line);border-radius:7px;background:white;max-width:100%}
+.actions:has(label){align-items:end;margin:.65rem 0}
+.cover,.cover-preview{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px;margin-bottom:.85rem;background:#e9d9bf}
+.cover-preview[hidden]{display:none}
+textarea{resize:vertical;min-height:4rem}
+label{font-weight:600;display:grid;gap:.2rem}
+.stack{display:grid;gap:.8rem;margin:.7rem 0}
+.stack>button{justify-self:start}
+.check{display:flex;align-items:center;gap:.5rem;font-weight:400}
+.check input{width:auto;accent-color:var(--accent)}
+.entries{list-style:none;padding:0;margin:.5rem 0}
+.entries li{padding:.25rem 0}
+.entries small{display:block}
+.study{display:grid;grid-template-columns:minmax(0,1fr) minmax(225px,300px);gap:1.25rem;align-items:start}
+.syllabus{position:sticky;top:1rem;max-height:calc(100vh - 2rem);overflow:auto}
+.syllabus a{display:block;padding:.2rem .4rem}
+[aria-current=page]{background:#ecdcc8;border-radius:6px;font-weight:700}
+details{border-top:1px solid var(--line);padding:.65rem 0}
+summary{font-weight:650;cursor:pointer}
+video{width:100%;max-height:65vh;background:#211b17;border-radius:12px;margin:.5rem 0 1rem}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22rem;overflow:auto;background:#f3eadc;padding:.85rem;border-radius:7px}
+.preview{max-height:18rem;overflow:auto}
+.error{background:#f3d8d1;padding:1rem;border-radius:7px;color:#6e2619}
+@media(max-width:760px){.study{display:flex;flex-direction:column}.study>div,.syllabus{width:100%}.syllabus{position:static;max-height:none}.top{gap:.7rem}.top nav{order:3;flex-basis:100%}}

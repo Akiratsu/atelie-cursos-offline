@@ -1,0 +1,36 @@
+# Ateliê
+
+Plataforma web privada para estudar usando arquivos do próprio PC.
+
+## Instalar no Windows
+
+1. Instale Python 3.13 e abra `Iniciar.cmd`. Na primeira execução, o inicializador instala as dependências.
+2. Abra [127.0.0.1:8765](http://127.0.0.1:8765) no Brave e crie a conta Root.
+3. Em **Administração**, crie uma formação, uma trilha e um curso. Use **Adicionar aula e enviar vídeo** para carregar um arquivo por aula. Também é possível indicar uma pasta, conferir a prévia e importar a estrutura. A importação referencia os vídeos no lugar. O envio individual copia o arquivo para o acervo.
+4. Crie contas de aluno e atribua cursos em **Matrículas**. Os alunos têm agenda, estudos, dúvidas e notas próprios.
+
+Para compatibilidade no Brave, prefira MP4 com vídeo H.264 e áudio AAC ou WebM. A duração pode ser preenchida manualmente ou calculada no envio. A pasta de dados padrão é `dados`, configurável com `ATELIER_DATA`.
+
+## IA local
+
+- **Assistente:** instale o Ollama, mantenha o serviço em loopback e baixe `qwen2.5:0.5b` com `ollama pull qwen2.5:0.5b`. Use `ATELIER_OLLAMA_MODEL` se preferir outro modelo local. Após baixar, pode consultar suas aulas sem internet. Configure `OLLAMA_NO_CLOUD=1` antes de iniciar o serviço para desativar recursos remotos.
+- **Transcrição:** baixe `Systran/faster-whisper-tiny` em `dados/modelos/whisper-tiny` ou configure `ATELIER_WHISPER_MODEL` com o caminho de um modelo CTranslate2 compatível. O botão **Gerar transcrição local** fica na edição da aula. Configure `ATELIER_SPEECH_LANG=pt` para forçar português. Sem essa opção, o motor detecta o idioma. Revise a transcrição na edição da aula.
+- **OCR:** instale Tesseract e use **Extrair texto de quadros** na edição da aula. A instalação padrão do Windows é detectada. Para outros caminhos, configure `ATELIER_TESSERACT`. O OCR usa inglês por padrão. Instale dados de português e configure `ATELIER_OCR_LANG=por` se necessário. FFmpeg já vem como dependência do projeto.
+- **MCP:** em **Perfil → Conexões de IA**, selecione os cursos e gere a configuração. Cole o JSON no cliente MCP desktop adequado. Revogue pelo perfil quando quiser retirar o acesso. Para manter o conteúdo no PC, use um cliente com inferência local. A ferramenta fornece contexto de estudo, e a criação do projeto ocorre no cliente.
+
+## Backup e restauração
+
+Feche o app e execute na pasta `atelier`:
+
+```powershell
+.\.venv\Scripts\python.exe backup.py exportar D:\Backups\atelie.zip
+.\.venv\Scripts\python.exe backup.py restaurar D:\Backups\atelie.zip D:\AtelieRestaurado
+$env:ATELIER_DATA = 'D:\AtelieRestaurado'
+.\Iniciar.cmd
+```
+
+Crie a pasta de destino do ZIP antes de exportar. A restauração exige uma pasta de acervo nova. O backup inclui o banco, capas e arquivos referenciados, inclusive vídeos importados de outras pastas. As conexões MCP são recriadas depois da restauração. Guarde o ZIP em local privado.
+
+## Verificação
+
+Use `.\.venv\Scripts\python.exe -m unittest -v test_atelier` para testar a aplicação e um cliente MCP real com um acervo temporário. O servidor vincula a porta a `127.0.0.1`. Para acesso remoto, use as etapas de evolução descritas no PRD.

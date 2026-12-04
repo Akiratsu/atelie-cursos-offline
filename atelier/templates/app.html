@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ateliê · Biblioteca de desenho</title><link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+<script defer src="{{ url_for('static', filename='study.js') }}"></script></head>
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
+{% macro order(table,item) %}
+<form method="post" class="actions">{{ csrf() }}<input type="hidden" name="table" value="{{ table }}"><input type="hidden" name="id" value="{{ item.id }}">
+<label>Ordem de {{ item.title }}<input name="position" type="number" min="0" required value="{{ item.position }}"></label><button name="action" value="order">Salvar ordem</button></form>
+{% endmacro %}
+{% macro course_fields(item, trails) %}
+<label>Trilha<select name="trail_id"><option value="">Usar nome de trilha abaixo</option>{% for trail in trails %}<option value="{{ trail.id }}" {% if item.trail_id|default(0) == trail.id or request.form.get('trail_id') == trail.id|string %}selected{% endif %}>{{ trail.formation_title }} / {{ trail.title }}</option>{% endfor %}</select></label>
+<label>Nova trilha na formação padrão<input name="trail" value="{{ item.trail|default(request.form.get('trail','')) }}"></label>
+<label>Capa do curso<input type="file" name="cover" accept="image/jpeg,image/png,image/webp" data-cover></label><img class="cover-preview" alt="Prévia do enquadramento" {% if item.cover|default('') %}src="{{ url_for('file',kind='capa',identifier=item.id) }}"{% else %}hidden{% endif %}>
+<label>Descrição da imagem<input name="cover_alt" value="{{ item.cover_alt|default('') }}"></label>
+<label>Enquadramento<select name="focus"><option value="center">Centro</option>{% for value,label in [('top','Topo'),('bottom','Base'),('left','Esquerda'),('right','Direita')] %}<option value="{{ value }}" {% if item.cover_focus|default('') == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+{% if item.cover|default('') %}<label class="check"><input type="checkbox" name="remove_cover">Remover capa</label>{% endif %}
+<label class="check"><input type="checkbox" name="direct" {% if item.direct|default(0) %}checked{% endif %}>Abrir diretamente na primeira aula</label>
+{% endmacro %}
+{% macro action(name, label) %}
+<form method="post" action="{{ url_for('study', identifier=lesson.id) }}">{{ csrf() }}<button name="action" value="{{ name }}">{{ label }}</button></form>
+{% endmacro %}
+{% macro lesson_fields(item, modules, course_id) %}
+<label>Módulo<select name="module"><option value="">Usar o nome abaixo</option>{% for module in modules if module.course == course_id %}<option value="{{ module.id }}" {% if item.module_id|default(0) == module.id %}selected{% endif %}>{{ module.title }}</option>{% endfor %}</select></label>
+<label>Nome do novo módulo<input name="section" value="{{ item.section|default('') }}"></label>
+<label>Título da aula<input name="title" required value="{{ item.title|default('') }}"></label>
+<label>{{ 'Substituir vídeo' if item.video|default('') else 'Enviar vídeo' }}<input type="file" name="video" accept="video/*"></label>
+<label>Duração em minutos<input type="number" name="duration" min="0" step=".01" value="{{ (item.duration|default(0)/60)|round(2) }}"></label>
+<label>Materiais da aula<input type="file" name="assets" multiple></label>
+<label>Arquivo de transcrição<input type="file" name="subtitle" accept=".srt,.vtt,.txt"></label>
+<label>Transcrição<textarea name="transcript">{{ item.transcript|default('') }}</textarea></label>
+<label>Prompt ou código<textarea name="prompt">{{ item.prompt|default('') }}</textarea></label>
+<label>Tarefas, uma por linha<textarea name="tasks">{{ item.tasks|default('') }}</textarea></label>
+{% endmacro %}
+<body>
+{% if g.user %}
+<header class="top"><a class="brand" href="/">◩ Ateliê</a><nav><a href="/">Biblioteca</a><a href="/?ver=favoritos">Favoritos</a><a href="/?ver=historico">Histórico</a><a href="/assistente">Assistente</a>{% if g.user.role == 'root' %}<a href="/admin">Administração</a>{% endif %}</nav>
+<a href="/agenda">Agenda</a><a href="/perfil">Perfil · {{ xp }} XP</a><form method="post" action="/sair">{{ csrf() }}<button class="plain">Sair · {{ g.user.name }}</button></form></header>
+{% endif %}
+<main>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if page == 'login' %}
+<section class="card login"><span class="brand">◩ Ateliê</span><h1>{{ 'Criar conta Root' if first else 'Entrar no Ateliê' }}</h1>
+<form method="post" class="stack">{{ csrf() }}<label>Nome de usuário<input name="name" required autocomplete="username"></label>
+<label>Senha<input type="password" name="password" required {% if first %}minlength="8"{% endif %} autocomplete="{{ 'new-password' if first else 'current-password' }}"></label>
+<button class="primary">{{ 'Criar e entrar' if first else 'Entrar' }}</button></form></section>
+{% elif page == 'home' %}
+<form class="actions"><label>Formação<select name="formacao">{% for item in formations %}<option value="{{ item.id }}" {% if item.id == selected %}selected{% endif %}>{{ item.title }}</option>{% endfor %}</select></label><button>Selecionar</button></form>
+<div class="headline"><div><h1>{{ {'favoritos':'Favoritos', 'historico':'Histórico'}.get(mode,'Biblioteca') }}</h1><p>Seus cursos e materiais de desenho.</p></div>
+{% if g.user.role == 'root' %}<a class="primary button" href="/admin">Adicionar curso</a>{% endif %}</div>
+<form class="search"><input type="hidden" name="ver" value="{{ mode }}"><input aria-label="Buscar aulas" name="q" placeholder="Buscar aulas por título ou curso" value="{{ term }}"><button>Buscar</button></form>
+{% if mode or term %}
+<section class="card"><ul class="entries">{% for item in rows %}<li><a href="{{ url_for('lesson', identifier=item.id) }}">{{ item.title }} <small>{{ item.course }}</small></a></li>{% else %}<li>Nenhuma aula encontrada.</li>{% endfor %}</ul></section>
+{% else %}
+{% if last %}<section class="resume"><div><small>CONTINUE ASSISTINDO</small><h2>{{ last.title }}</h2><p>{{ last.course }}</p></div><a class="button primary" href="{{ url_for('lesson', identifier=last.id) }}">Retomar aula</a></section>{% endif %}
+{% for item in courses %}{% if loop.changed(item.trail_id) %}{% if not loop.first %}</div></section>{% endif %}<section><h2>{{ item.trail_title }}</h2><div class="grid">{% endif %}
+<a class="card course-card" href="{{ url_for('course', identifier=item.id) }}">{% if item.cover %}<img class="cover" src="{{ url_for('file',kind='capa',identifier=item.id) }}" alt="{{ item.cover_alt }}" style="object-position:{{ item.cover_focus }}">{% else %}<span class="course-icon" aria-hidden="true">✎</span>{% endif %}<h3>{{ item.title }}</h3><p>{{ item.description }}</p><small>{{ item.modules }} módulos · {{ item.total }} aulas{% if item.minutes %} · {{ item.minutes|int }} min{% endif %}<br>{{ item.done }} de {{ item.total }} concluídas</small><progress max="{{ item.total or 1 }}" value="{{ item.done }}"></progress></a>
+{% if loop.last %}</div></section>{% endif %}
+{% else %}<section class="card"><h2>Sua biblioteca está vazia</h2><p>{{ 'Crie um curso ou importe uma pasta pela Administração.' if g.user.role == 'root' else 'Aguarde a inclusão de cursos pelo administrador.' }}</p></section>{% endfor %}
+{% endif %}
+{% elif page == 'profile' %}
+<h1>Conexões de IA</h1><p>Conecte um cliente MCP executado neste PC. Clientes em nuvem podem enviar os trechos consultados ao provedor de IA.</p>
+{% if config %}<section class="card"><h2>Configuração do cliente</h2><p>A credencial aparece uma vez. Guarde este bloco no cliente local.</p><pre id="mcp-config">{{ config }}</pre><button data-copy="mcp-config">Copiar</button><p id="feedback" role="status"></p></section>{% endif %}
+<section class="card"><h2>Nova conexão</h2><form class="stack" method="post">{{ csrf() }}<label>Nome<input name="name" required></label>
+{% for item in courses %}<label class="check"><input type="checkbox" name="course" value="{{ item.id }}">{{ item.title }}</label>{% else %}<p>Adicione cursos acessíveis antes de conectar.</p>{% endfor %}
+<button class="primary" {% if not courses %}disabled{% endif %}>Gerar configuração</button></form></section>
+<section class="card"><h2>Atividade</h2>{% for item in connections %}<div class="actions"><span>{{ item.name }} · {{ item.today }} aulas hoje · {{ item.last_used or 'sem uso' }}</span>
+{% if item.revoked %}<span>Revogada</span>{% else %}<form method="post">{{ csrf() }}<input type="hidden" name="id" value="{{ item.id }}"><button name="action" value="revoke">Revogar</button></form>{% endif %}</div>{% endfor %}</section>
+{% elif page == 'agenda' %}
+<h1>Agenda</h1><section class="card"><form class="stack" method="post">{{ csrf() }}<label>Data<input name="date" type="date" required></label><label>Lembrete<input name="title" required></label><button>Adicionar lembrete</button></form></section>
+<section class="card"><ul class="entries">{% for item in events %}<li><time datetime="{{ item.date }}">{{ item.date }}</time> · {{ item.title }}</li>{% else %}<li>Sem lembretes.</li>{% endfor %}</ul></section>
+{% elif page == 'assistant' %}
+<h1>Assistente de estudo</h1>
+{% if model %}
+<section class="card"><form method="post" class="stack">{{ csrf() }}
+<label>Pergunta sobre suas aulas<textarea required name="question" maxlength="2000">{{ question }}</textarea></label><button class="primary">Consultar material</button></form></section>
+{% if answer %}<section class="card"><h2>Resposta</h2><pre>{{ answer }}</pre><h3>Fontes consultadas</h3><ul>{% for item in sources %}<li><a href="{{ url_for('lesson',identifier=item.lesson,t=item.seconds) }}">{{ item.title }}{% if item.seconds is not none %} · {{ (item.seconds//60)|int }}:{{ '%02d'|format((item.seconds%60)|int) }}{% endif %}</a></li>{% endfor %}</ul></section>{% endif %}
+{% else %}<section class="card"><p>Para ativar o assistente, inicie o Ollama no PC e configure <code>ATELIER_OLLAMA_MODEL</code> com o nome de um modelo local. A biblioteca e o copiloto copiável ficam disponíveis normalmente.</p></section>{% endif %}
+{% elif page == 'course' %}
+<p><a href="/">← Biblioteca</a></p><h1>{{ course.title }}</h1><p>{{ course.description }}</p>
+{% for section, items in lessons|sections %}<section class="card"><h2>{{ section }}</h2><ul class="entries">
+{% for item in items %}<li><a href="{{ url_for('lesson', identifier=item.id) }}">{{ '✓ ' if item.done else '' }}{{ item.title }}</a></li>{% endfor %}
+</ul></section>{% else %}<p>Este curso ainda não tem aulas.</p>{% endfor %}
+{% elif page == 'lesson' %}
+<p><a href="/">Biblioteca</a> / <a href="{{ url_for('course', identifier=course.id) }}">{{ course.title }}</a></p>
+<div class="study"><div>
+<small>{{ lesson.section }}</small><h1>{{ lesson.title }}</h1>
+<div class="actions">
+{% if lesson.transcript %}<button data-copy="transcript">Copiar transcrição</button>{% endif %}
+{{ action('favorite', 'Remover favorito' if study and study.favorite else 'Favoritar') }}
+{{ action('like', 'Curtida registrada' if study and study.reaction == 1 else 'Curtir') }}
+{{ action('dislike', 'Avaliação registrada' if study and study.reaction == -1 else 'Não curtir') }}
+</div><p id="feedback" role="status"></p>
+{% if lesson.video %}<video controls preload="metadata" src="{{ url_for('file', kind='video', identifier=lesson.id) }}" data-position="{{ study.position if study else 0 }}" data-study="{{ url_for('study', identifier=lesson.id) }}" data-csrf="{{ session.csrf }}"></video>{% else %}<p class="card">Aula sem vídeo cadastrado.</p>{% endif %}
+{% if lesson.transcript %}<details class="card"><summary>Transcrição</summary><input id="find-transcript" placeholder="Filtrar linhas da transcrição" aria-label="Buscar na transcrição"><pre id="transcript">{{ lesson.transcript }}</pre><div id="transcript-results"></div></details>{% endif %}
+{% if lesson.prompt %}<details class="card"><summary>Prompt ou código</summary><pre id="prompt">{{ lesson.prompt }}</pre><button data-copy="prompt">Copiar</button></details>{% endif %}
+{% if assets %}<section class="card"><h2>Recursos</h2><ul class="entries">{% for asset in assets %}<li>{% if asset.title.lower().endswith(('.jpg','.jpeg','.png','.webp')) %}<a target="_blank" rel="noopener" href="{{ url_for('file',kind='imagem',identifier=asset.id) }}">Visualizar imagem</a> · {% endif %}<a download="{{ asset.title }}" href="{{ url_for('file',kind='recurso',identifier=asset.id) }}">{{ asset.title }} ↓</a></li>{% endfor %}</ul></section>{% endif %}
+<section class="card"><h2>Tarefas</h2>
+{% if lesson.tasks %}<form class="stack" method="post" action="{{ url_for('study',identifier=lesson.id) }}">{{ csrf() }}
+{% for task in lesson.tasks.splitlines() %}<label class="check"><input type="checkbox" name="task" value="{{ loop.index0 }}" {% if study and loop.index0|string in study.tasks.split(',') %}checked{% endif %}>{{ task }}</label>{% endfor %}
+<button name="action" value="tasks">Salvar tarefas</button></form>{% else %}<p>Sem tarefas cadastradas.</p>{% endif %}</section>
+<section class="card"><h2>Minhas anotações</h2><form class="stack" method="post" action="{{ url_for('study',identifier=lesson.id) }}">{{ csrf() }}
+<textarea id="note" name="note" aria-label="Anotação pessoal" rows="5">{{ study.note if study else '' }}</textarea>
+<div class="actions"><button name="action" value="notes">Salvar anotação</button><button type="button" data-copy="note">Copiar anotação</button></div></form></section>
+<section class="card"><h2>Dúvidas</h2><form method="post" class="stack" action="{{ url_for('study',identifier=lesson.id) }}">{{ csrf() }}<label>Nova dúvida<textarea name="body" maxlength="4000" required></textarea></label><button name="action" value="question">Registrar dúvida</button></form>
+{% for item in questions %}<form method="post" class="actions" action="{{ url_for('study',identifier=lesson.id) }}">{{ csrf() }}<input type="hidden" name="question" value="{{ item.id }}"><span>{{ item.body }}</span><button name="action" value="resolve">{{ 'Reabrir' if item.resolved else 'Marcar resolvida' }}</button></form>{% endfor %}</section>
+<div class="actions">{% if previous %}<a class="button" href="{{ url_for('lesson',identifier=previous.id) }}">← Aula anterior</a>{% endif %}{{ action('done','Concluída' if study and study.done else 'Concluir aula') }}
+{% if following %}{{ action('next','Concluir e avançar') }}<a class="button" href="{{ url_for('lesson',identifier=following.id) }}">Próxima aula →</a>{% endif %}</div>
+</div><aside class="card syllabus"><h2>{{ course.title }}</h2><p>{{ lessons|selectattr('done')|list|length }} de {{ lessons|length }} aulas concluídas</p>
+<progress value="{{ lessons|selectattr('done')|list|length }}" max="{{ lessons|length }}"></progress>
+{% if course.copilot %}<details><summary>Copiloto de estudo</summary><pre id="copilot">{{ course.copilot }}{{ '\n\n' + lesson.prompt if lesson.prompt else '' }}</pre><button data-copy="copilot">Copiar para a IA</button></details>{% endif %}
+{% for section, items in lessons|sections %}<details open><summary>{{ section }}</summary><ul class="entries">
+{% for item in items %}<li><a {% if item.id == lesson.id %}aria-current="page"{% endif %} href="{{ url_for('lesson', identifier=item.id) }}">{{ '✓ ' if item.done else '' }}{{ item.title }}</a></li>{% endfor %}</ul></details>{% endfor %}
+</aside></div>
+{% elif page == 'admin' %}
+<h1>Administração</h1>
+<section class="card"><h2>Formações e trilhas</h2>
+<form class="actions" method="post">{{ csrf() }}<label>Nova formação<input name="title" required></label><button name="action" value="formation">Criar formação</button></form>
+<form class="actions" method="post">{{ csrf() }}<label>Formação<select name="formation">{% for item in formations %}<option value="{{ item.id }}">{{ item.title }}</option>{% endfor %}</select></label><label>Nova trilha<input name="title" required></label><button name="action" value="trail">Criar trilha</button></form>
+{% for item in trails %}{{ order('trails',item) }}{% endfor %}</section>
+<div class="grid admin">
+<section class="card"><h2>Criar ou importar curso</h2><form method="post" enctype="multipart/form-data" class="stack">{{ csrf() }}
+<label>Título<input name="title" required value="{{ request.form.get('title','') if preview else '' }}"></label>
+{{ course_fields({},trails) }}
+<label>Descrição<textarea name="description">{{ request.form.get('description','') if preview else '' }}</textarea></label>
+<label>Instruções do copiloto<textarea name="copilot">{{ request.form.get('copilot','') if preview else '' }}</textarea></label>
+<label>Pasta local dos vídeos<input name="folder" placeholder="Ex.: D:\Cursos\Desenho" value="{{ request.form.get('folder','') if preview else '' }}"></label>
+<div class="actions"><button name="action" value="course">Criar curso vazio</button><button name="action" value="preview">Prévia da pasta</button>{% if preview %}<button class="primary" name="action" value="import">Importar {{ preview|length }} aulas</button>{% endif %}</div></form>
+{% if preview %}<ol class="preview">{% for item in preview %}<li>{{ item }}</li>{% endfor %}</ol>{% endif %}</section>
+<section class="card"><h2>Contas locais</h2><ul class="entries">{% for user in users %}<li>{{ user.name }} · {{ user.role }}</li>{% endfor %}</ul>
+<form method="post" class="stack">{{ csrf() }}<label>Nome do aluno<input name="name" required></label><label>Senha inicial<input name="password" type="password" minlength="8" required></label><button name="action" value="user">Criar conta de aluno</button></form></section>
+</div>
+<section class="card"><h2>Matrículas</h2><form method="post" class="actions">{{ csrf() }}
+<label>Aluno<select name="user" required><option value="">Selecionar</option>{% for item in users if item.role == 'aluno' %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}</select></label>
+<label>Curso<select name="course" required><option value="">Selecionar</option>{% for item in courses %}<option value="{{ item.id }}">{{ item.title }}</option>{% endfor %}</select></label>
+<label class="check"><input name="remove" type="checkbox">Revogar acesso</label><button name="action" value="enroll">Atualizar matrícula</button></form>
+<ul class="entries">{% for item in enrollments %}<li>{{ item.name }} · {{ item.title }}</li>{% endfor %}</ul></section>
+{% if media_jobs %}<section class="card"><h2>Processamento de mídia</h2><ul class="entries">{% for item in media_jobs %}<li>{{ item.title }} · {{ 'Transcrição' if item.kind == 'transcript' else 'OCR' }} · {{ item.status }} {{ item.detail }}</li>{% endfor %}</ul><a href="/admin">Atualizar estados</a></section>{% endif %}
+{% for item in courses %}
+<section class="card"><h2><a href="{{ url_for('course',identifier=item.id) }}">{{ item.title }}</a></h2>
+{{ order('courses',item) }}
+<details><summary>Editar curso</summary><form class="stack" method="post" enctype="multipart/form-data">{{ csrf() }}<input type="hidden" name="id" value="{{ item.id }}">
+<label>Título<input required name="title" value="{{ item.title }}"></label>{{ course_fields(item,trails) }}
+<label>Descrição<textarea name="description">{{ item.description }}</textarea></label><label>Copiloto<textarea name="copilot">{{ item.copilot }}</textarea></label>
+<button name="action" value="edit_course">Salvar curso</button></form></details>
+<details><summary>Organizar módulos</summary><form class="actions" method="post">{{ csrf() }}<input type="hidden" name="course" value="{{ item.id }}"><label>Novo módulo<input name="title" required></label><button name="action" value="module">Criar módulo</button></form>{% for module in modules if module.course == item.id %}{{ order('modules',module) }}{% endfor %}</details>
+<details><summary>Adicionar aula e enviar vídeo</summary><form class="stack" method="post" enctype="multipart/form-data" data-upload>{{ csrf() }}<input type="hidden" name="course" value="{{ item.id }}">{{ lesson_fields({},modules,item.id) }}<button name="action" value="lesson">Cadastrar aula</button></form></details>
+{% for entry in lessons if entry.course == item.id %}<details><summary>Editar aula · {{ entry.title }}</summary>
+{{ order('lessons',entry) }}<form class="stack" method="post" enctype="multipart/form-data" data-upload>{{ csrf() }}<input type="hidden" name="id" value="{{ entry.id }}">{{ lesson_fields(entry,modules,item.id) }}
+<button name="action" value="edit_lesson">Salvar aula</button></form>
+{% if entry.video %}<form class="actions" method="post" action="{{ url_for('process_video',identifier=entry.id) }}">{{ csrf() }}<button name="kind" value="transcript">Gerar transcrição local</button><button name="kind" value="ocr">Extrair texto de quadros</button></form>{% endif %}</details>{% endfor %}
+</section>{% endfor %}
+{% endif %}
+</main></body></html>

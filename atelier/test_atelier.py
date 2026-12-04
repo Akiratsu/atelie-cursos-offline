@@ -1,0 +1,114 @@
+import asyncio
+import html
+import io
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from PIL import Image
+import av
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from backup import backup, restore
+
+
+class OfflineFlow(unittest.TestCase):
+    def test_catalog_and_connector(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            os.environ["ATELIER_DATA"] = str(data)
+            from app import app
+            app.testing = True
+            client = app.test_client()
+
+            def post(path, client=client, **fields):
+                with client.session_transaction() as state:
+                    fields["csrf"] = state["csrf"]
+                return client.post(path,data=fields)
+
+            client.get("/login")
+            self.assertEqual(post("/login",name="Root",password="fixture-123").status_code,302)
+            self.assertEqual(post("/admin",action="formation",title="Desenho").status_code,302)
+            self.assertEqual(post("/admin",action="trail",formation=2,title="Fundamentos").status_code,302)
+            cover = io.BytesIO()
+            Image.new("RGB",(64,36),"brown").save(cover,"PNG")
+            cover.seek(0)
+            self.assertEqual(post("/admin",action="course",title="Perspectiva",trail_id=1,
+                                  cover=(cover,"capa.png"),copilot="Desenhe um cubo.").status_code,302)
+            self.assertEqual(post("/admin",action="module",course=1,title="Traços").status_code,302)
+            frame = Image.new("RGB",(64,36),"white")
+            sample = root / "sample.mp4"
+            with av.open(str(sample),"w") as output:
+                stream = output.add_stream("mpeg4",rate=24)
+                stream.width,stream.height,stream.pix_fmt = 64,36,"yuv420p"
+                output.mux(stream.encode(av.VideoFrame.from_image(frame)))
+                output.mux(stream.encode(None))
+            video_bytes = sample.read_bytes()
+            self.assertEqual(post("/admin",action="lesson",course=1,module=1,title="Linha",
+                                  video=(io.BytesIO(video_bytes),"aula.mp4"),
+                                  transcript="00:00:02.000 --> 00:00:03.000\nExercício de perspectiva.",
+                                  tasks="Praticar").status_code,302)
+            invalid = post("/admin",action="edit_lesson",id=1,title="Linha",module=1,
+                           video=(io.BytesIO(b"invalido"),"aula.exe"))
+            self.assertIn("Formato de arquivo", invalid.get_data(as_text=True))
+            self.assertIn("/arquivo/capa/1",client.get("/?formacao=2").get_data(as_text=True))
+            with client.get("/arquivo/video/1",headers={"Range":"bytes=2-4"}) as response:
+                self.assertEqual(response.status_code,206)
+                self.assertEqual(response.data,video_bytes[2:5])
+            folder = root / "origem"
+            folder.mkdir()
+            (folder / "01.mp4").write_bytes(b"importado")
+            self.assertEqual(post("/admin",action="import",title="Acervo",trail_id=1,folder=str(folder)).status_code,302)
+            self.assertEqual(post("/admin",action="user",name="Aluno",password="fixture-456").status_code,302)
+            student = app.test_client()
+            student.get("/login")
+            post("/login",student,name="Aluno",password="fixture-456")
+            self.assertEqual(student.get("/aula/1").status_code,404)
+            post("/admin",action="enroll",user=2,course=1)
+            self.assertEqual(student.get("/aula/1").status_code,200)
+            self.assertEqual(student.get("/arquivo/video/2").status_code,404)
+            self.assertEqual(post("/aula/1/estudo",student,action="position",position="42").status_code,204)
+            self.assertIn('data-position="42.0"',student.get("/aula/1").get_data(as_text=True))
+            for _ in range(2):
+                post("/aula/1/estudo",student,action="done")
+                post("/aula/1/estudo",student,action="tasks",task="0")
+            self.assertIn("30 XP",student.get("/aula/1").get_data(as_text=True))
+            self.assertEqual(post("/agenda",student,date="2026-12-04",title="Praticar").status_code,302)
+            self.assertEqual(post("/aula/1/estudo",student,action="question",body="Como medir?").status_code,302)
+            self.assertIn("Como medir?",student.get("/aula/1").get_data(as_text=True))
+            self.assertNotIn("Como medir?",client.get("/aula/1").get_data(as_text=True))
+
+            profile = post("/perfil",student,name="Teste MCP",course="1").get_data(as_text=True)
+            config = json.loads(html.unescape(re.search(r'<pre id="mcp-config">(.*?)</pre>',profile,re.S)[1]))
+            setup = config["mcpServers"]["atelie"]
+
+            async def verify_connector():
+                params = StdioServerParameters(command=sys.executable,args=setup["args"],env=setup["env"])
+                async with stdio_client(params) as (reader,writer), ClientSession(reader,writer) as session:
+                    await session.initialize()
+                    result = await session.call_tool("preparar_projeto",{"curso":1,"objetivo":"perspectiva"})
+                    self.assertFalse(result.isError)
+                    self.assertIn("cubo",str(result))
+                    denied = await session.call_tool("consultar_aula",{"aula":2})
+                    self.assertTrue(denied.isError)
+                    post("/perfil",student,action="revoke",id=1)
+                    revoked = await session.call_tool("listar_cursos")
+                    self.assertTrue(revoked.isError)
+
+            asyncio.run(verify_connector())
+            archive = root / "backup.zip"
+            backup(data,archive)
+            restored = root / "restored"
+            restore(archive,restored)
+            with closing(sqlite3.connect(restored / "biblioteca.sqlite")) as db:
+                restored_video = Path(db.execute("SELECT video FROM lessons WHERE id=1").fetchone()[0])
+                self.assertEqual(restored_video.read_bytes(),video_bytes)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0],0)
