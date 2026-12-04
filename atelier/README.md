@@ -15,9 +15,9 @@ Para compatibilidade no Brave, prefira MP4 com vídeo H.264 e áudio AAC ou WebM
 
 ## Recuperar a senha de administrador
 
-Abra `Gerenciar-Admin.cmd` na pasta `atelier`. O menu mostra qual acervo foi aberto e os nomes de seus administradores. Escolha **2** para redefinir uma senha ou **3** para criar outro administrador. A senha é digitada duas vezes, sem aparecer no terminal. A redefinição mantém os cursos e os dados de estudo e invalida as sessões e conexões MCP anteriores da conta.
+Abra `Gerenciar-Admin.bat` na pasta `atelier`. O menu mostra qual acervo foi aberto e fica disponível até você escolher **0**. Use **1** para listar contas, **2** para redefinir uma senha, **3** para criar outro administrador ou **4** para mudar o nome de login. As opções de senha e renomeação mostram uma lista numerada de contas. A senha é digitada duas vezes, sem aparecer no terminal. A redefinição mantém os cursos e os dados de estudo e invalida as sessões e conexões MCP anteriores da conta.
 
-Para uma cópia de teste, abra o menu no mesmo terminal em que você configurou `ATELIER_DATA`, ou passe a pasta explicitamente, por exemplo `.\Gerenciar-Admin.cmd --dados .\dados-teste`. O utilitário exige acesso local ao arquivo do banco. Para um ambiente hospedado, defina um processo de recuperação com verificação da identidade do administrador.
+Para uma cópia de teste, abra o menu no mesmo terminal em que você configurou `ATELIER_DATA`, ou passe a pasta explicitamente, por exemplo `.\Gerenciar-Admin.bat --dados .\dados-teste`. O utilitário exige acesso local ao arquivo do banco. Para um ambiente hospedado, defina um processo de recuperação com verificação da identidade do administrador.
 
 ## IA local
 

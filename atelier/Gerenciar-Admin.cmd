@@ -9,5 +9,5 @@ if not exist "%~dp0.venv\Scripts\python.exe" (
 )
 "%~dp0.venv\Scripts\python.exe" "%~dp0admin_local.py" %*
 set "result=%errorlevel%"
-if "%~1"=="" pause
+if not "%result%"=="0" pause
 exit /b %result%
