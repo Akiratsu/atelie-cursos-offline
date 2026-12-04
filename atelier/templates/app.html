@@ -155,7 +155,7 @@
 {% if following %}{{ action('next','Concluir e avançar') }}<a class="button" href="{{ url_for('lesson',identifier=following.id) }}">Próxima aula →</a>{% endif %}</div>
 </div><aside class="card syllabus" id="lesson-syllabus"><div class="syllabus-heading"><h2>{{ course.title }}</h2><button type="button" data-syllabus-close aria-label="Ocultar lista de aulas" aria-controls="lesson-syllabus" hidden>×</button></div><p>{{ lessons|selectattr('done')|list|length }} de {{ lessons|length }} aulas concluídas</p>
 <progress value="{{ lessons|selectattr('done')|list|length }}" max="{{ lessons|length }}"></progress>
-{% if course.copilot %}<details><summary>Copiloto de estudo</summary><pre id="copilot">{{ course.copilot }}{{ '\n\n' + lesson.prompt if lesson.prompt else '' }}</pre><button data-copy="copilot">Copiar para a IA</button></details>{% endif %}
+{% if copilot %}<details><summary>Copiloto de estudo</summary><pre id="copilot">{{ copilot }}</pre><button data-copy="copilot">Copiar para a IA</button></details>{% endif %}
 {% for section, items in lessons|sections %}<details {% if lesson.module_id == items[0].module_id %}open{% endif %}><summary><span class="module-heading"><span>{{ section }}</span><small>{{ items|length }} {{ 'aula' if items|length == 1 else 'aulas' }}{% set total = items|sum(attribute='duration') %}{% if total %} · {{ total|duration_label }}{% endif %}</small></span></summary><ul class="entries">
 {% for item in items %}<li><a class="syllabus-lesson" {% if item.id == lesson.id %}aria-current="page"{% endif %} href="{{ url_for('lesson', identifier=item.id) }}"><span aria-hidden="true">{{ '✓' if item.done else '◉' if item.id == lesson.id else '○' }}</span><span>{{ item.title }}{% if item.duration %}<small>{{ item.duration|duration_label }}</small>{% endif %}</span></a></li>{% endfor %}</ul></details>{% endfor %}
 </aside></div>
@@ -176,7 +176,16 @@
 <label>Pasta local dos vídeos<input name="folder" placeholder="Ex.: D:\Cursos\Desenho" value="{{ request.form.get('folder','') if preview else '' }}"></label>
 <div class="actions"><button name="action" value="course">Criar curso vazio</button><button name="action" value="preview">Prévia da pasta</button>{% if preview %}<button class="primary" name="action" value="import">Importar {{ preview|length }} aulas</button>{% endif %}</div></form>
 {% if preview %}<ol class="preview">{% for item in preview %}<li>{{ item }}</li>{% endfor %}</ol>{% endif %}</section>
-<section class="card"><h2>Contas locais</h2><ul class="entries">{% for user in users %}<li>{{ user.name }} · {{ user.role }}</li>{% endfor %}</ul>
+<section class="card"><h2>Contas locais</h2>
+{% for user in users %}
+{% if user.role == 'aluno' %}<details><summary>{{ user.name }} · {{ 'Ativa' if user.active else 'Desativada' }}</summary>
+<form method="post" class="actions">{{ csrf() }}<input type="hidden" name="id" value="{{ user.id }}">
+<button name="action" value="{{ 'disable_user' if user.active else 'enable_user' }}">{{ 'Desativar conta' if user.active else 'Reativar conta' }}</button></form>
+<form method="post" class="actions">{{ csrf() }}<input type="hidden" name="id" value="{{ user.id }}"><label>Nova senha<input type="password" name="password" minlength="8" required autocomplete="new-password"></label><button name="action" value="reset_user">Redefinir senha</button></form>
+<details><summary>Excluir conta permanentemente</summary><p>Apaga matrículas, progresso, favoritos, anotações, dúvidas, agenda e conexões de IA desta conta.</p>
+<form method="post" class="actions">{{ csrf() }}<input type="hidden" name="id" value="{{ user.id }}"><label>Digite o nome da conta<input name="confirmation" required autocomplete="off"></label><button class="danger" name="action" value="delete_user">Excluir conta</button></form></details>
+</details>{% else %}<p>{{ user.name }} · Root</p>{% endif %}
+{% endfor %}
 <form method="post" class="stack">{{ csrf() }}<label>Nome do aluno<input name="name" required></label><label>Senha inicial<input name="password" type="password" minlength="8" required></label><button name="action" value="user">Criar conta de aluno</button></form></section>
 </div>
 <section class="card"><h2>Matrículas</h2><form method="post" class="actions">{{ csrf() }}
@@ -190,9 +199,12 @@
 {{ order('courses',item) }}
 <details><summary>Editar curso</summary><form class="stack" method="post" enctype="multipart/form-data">{{ csrf() }}<input type="hidden" name="id" value="{{ item.id }}">
 <label>Título<input required name="title" value="{{ item.title }}"></label>{{ course_fields(item,trails) }}
-<label>Descrição<textarea name="description">{{ item.description }}</textarea></label><label>Copiloto<textarea name="copilot">{{ item.copilot }}</textarea></label>
+<label>Descrição<textarea name="description">{{ item.description }}</textarea></label><label>Instruções do copiloto para todo o curso<textarea name="copilot">{{ item.copilot }}</textarea></label>
 <button name="action" value="edit_course">Salvar curso</button></form></details>
-<details><summary>Organizar módulos</summary><form class="actions" method="post">{{ csrf() }}<input type="hidden" name="course" value="{{ item.id }}"><label>Novo módulo<input name="title" required></label><button name="action" value="module">Criar módulo</button></form>{% for module in modules if module.course == item.id %}{{ order('modules',module) }}{% endfor %}</details>
+<details><summary>Organizar módulos</summary><form class="actions" method="post">{{ csrf() }}<input type="hidden" name="course" value="{{ item.id }}"><label>Novo módulo<input name="title" required></label><button name="action" value="module">Criar módulo</button></form>
+{% for module in modules if module.course == item.id %}<details><summary>{{ module.title }}</summary>
+<form class="stack" method="post">{{ csrf() }}<input type="hidden" name="id" value="{{ module.id }}"><label>Nome do módulo<input name="title" value="{{ module.title }}" required></label><label>Instruções do copiloto para este módulo<textarea name="copilot">{{ module.copilot }}</textarea></label><button name="action" value="edit_module">Salvar módulo</button></form>
+{{ order('modules',module) }}</details>{% endfor %}</details>
 <details><summary>Adicionar aula e enviar vídeo</summary><form class="stack" method="post" enctype="multipart/form-data" data-upload>{{ csrf() }}<input type="hidden" name="course" value="{{ item.id }}">{{ lesson_fields({},modules,item.id) }}<button name="action" value="lesson">Cadastrar aula</button></form></details>
 {% for entry in lessons if entry.course == item.id %}<details><summary>Editar aula · {{ entry.title }}</summary>
 {{ order('lessons',entry) }}<form class="stack" method="post" enctype="multipart/form-data" data-upload>{{ csrf() }}<input type="hidden" name="id" value="{{ entry.id }}">{{ lesson_fields(entry,modules,item.id) }}

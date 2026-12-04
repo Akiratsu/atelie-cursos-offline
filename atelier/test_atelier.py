@@ -50,6 +50,8 @@ class OfflineFlow(unittest.TestCase):
             self.assertEqual(post("/admin",action="course",title="Perspectiva",trail_id=1,
                                   cover=(cover,"capa.png"),copilot="Desenhe um cubo.").status_code,302)
             self.assertEqual(post("/admin",action="module",course=1,title="Traços").status_code,302)
+            self.assertEqual(post("/admin",action="edit_module",id=1,title="Traços básicos",
+                                  copilot="Pratique linhas paralelas.").status_code,302)
             frame = Image.new("RGB",(64,36),"white")
             sample = root / "sample.mp4"
             with av.open(str(sample),"w") as output:
@@ -81,6 +83,8 @@ class OfflineFlow(unittest.TestCase):
             lesson = client.get("/aula/1").get_data(as_text=True)
             self.assertIn("Comece pelo ponto de fuga.",lesson)
             self.assertIn("1 aula · 7 min",lesson)
+            self.assertIn("Traços básicos",lesson)
+            self.assertIn("Pratique linhas paralelas.",lesson)
             with client.get("/arquivo/video/1",headers={"Range":"bytes=2-4"}) as response:
                 self.assertEqual(response.status_code,206)
                 self.assertEqual(response.data,video_bytes[2:5])
@@ -125,6 +129,7 @@ class OfflineFlow(unittest.TestCase):
                     result = await session.call_tool("preparar_projeto",{"curso":1,"objetivo":"perspectiva"})
                     self.assertFalse(result.isError)
                     self.assertIn("cubo",str(result))
+                    self.assertIn("linhas paralelas",str(result))
                     denied = await session.call_tool("consultar_aula",{"aula":2})
                     self.assertTrue(denied.isError)
                     post("/perfil",student,action="revoke",id=1)
@@ -140,3 +145,16 @@ class OfflineFlow(unittest.TestCase):
                 restored_video = Path(db.execute("SELECT video FROM lessons WHERE id=1").fetchone()[0])
                 self.assertEqual(restored_video.read_bytes(),video_bytes)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0],0)
+            self.assertEqual(post("/admin",action="disable_user",id=2).status_code,302)
+            self.assertEqual(student.get("/aula/1").status_code,302)
+            self.assertEqual(post("/admin",action="enable_user",id=2).status_code,302)
+            self.assertEqual(student.get("/aula/1").status_code,302)
+            self.assertEqual(post("/login",student,name="Aluno",password="fixture-456").status_code,302)
+            self.assertEqual(student.get("/aula/1").status_code,200)
+            self.assertIn("Digite o nome exato",post("/admin",action="delete_user",id=2,
+                          confirmation="outro").get_data(as_text=True))
+            self.assertEqual(post("/admin",action="delete_user",id=2,confirmation="Aluno").status_code,302)
+            self.assertEqual(student.get("/aula/1").status_code,302)
+            with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM study WHERE user=2").fetchone()[0],0)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM users WHERE id=2").fetchone()[0],0)

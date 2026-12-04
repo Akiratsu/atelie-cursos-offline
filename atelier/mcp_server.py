@@ -19,7 +19,7 @@ def access():
         db.row_factory = sqlite3.Row
         try:
             connection = db.execute("""SELECT c.*,u.role FROM connections c JOIN users u ON u.id=c.user
-                                     WHERE c.digest=? AND c.revoked=0""",
+                                     WHERE c.digest=? AND c.revoked=0 AND u.active=1""",
                                     (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
             if not connection:
                 raise ValueError("Conexão inexistente ou revogada.")
@@ -105,7 +105,9 @@ def preparar_projeto(curso: int, objetivo: str) -> dict:
         if curso not in course_ids(db,connection):
             raise ValueError("Curso indisponível.")
         row = db.execute("SELECT title,copilot FROM courses WHERE id=?",(curso,)).fetchone()
+        modules = db.execute("SELECT title,copilot FROM modules WHERE course=? AND copilot<>'' ORDER BY position,id",(curso,))
         return {"curso": row["title"],"objetivo": objetivo[:2000],"instrucoes": row["copilot"],
+                "instrucoes_por_modulo":[dict(module) for module in modules],
                 "referencias": matches}
 
 

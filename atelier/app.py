@@ -76,7 +76,8 @@ def check_session():
         if not token or not hmac.compare_digest(token, request.form.get("csrf", "")):
             abort(403)
     session.setdefault("csrf", secrets.token_hex(24))
-    g.user = db().execute("SELECT id,name,role FROM users WHERE id=?", (session.get("user"),)).fetchone()
+    g.user = db().execute("SELECT id,name,role FROM users WHERE id=? AND active=1 AND auth_epoch=?",
+                         (session.get("user"),session.get("auth_epoch",0))).fetchone()
 
 
 def signed_in(handler):
@@ -250,9 +251,10 @@ def login():
                 if db().execute("SELECT 1 FROM users LIMIT 1").fetchone() is None:
                     db().execute("INSERT INTO users(name,password,role) VALUES(?,?,'root')", (name, digest))
         user = db().execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
-        if user and check_password_hash(user["password"], password):
+        if user and user["active"] and check_password_hash(user["password"], password):
             session.clear()
             session["user"] = user["id"]
+            session["auth_epoch"] = user["auth_epoch"]
             session["csrf"] = secrets.token_hex(24)
             return redirect(url_for("home"))
         error = "Confira suas credenciais. Para criar a conta inicial, use pelo menos oito caracteres."
@@ -380,13 +382,16 @@ def lesson(identifier):
     row = get("lessons", identifier)
     require_course(row["course"])
     course_row = get("courses", row["course"])
+    module = get("modules",row["module_id"])
+    copilot = "\n\n".join(piece for piece in (course_row["copilot"],module["copilot"],row["prompt"]) if piece)
     items = lesson_context(row["course"])
     index = next(index for index, item in enumerate(items) if item["id"] == identifier)
     study = db().execute("SELECT * FROM study WHERE user=? AND lesson=?", (g.user["id"], identifier)).fetchone()
     assets = db().execute("SELECT * FROM resources WHERE lesson=? ORDER BY id", (identifier,)).fetchall()
     questions = db().execute("SELECT * FROM questions WHERE user=? AND lesson=? ORDER BY id",
                              (g.user["id"], identifier)).fetchall()
-    return render_template("app.html", page="lesson", lesson=row, course=course_row, lessons=items, study=study, questions=questions,
+    return render_template("app.html", page="lesson", lesson=row, course=course_row, lessons=items,
+                           study=study, questions=questions, copilot=copilot,
                            assets=assets, previous=items[index-1] if index else None,
                            following=items[index+1] if index+1 < len(items) else None)
 
@@ -592,12 +597,17 @@ def admin():
                     if not title:
                         raise ValueError("Informe o nome da trilha.")
                     named_group(connection,"trails","formation",formation["id"],title)
-                elif action == "module":
-                    course_row = get("courses", request.form.get("course", type=int))
-                    title, = fields("title")
+                elif action in {"module","edit_module"}:
+                    title,copilot = fields("title","copilot")
                     if not title:
                         raise ValueError("Informe o nome do módulo.")
-                    named_group(connection,"modules","course",course_row["id"],title)
+                    if action == "module":
+                        course_row = get("courses", request.form.get("course", type=int))
+                        named_group(connection,"modules","course",course_row["id"],title)
+                    else:
+                        module = get("modules",request.form.get("id",type=int))
+                        connection.execute("UPDATE modules SET title=?,copilot=? WHERE id=?",(title,copilot,module["id"]))
+                        connection.execute("UPDATE lessons SET section=? WHERE module_id=?",(title,module["id"]))
                 elif action == "order":
                     table, = fields("table")
                     if table not in {"trails","courses","modules","lessons"}:
@@ -620,8 +630,33 @@ def admin():
                     name, password = fields("name", "password")
                     if not name or len(password) < 8:
                         raise ValueError("Preencha o nome e use pelo menos oito caracteres na senha.")
-                    connection.execute("INSERT INTO users(name,password,role) VALUES(?,?,'aluno')",
-                                       (name, generate_password_hash(password)))
+                    connection.execute("INSERT INTO users(name,password,role,auth_epoch) VALUES(?,?,'aluno',?)",
+                                       (name, generate_password_hash(password),secrets.randbits(62)))
+                elif action in {"disable_user","enable_user","reset_user","delete_user"}:
+                    student = get("users",request.form.get("id",type=int))
+                    if student["role"] != "aluno":
+                        abort(403)
+                    student_id = student["id"]
+                    epoch = secrets.randbits(62)
+                    if action == "reset_user":
+                        password, = fields("password")
+                        if len(password) < 8:
+                            raise ValueError("Use pelo menos oito caracteres na nova senha.")
+                        connection.execute("UPDATE users SET password=?,auth_epoch=? WHERE id=?",
+                                           (generate_password_hash(password),epoch,student_id))
+                    elif action == "delete_user":
+                        if fields("confirmation")[0] != student["name"]:
+                            raise ValueError("Digite o nome exato da conta para excluir.")
+                        for table in ("connection_reads","connection_courses"):
+                            connection.execute(f"DELETE FROM {table} WHERE connection IN (SELECT id FROM connections WHERE user=?)",(student_id,))
+                        for table in ("connections","enrollments","agenda","questions","xp","study_days","study"):
+                            connection.execute(f"DELETE FROM {table} WHERE user=?",(student_id,))
+                        connection.execute("DELETE FROM users WHERE id=?",(student_id,))
+                    else:
+                        connection.execute("UPDATE users SET active=?,auth_epoch=? WHERE id=?",
+                                           (int(action == "enable_user"),epoch,student_id))
+                    if action in {"disable_user","reset_user"}:
+                        connection.execute("UPDATE connections SET revoked=1 WHERE user=?",(student_id,))
                 elif action in {"course", "preview", "import", "edit_course"}:
                     title, trail, description, copilot = fields("title", "trail", "description", "copilot")
                     if not title:
@@ -732,7 +767,7 @@ def admin():
             error = "Já existe um cadastro com estes dados." if isinstance(exc, sqlite3.IntegrityError) else str(exc)
     courses = db().execute("SELECT * FROM courses ORDER BY title").fetchall()
     lessons = db().execute("SELECT * FROM lessons ORDER BY course,id").fetchall()
-    users = db().execute("SELECT id,name,role FROM users ORDER BY id").fetchall()
+    users = db().execute("SELECT id,name,role,active FROM users ORDER BY id").fetchall()
     formations = db().execute("SELECT * FROM formations ORDER BY id").fetchall()
     trails = db().execute("SELECT t.*,f.title AS formation_title FROM trails t JOIN formations f ON f.id=t.formation ORDER BY t.position,t.id").fetchall()
     modules = db().execute("SELECT * FROM modules ORDER BY position,id").fetchall()

@@ -9,6 +9,8 @@ Plataforma web privada para estudar usando arquivos do próprio PC.
 3. Em **Administração**, crie uma formação, uma trilha e um curso. Use **Adicionar aula e enviar vídeo** para carregar um arquivo por aula. Também é possível indicar uma pasta, conferir a prévia e importar a estrutura. A importação referencia os vídeos no lugar. O envio individual copia o arquivo para o acervo.
 4. Crie contas de aluno e atribua cursos em **Matrículas**. Os alunos têm agenda, estudos, dúvidas e notas próprios.
 
+Em **Contas locais**, abra uma conta de aluno para desativar, reativar, redefinir a senha ou excluir. A desativação mantém os dados de estudo. A exclusão exige digitar o nome da conta. Em **Organizar módulos**, edite o nome e as instruções do copiloto de cada módulo. O botão **Copiar para a IA** na aula reúne as instruções do curso, as do módulo e o prompt daquela aula. As anotações pessoais continuam no painel de estudo da aula.
+
 Para compatibilidade no Brave, prefira MP4 com vídeo H.264 e áudio AAC ou WebM. A duração pode ser preenchida manualmente ou calculada no envio. A pasta de dados padrão é `dados`, configurável com `ATELIER_DATA`.
 
 ## IA local
