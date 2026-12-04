@@ -155,9 +155,19 @@ def process_video(identifier):
 
 @app.context_processor
 def account_summary():
+    from datetime import date, timedelta
     xp = db().execute("SELECT COALESCE(SUM(points),0) FROM xp WHERE user=?",
                       (g.user["id"],)).fetchone()[0] if g.user else 0
-    return {"xp": xp}
+    streak = 0
+    if g.user:
+        days = {row[0] for row in db().execute("SELECT day FROM study_days WHERE user=?", (g.user["id"],))}
+        day = date.today()
+        if day.isoformat() not in days:
+            day -= timedelta(days=1)
+        while day.isoformat() in days:
+            streak += 1
+            day -= timedelta(days=1)
+    return {"xp": xp, "level": xp//50+1, "level_progress": xp%50, "streak": streak}
 
 
 @app.route("/perfil",methods=["GET","POST"])
@@ -261,7 +271,7 @@ def home():
                and (mode != "favoritos" or row["favorite"]) and (mode != "historico" or row["touched"])]
     courses = db().execute("""
         SELECT c.*,t.title AS trail_title,t.formation, COUNT(l.id) AS total,
-        COUNT(DISTINCT l.module_id) AS modules,ROUND(SUM(l.duration)/60) AS minutes,
+        COUNT(DISTINCT l.module_id) AS modules,SUM(l.duration) AS duration,
         COALESCE(SUM(s.done),0) AS done FROM courses c JOIN trails t ON t.id=c.trail_id
         LEFT JOIN lessons l ON l.course=c.id LEFT JOIN study s ON s.lesson=l.id AND s.user=?
         GROUP BY c.id ORDER BY t.position,t.id,c.position,c.id
@@ -298,6 +308,21 @@ def sections(items):
     for row in items:
         groups.setdefault(row["module_title"], []).append(row)
     return groups.items()
+
+
+@app.template_filter("duration_label")
+def duration_label(seconds):
+    if not seconds or seconds <= 0:
+        return ""
+    minutes = max(1, round(seconds / 60))
+    hours, rest = divmod(minutes, 60)
+    return f"{hours}h{rest:02d}" if hours else f"{minutes} min"
+
+
+@app.template_filter("trails")
+def grouped_trails(items):
+    from itertools import groupby
+    return [(group, list(rows)) for group, rows in groupby(items, key=lambda row: (row["trail_id"], row["trail_title"]))]
 
 
 @app.route("/assistente", methods=["GET", "POST"])
@@ -364,6 +389,7 @@ def study(identifier):
                 abort(400)
             db().execute("UPDATE study SET position=?,touched=CURRENT_TIMESTAMP WHERE user=? AND lesson=?",
                          (position, user, identifier))
+            db().execute("INSERT OR IGNORE INTO study_days VALUES(?,date('now','localtime'))", (user,))
             return "", 204
         if action == "notes":
             db().execute("UPDATE study SET note=? WHERE user=? AND lesson=?", (*fields("note"), user, identifier))
@@ -389,6 +415,7 @@ def study(identifier):
         elif action in {"done", "next"}:
             db().execute("UPDATE study SET done=1,touched=CURRENT_TIMESTAMP WHERE user=? AND lesson=?", (user, identifier))
             db().execute("INSERT OR IGNORE INTO xp VALUES(?,?,?,20)", (user,identifier,"lesson"))
+            db().execute("INSERT OR IGNORE INTO study_days VALUES(?,date('now','localtime'))", (user,))
         else:
             abort(400)
     if action == "next":
@@ -452,7 +479,7 @@ def save_upload(field, extensions):
                 if image.width * image.height > 24_000_000:
                     raise ValueError("A imagem pode ter até 24 megapixels.")
                 thumbnail = ImageOps.exif_transpose(image)
-                thumbnail.thumbnail((1024,1024))
+                thumbnail.thumbnail((1080,1920))
                 thumbnail.save(target,format="WEBP")
         except (OSError,UnidentifiedImageError,Image.DecompressionBombError) as exc:
             raise ValueError("Não foi possível abrir a imagem da capa.") from exc
@@ -590,7 +617,7 @@ def admin():
                                         connection.execute("INSERT INTO resources(lesson,title,path) VALUES(?,?,?)",
                                                            (item.lastrowid, asset.name, str(asset.resolve())))
                 elif action in {"lesson", "edit_lesson"}:
-                    section, title, transcript, prompt, tasks = fields("section", "title", "transcript", "prompt", "tasks")
+                    section, title, transcript, prompt, tasks, description = fields("section", "title", "transcript", "prompt", "tasks", "description")
                     if not title:
                         raise ValueError("Informe o título da aula.")
                     section = section or "Aulas"
@@ -617,18 +644,18 @@ def admin():
                     measured = inspect_video(video) if video and not minutes else 0
                     if action == "lesson":
                         cursor = connection.execute(
-                            """INSERT INTO lessons(course,section,title,video,transcript,prompt,tasks,module_id,duration,position)
-                            SELECT ?,?,?,?,?,?,?,?,?,COALESCE(MAX(position),0)+1 FROM lessons WHERE module_id=?""",
-                            (course_id,section,title,video,transcript,prompt,tasks,module_id,(minutes or 0)*60 or measured,module_id))
+                            """INSERT INTO lessons(course,section,title,video,transcript,prompt,tasks,module_id,duration,description,position)
+                            SELECT ?,?,?,?,?,?,?,?,?,?,COALESCE(MAX(position),0)+1 FROM lessons WHERE module_id=?""",
+                            (course_id,section,title,video,transcript,prompt,tasks,module_id,(minutes or 0)*60 or measured,description,module_id))
                         lesson_id = cursor.lastrowid
                     else:
                         row = existing
                         lesson_id = row["id"]
                         connection.execute(
                             """UPDATE lessons SET section=?,title=?,video=?,transcript=?,prompt=?,tasks=?,module_id=?,
-                            duration=?,visual_text=CASE WHEN ?='' THEN visual_text ELSE '' END WHERE id=?""",
+                            duration=?,description=?,visual_text=CASE WHEN ?='' THEN visual_text ELSE '' END WHERE id=?""",
                             (section,title,video or row["video"],transcript,prompt,tasks,module_id,
-                             minutes*60 if minutes else measured if video else row["duration"],video,lesson_id))
+                             minutes*60 if minutes else measured if video else row["duration"],description,video,lesson_id))
                     for field in request.files.getlist("assets"):
                         if not field.filename:
                             continue

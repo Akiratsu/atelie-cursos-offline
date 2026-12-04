@@ -12,6 +12,7 @@ def migrate(db):
             "CREATE TABLE IF NOT EXISTS agenda(id INTEGER PRIMARY KEY, user INTEGER NOT NULL REFERENCES users, date TEXT NOT NULL, title TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS questions(id INTEGER PRIMARY KEY, user INTEGER NOT NULL REFERENCES users, lesson INTEGER NOT NULL REFERENCES lessons, body TEXT NOT NULL, resolved INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS xp(user INTEGER REFERENCES users, lesson INTEGER REFERENCES lessons, activity TEXT, points INTEGER, PRIMARY KEY(user,lesson,activity))",
+            "CREATE TABLE IF NOT EXISTS study_days(user INTEGER NOT NULL REFERENCES users, day TEXT NOT NULL, PRIMARY KEY(user,day))",
             "CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY, user INTEGER NOT NULL REFERENCES users, name TEXT NOT NULL, digest TEXT UNIQUE NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP, last_used TEXT, revoked INTEGER DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS connection_courses(connection INTEGER REFERENCES connections, course INTEGER REFERENCES courses, PRIMARY KEY(connection,course))",
             "CREATE TABLE IF NOT EXISTS connection_reads(connection INTEGER REFERENCES connections, lesson INTEGER REFERENCES lessons, day TEXT, PRIMARY KEY(connection,lesson,day))",
@@ -23,7 +24,8 @@ def migrate(db):
                         "cover": "TEXT NOT NULL DEFAULT ''", "cover_alt": "TEXT NOT NULL DEFAULT ''",
                         "cover_focus": "TEXT NOT NULL DEFAULT 'center'", "direct": "INTEGER NOT NULL DEFAULT 0"},
             "lessons": {"module_id": "INTEGER REFERENCES modules", "position": "INTEGER NOT NULL DEFAULT 0",
-                        "duration": "REAL NOT NULL DEFAULT 0", "visual_text": "TEXT NOT NULL DEFAULT ''"},
+                        "duration": "REAL NOT NULL DEFAULT 0", "visual_text": "TEXT NOT NULL DEFAULT ''",
+                        "description": "TEXT NOT NULL DEFAULT ''"},
         }.items():
             existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
             for name, declaration in columns.items():

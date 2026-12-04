@@ -1,4 +1,38 @@
 const status = document.querySelector('#feedback');
+for (const trail of document.querySelectorAll('.trail')) {
+  const controls = trail.querySelector('[data-trail-controls]');
+  const strip = trail.querySelector('.course-strip');
+  const expand = controls.querySelector('[data-expand]');
+  const arrows = controls.querySelectorAll('[data-scroll]');
+  controls.hidden = false;
+  for (const arrow of arrows) {
+    arrow.addEventListener('click', () => strip.scrollBy({
+      left: Number(arrow.dataset.scroll) * strip.clientWidth * 0.85,
+      behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+    }));
+  }
+  expand.addEventListener('click', () => {
+    const expanded = strip.classList.toggle('expanded');
+    expand.setAttribute('aria-expanded', expanded);
+    expand.textContent = expanded ? 'Mostrar carrossel' : 'Ver todos';
+    for (const arrow of arrows) arrow.hidden = expanded;
+  });
+}
+const sidebar = document.querySelector('#lesson-syllabus');
+if (sidebar) {
+  const show = document.querySelector('[data-syllabus-open]');
+  const hide = document.querySelector('[data-syllabus-close]');
+  hide.hidden = false;
+  const toggle = visible => {
+    sidebar.hidden = !visible;
+    show.hidden = visible;
+    show.setAttribute('aria-expanded', visible);
+    sidebar.closest('.study').classList.toggle('syllabus-closed', !visible);
+    (visible ? hide : show).focus();
+  };
+  hide.addEventListener('click', () => toggle(false));
+  show.addEventListener('click', () => toggle(true));
+}
 for (const input of document.querySelectorAll('[data-cover]')) {
   const form = input.form;
   const image = form.querySelector('.cover-preview');
@@ -95,6 +129,18 @@ if (filter) {
   });
 }
 if (video) {
+  const tools = document.querySelector('[data-player-tools]');
+  tools.hidden = false;
+  for (const button of tools.querySelectorAll('[data-seek]')) {
+    button.addEventListener('click', () => {
+      if (Number.isFinite(video.duration)) {
+        video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + Number(button.dataset.seek)));
+      }
+    });
+  }
+  tools.querySelector('[data-rate]').addEventListener('change', event => {
+    video.playbackRate = Number(event.target.value);
+  });
   const token = video.dataset.csrf;
   let saved = Number(video.dataset.position);
   video.addEventListener('loadedmetadata', () => {

@@ -32,6 +32,8 @@ A verificação posterior na aula logada no Brave confirmou ações de copiar a 
 
 ### Imagens e montagem do catálogo
 
+O catálogo público da referência exibe os cartões em proporção vertical 9:16. O Ateliê recomenda arquivos de 1080 × 1920 px e usa a mesma proporção no cartão e na prévia administrativa. Essa resolução é uma recomendação de exportação, pois a dimensão original dos arquivos da referência não foi confirmada.
+
 - **Capas por curso.** Na criação e na edição, oferecer um campo para selecionar ou arrastar uma imagem do PC, com prévia do cartão, ajuste do enquadramento, texto alternativo e ações para substituir ou remover. Aceitar JPEG, PNG e WebP. Armazenar a imagem na biblioteca local e gerar uma miniatura para o catálogo. Sem capa, mostrar um cartão com o título e uma imagem padrão do Ateliê.
 - **Imagens por contexto.** Permitir capa da formação, capa do curso e imagem opcional para o destaque de retomada. Na aula, permitir anexar imagens de referência e exercícios aos recursos, com prévia ampliada e opção de baixar. As capas e miniaturas entram no backup.
 - **Montagem igual na organização da referência.** O administrador cria a formação que aparece no seletor superior, adiciona trilhas na ordem desejada e coloca cursos independentes dentro de cada trilha. No catálogo, cada trilha tem título, cartões com capa, nome, descrição, duração, quantidade de módulos e aulas e uma ação para ver todos os cursos da trilha. Um curso abre em sua página ou direto na aula, conforme a configuração. A aula exibe o vídeo, materiais e o índice lateral com módulos e aulas na ordem definida.

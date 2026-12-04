@@ -54,12 +54,20 @@ class OfflineFlow(unittest.TestCase):
             video_bytes = sample.read_bytes()
             self.assertEqual(post("/admin",action="lesson",course=1,module=1,title="Linha",
                                   video=(io.BytesIO(video_bytes),"aula.mp4"),
+                                  description="Comece pelo ponto de fuga.",duration="7",
                                   transcript="00:00:02.000 --> 00:00:03.000\nExercício de perspectiva.",
                                   tasks="Praticar").status_code,302)
             invalid = post("/admin",action="edit_lesson",id=1,title="Linha",module=1,
                            video=(io.BytesIO(b"invalido"),"aula.exe"))
             self.assertIn("Formato de arquivo", invalid.get_data(as_text=True))
-            self.assertIn("/arquivo/capa/1",client.get("/?formacao=2").get_data(as_text=True))
+            catalog = client.get("/?formacao=2").get_data(as_text=True)
+            self.assertIn("/arquivo/capa/1",catalog)
+            self.assertIn("Ver todos",catalog)
+            self.assertIn("7 min",catalog)
+            self.assertIn("1080 × 1920 px",client.get("/admin").get_data(as_text=True))
+            lesson = client.get("/aula/1").get_data(as_text=True)
+            self.assertIn("Comece pelo ponto de fuga.",lesson)
+            self.assertIn("1 aula · 7 min",lesson)
             with client.get("/arquivo/video/1",headers={"Range":"bytes=2-4"}) as response:
                 self.assertEqual(response.status_code,206)
                 self.assertEqual(response.data,video_bytes[2:5])
