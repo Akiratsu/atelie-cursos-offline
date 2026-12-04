@@ -18,6 +18,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from catalog import migrate, named_group
 from media_jobs import inspect_video, process
 from knowledge import search
+from local_server import STATUS_PATH, run
 
 ROOT = Path(__file__).parent
 DATA = Path(os.environ.get("ATELIER_DATA", ROOT / "dados")).resolve()
@@ -34,8 +35,14 @@ except FileExistsError:
 
 app = Flask(__name__)
 app.secret_key = key.read_bytes()
-instance_key = hashlib.sha256(f"{os.path.normcase(str(DATA))}:{PORT}".encode()).hexdigest()[:20]
-app.config.update(SESSION_COOKIE_NAME=f"atelie_{instance_key}", SESSION_COOKIE_SAMESITE="Strict", MAX_FORM_MEMORY_SIZE=4 * 1024**2,
+identity = hmac.digest(app.secret_key,os.path.normcase(str(DATA)).encode(),"sha256").hex().encode()
+
+
+def session_cookie(port):
+    return f"atelie_{identity[:20].decode()}_{port}"
+
+
+app.config.update(SESSION_COOKIE_NAME=session_cookie(PORT), SESSION_COOKIE_SAMESITE="Strict", MAX_FORM_MEMORY_SIZE=4 * 1024**2,
                   TRUSTED_HOSTS=["127.0.0.1","localhost"])
 VIDEO = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv"}
 TRANSCRIPT_EXTENSIONS = {".txt", ".srt", ".vtt"}
@@ -75,6 +82,8 @@ with app.app_context():
 
 @app.before_request
 def check_session():
+    if request.path == STATUS_PATH:
+        return identity, 200, {"Cache-Control":"no-store","Content-Type":"text/plain"}
     if request.method == "POST":
         token = session.get("csrf", "")
         if not token or not hmac.compare_digest(token, request.form.get("csrf", "")):
@@ -817,8 +826,15 @@ def admin():
                            media_jobs=media_jobs)
 
 
-if __name__ == "__main__":
+def configure_instance(port):
+    global PORT
+    PORT = port
+    os.environ["ATELIER_PORT"] = str(port)
+    app.config["SESSION_COOKIE_NAME"] = session_cookie(port)
     with app.app_context(), db() as connection:
         connection.execute("""UPDATE media_jobs SET status='erro',detail='Servidor reiniciado. Inicie novamente.'
                             WHERE status IN ('na fila','executando')""")
-    app.run(host="127.0.0.1", port=PORT)
+
+
+if __name__ == "__main__":
+    run(app,DATA,identity,PORT,configure_instance)

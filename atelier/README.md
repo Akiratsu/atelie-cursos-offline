@@ -15,7 +15,7 @@ Para compatibilidade no Brave, prefira MP4 com vídeo H.264 e áudio AAC ou WebM
 
 ### Duas instalações no mesmo PC
 
-Use uma cópia da aplicação e uma pasta de dados independente. Na cópia, coloque `set "ATELIER_PORT=8766"` num arquivo `instancia.local.cmd`, ao lado de `Iniciar.cmd`. Os inicializadores do servidor e do gerenciador de contas leem esse arquivo. Por padrão, cada cópia usa sua própria pasta `dados`. Os logins são separados por pasta e porta. Depois desta atualização, faça login novamente se a sessão anterior expirou.
+Abra `Iniciar.cmd` em cada cópia. Cada pasta usa seu próprio acervo `dados` por padrão. O iniciador reaproveita o servidor se esse acervo já estiver aberto e procura a próxima porta livre se a porta preferida estiver ocupada por outra aplicação. O endereço é exibido no terminal e aberto no navegador padrão. A primeira porta preferida é 8765. Se quiser personalizar, coloque `set "ATELIER_PORT=8766"` num arquivo `instancia.local.cmd` ao lado do inicializador. Para evitar a abertura automática do navegador, defina `ATELIER_OPEN_BROWSER=0`. Os logins são separados por acervo e porta.
 
 ## Recuperar a senha de administrador
 

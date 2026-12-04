@@ -14,8 +14,7 @@ if errorlevel 1 (
     ".venv\Scripts\python.exe" -m pip install -r requirements.txt
     if errorlevel 1 goto erro
 )
-if not defined ATELIER_PORT set "ATELIER_PORT=8765"
-echo Abra http://127.0.0.1:%ATELIER_PORT% no Brave.
+if not defined ATELIER_OPEN_BROWSER set "ATELIER_OPEN_BROWSER=1"
 ".venv\Scripts\python.exe" app.py
 if errorlevel 1 goto erro
 exit /b
