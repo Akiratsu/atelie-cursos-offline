@@ -36,6 +36,8 @@ app.secret_key = key.read_bytes()
 app.config.update(SESSION_COOKIE_SAMESITE="Strict", MAX_FORM_MEMORY_SIZE=4 * 1024**2,
                   TRUSTED_HOSTS=["127.0.0.1","localhost"])
 VIDEO = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv"}
+TRANSCRIPT_EXTENSIONS = {".txt", ".srt", ".vtt"}
+TRANSCRIPT_LIMIT = 8 * 1024**2
 jobs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="atelie-media")
 
 SCHEMA = """
@@ -103,6 +105,22 @@ def get(table, identifier):
 
 def fields(*names):
     return tuple(request.form.get(name, "").strip() for name in names)
+
+
+def read_transcript(stream):
+    data = stream.read(TRANSCRIPT_LIMIT + 1)
+    if len(data) > TRANSCRIPT_LIMIT:
+        raise ValueError("A transcrição pode ter até 8 MiB.")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16")
+    else:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("cp1252", errors="replace")
+    if "\x00" in text:
+        raise ValueError("Use um arquivo de texto válido para a transcrição.")
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def allowed(user, course):
@@ -394,6 +412,17 @@ def lesson(identifier):
                            study=study, questions=questions, copilot=copilot,
                            assets=assets, previous=items[index-1] if index else None,
                            following=items[index+1] if index+1 < len(items) else None)
+
+
+@app.get("/aula/<int:identifier>/transcricao.txt")
+@signed_in
+def transcript_file(identifier):
+    row = get("lessons",identifier)
+    require_course(row["course"])
+    if not row["transcript"]:
+        abort(404)
+    return send_file(io.BytesIO(row["transcript"].encode("utf-8")),mimetype="text/plain",
+                     download_name=f"transcricao-aula-{identifier}.txt",as_attachment=True)
 
 
 @app.post("/aula/<int:identifier>/estudo")
@@ -702,13 +731,15 @@ def admin():
                                     """INSERT INTO lessons(course,section,title,video,transcript,prompt,tasks,module_id,duration,position)
                                     SELECT ?,?,?,?,?,?,?,?,?,COALESCE(MAX(position),0)+1 FROM lessons WHERE module_id=?""",
                                     (cursor.lastrowid,section,path.stem,str(path.resolve()),"","","",module,duration,module))
-                                for suffix in (".srt", ".vtt", ".txt", ".pdf", ".png", ".jpg", ".zip"):
+                                for suffix in (".txt", ".srt", ".vtt", ".pdf", ".png", ".jpg", ".zip"):
                                     asset = path.with_suffix(suffix)
                                     if not asset.is_file():
                                         continue
-                                    if suffix in {".srt", ".vtt", ".txt"}:
+                                    if suffix in TRANSCRIPT_EXTENSIONS:
+                                        with asset.open("rb") as stream:
+                                            transcript = read_transcript(stream)
                                         connection.execute("UPDATE lessons SET transcript=? WHERE id=?",
-                                                           (asset.read_text(encoding="utf-8-sig", errors="replace"), item.lastrowid))
+                                                           (transcript,item.lastrowid))
                                     else:
                                         connection.execute("INSERT INTO resources(lesson,title,path) VALUES(?,?,?)",
                                                            (item.lastrowid, asset.name, str(asset.resolve())))
@@ -719,10 +750,9 @@ def admin():
                     section = section or "Aulas"
                     subtitle = request.files.get("subtitle")
                     if subtitle and subtitle.filename:
-                        transcript = subtitle.read(8 * 1024**2 + 1)
-                        if len(transcript) > 8 * 1024**2:
-                            raise ValueError("A transcrição pode ter até 8 MiB.")
-                        transcript = transcript.decode("utf-8-sig", errors="replace")
+                        if Path(subtitle.filename).suffix.lower() not in TRANSCRIPT_EXTENSIONS:
+                            raise ValueError("Envie a transcrição em TXT, SRT ou VTT.")
+                        transcript = read_transcript(subtitle.stream)
                     existing = get("lessons", request.form.get("id", type=int)) if action == "edit_lesson" else None
                     course_id = existing["course"] if existing else get("courses",request.form.get("course",type=int))["id"]
                     module_id = request.form.get("module",type=int)

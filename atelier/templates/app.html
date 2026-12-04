@@ -44,7 +44,8 @@
 <label>Duração em minutos<input type="number" name="duration" min="0" step=".01" value="{{ (item.duration|default(0)/60)|round(2) }}"></label>
 <label>Materiais da aula<input type="file" name="assets" multiple></label>
 <label>Arquivo de transcrição<input type="file" name="subtitle" accept=".srt,.vtt,.txt"></label>
-<label>Transcrição<textarea name="transcript">{{ item.transcript|default('') }}</textarea></label>
+<p class="field-help">Use TXT para texto corrido ou SRT/VTT para trechos com tempo. O arquivo enviado substitui o texto abaixo.</p>
+<label>Transcrição (ou cole o texto aqui)<textarea name="transcript">{{ item.transcript|default('') }}</textarea></label>
 <label>Prompt ou código<textarea name="prompt">{{ item.prompt|default('') }}</textarea></label>
 <label>Tarefas, uma por linha<textarea name="tasks">{{ item.tasks|default('') }}</textarea></label>
 {% endmacro %}
@@ -139,7 +140,10 @@
 </div><p id="feedback" role="status"></p>
 {% if lesson.video %}<video controls preload="metadata" src="{{ url_for('file', kind='video', identifier=lesson.id) }}" data-position="{{ study.position if study else 0 }}" data-study="{{ url_for('study', identifier=lesson.id) }}" data-csrf="{{ session.csrf }}"></video>{% else %}<p class="card">Aula sem vídeo cadastrado.</p>{% endif %}
 {% if lesson.video %}<div class="actions player-tools" data-player-tools hidden><button type="button" data-seek="-10">−10 s</button><button type="button" data-seek="10">+10 s</button><label>Velocidade<select data-rate><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select></label></div>{% endif %}
-{% if lesson.transcript %}<details class="card"><summary>Transcrição</summary><input id="find-transcript" placeholder="Filtrar linhas da transcrição" aria-label="Buscar na transcrição"><pre id="transcript">{{ lesson.transcript }}</pre><div id="transcript-results"></div></details>{% endif %}
+{% if lesson.transcript %}<details class="card"><summary>Transcrição</summary>
+<div class="actions"><button type="button" data-copy="transcript">Copiar texto completo</button><a class="button" href="{{ url_for('transcript_file',identifier=lesson.id) }}">Baixar TXT</a></div>
+<label>Buscar na transcrição<input id="find-transcript" type="search"></label>
+<div class="transcript-text" id="transcript">{{ lesson.transcript }}</div><div id="transcript-results" aria-live="polite"></div></details>{% endif %}
 {% if lesson.prompt %}<details class="card"><summary>Prompt ou código</summary><pre id="prompt">{{ lesson.prompt }}</pre><button data-copy="prompt">Copiar</button></details>{% endif %}
 {% if assets %}<section class="card"><h2>Recursos</h2><ul class="entries">{% for asset in assets %}<li>{% if asset.title.lower().endswith(('.jpg','.jpeg','.png','.webp')) %}<a target="_blank" rel="noopener" href="{{ url_for('file',kind='imagem',identifier=asset.id) }}">Visualizar imagem</a> · {% endif %}<a download="{{ asset.title }}" href="{{ url_for('file',kind='recurso',identifier=asset.id) }}">{{ asset.title }} ↓</a></li>{% endfor %}</ul></section>{% endif %}
 <section class="card"><h2>Tarefas</h2>

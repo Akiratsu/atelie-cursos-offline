@@ -58,6 +58,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22rem;overflow:auto;b
 .preview{max-height:18rem;overflow:auto}
 .error{background:#f3d8d1;padding:1rem;border-radius:7px;color:#6e2619}
 .field-help{font-size:.9rem;margin:0}
+.transcript-text{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto;padding:.8rem 0;line-height:1.7}
 .formation-banner{display:block;margin:.75rem 0 1.5rem;border-radius:14px;overflow:hidden;background:var(--paper)}
 .formation-banner img{display:block;width:100%;aspect-ratio:16/5;object-fit:contain}
 @media(max-width:650px){.formation-banner img{aspect-ratio:4/3}}

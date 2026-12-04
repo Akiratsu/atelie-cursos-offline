@@ -102,7 +102,8 @@ const filter = document.querySelector('#find-transcript');
 if (filter) {
   const raw = document.querySelector('#transcript');
   const output = document.querySelector('#transcript-results');
-  const blocks = raw.textContent.split(/\r?\n\s*\r?\n/);
+  const timed = /\d{2}:\d{2}[.,]\d+\s*-->/.test(raw.textContent);
+  const blocks = raw.textContent.split(timed ? /\r?\n\s*\r?\n/ : /\r?\n/);
   filter.addEventListener('input', () => {
     const term = filter.value.trim().toLocaleLowerCase();
     raw.hidden = Boolean(term);
