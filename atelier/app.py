@@ -480,6 +480,23 @@ def study(identifier):
     return redirect(url_for("lesson", identifier=identifier))
 
 
+def cover_image(path, size, focus="center"):
+    from PIL import Image, ImageOps
+    if not path or not Path(path).is_file():
+        abort(404)
+    centers = {"top": (.5, 0), "bottom": (.5, 1), "left": (0, .5), "right": (1, .5)}
+    try:
+        with Image.open(path, formats=["JPEG","PNG","WEBP"]) as image:
+            framed = ImageOps.fit(image,size,Image.Resampling.LANCZOS,
+                                  centering=centers.get(focus,(.5,.5)))
+            output = io.BytesIO()
+            framed.save(output,format="WEBP")
+            output.seek(0)
+            return send_file(output,mimetype="image/webp",max_age=0)
+    except OSError:
+        abort(404)
+
+
 @app.get("/arquivo/<kind>/<int:identifier>")
 @signed_in
 def file(kind, identifier):
@@ -498,28 +515,17 @@ def file(kind, identifier):
             path = course_row["cover"] or course_row["horizontal_cover"]
         else:
             path = course_row["horizontal_cover"] or course_row["cover"]
-        if not path or not Path(path).is_file():
-            abort(404)
-        from PIL import Image, ImageOps
         size = (607,1080) if kind == "capa" else (1080,607)
-        focus = {"top":(.5,0),"bottom":(.5,1),"left":(0,.5),"right":(1,.5)}
-        try:
-            with Image.open(path, formats=["JPEG","PNG","WEBP"]) as image:
-                framed = ImageOps.fit(image,size,Image.Resampling.LANCZOS,
-                                      centering=focus.get(course_row["cover_focus"],(.5,.5)))
-                output = io.BytesIO()
-                framed.save(output,format="WEBP")
-                output.seek(0)
-                return send_file(output,mimetype="image/webp",max_age=0)
-        except OSError:
-            abort(404)
+        return cover_image(path,size,course_row["cover_focus"])
     elif kind in {"formacao","formacao-mobile"}:
         formation = get("formations",identifier)
         if g.user["role"] != "root" and not db().execute("""SELECT 1 FROM enrollments e
             JOIN courses c ON c.id=e.course JOIN trails t ON t.id=c.trail_id
             WHERE e.user=? AND t.formation=?""",(g.user["id"],identifier)).fetchone():
             abort(404)
-        path = formation["cover" if kind == "formacao" else "mobile_cover"]
+        if kind == "formacao":
+            return cover_image(formation["cover"] or formation["mobile_cover"],(1080,607))
+        return cover_image(formation["mobile_cover"] or formation["cover"],(607,1080))
     else:
         abort(404)
     if not path or not Path(path).is_file():
@@ -552,7 +558,7 @@ def save_upload(field, extensions):
     if suffix not in extensions:
         raise ValueError("Formato de arquivo incompatível.")
     image_sizes = {"cover":(1920,1920),"horizontal_cover":(1920,1920),
-                   "formation_cover":(1920,600),"formation_mobile":(1200,900)}
+                   "formation_cover":(1920,1920),"formation_mobile":(1920,1920)}
     if field in image_sizes:
         from PIL import Image, ImageOps, UnidentifiedImageError
         target = MEDIA / f"{uuid4().hex}.webp"
