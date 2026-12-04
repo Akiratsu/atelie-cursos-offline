@@ -20,7 +20,8 @@ from media_jobs import inspect_video, process
 from knowledge import search
 
 ROOT = Path(__file__).parent
-DATA = Path(os.environ.get("ATELIER_DATA", ROOT / "dados"))
+DATA = Path(os.environ.get("ATELIER_DATA", ROOT / "dados")).resolve()
+PORT = int(os.environ.get("ATELIER_PORT", "8765"))
 DATA.mkdir(parents=True, exist_ok=True)
 MEDIA = DATA / "arquivos"
 MEDIA.mkdir(exist_ok=True)
@@ -33,7 +34,8 @@ except FileExistsError:
 
 app = Flask(__name__)
 app.secret_key = key.read_bytes()
-app.config.update(SESSION_COOKIE_SAMESITE="Strict", MAX_FORM_MEMORY_SIZE=4 * 1024**2,
+instance_key = hashlib.sha256(f"{os.path.normcase(str(DATA))}:{PORT}".encode()).hexdigest()[:20]
+app.config.update(SESSION_COOKIE_NAME=f"atelie_{instance_key}", SESSION_COOKIE_SAMESITE="Strict", MAX_FORM_MEMORY_SIZE=4 * 1024**2,
                   TRUSTED_HOSTS=["127.0.0.1","localhost"])
 VIDEO = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv"}
 TRANSCRIPT_EXTENSIONS = {".txt", ".srt", ".vtt"}
@@ -228,7 +230,8 @@ def profile():
     if token:
         import sys
         config = json.dumps({"mcpServers":{"atelie":{"command":sys.executable,
-            "args":[str(ROOT / "mcp_server.py")],"env":{"ATELIER_MCP_TOKEN":token,"ATELIER_DATA":str(DATA.resolve())}}}},
+            "args":[str(ROOT / "mcp_server.py")],"env":{"ATELIER_MCP_TOKEN":token,"ATELIER_DATA":str(DATA),
+                                 "ATELIER_PORT":str(PORT)}}}},
             ensure_ascii=False,indent=2)
     from flask import make_response
     response = make_response(render_template("app.html",page="profile",connections=rows,courses=courses,config=config))
@@ -818,4 +821,4 @@ if __name__ == "__main__":
     with app.app_context(), db() as connection:
         connection.execute("""UPDATE media_jobs SET status='erro',detail='Servidor reiniciado. Inicie novamente.'
                             WHERE status IN ('na fila','executando')""")
-    app.run(host="127.0.0.1", port=int(os.environ.get("ATELIER_PORT", "8765")))
+    app.run(host="127.0.0.1", port=PORT)

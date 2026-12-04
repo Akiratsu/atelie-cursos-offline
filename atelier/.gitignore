@@ -1,3 +1,5 @@
 .venv/
 dados/
+dados-*/
+instancia.local.cmd
 __pycache__/

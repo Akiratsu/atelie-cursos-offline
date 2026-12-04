@@ -1,5 +1,6 @@
 @echo off
 cd /d "%~dp0"
+if exist "%~dp0instancia.local.cmd" call "%~dp0instancia.local.cmd"
 if not exist ".venv\Scripts\python.exe" (
     if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" (
         "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" -m venv .venv

@@ -13,6 +13,10 @@ Em **Contas locais**, abra uma conta de aluno para desativar, reativar, redefini
 
 Para compatibilidade no Brave, prefira MP4 com vídeo H.264 e áudio AAC ou WebM. A duração pode ser preenchida manualmente ou calculada no envio. A pasta de dados padrão é `dados`, configurável com `ATELIER_DATA`.
 
+### Duas instalações no mesmo PC
+
+Use uma cópia da aplicação e uma pasta de dados independente. Na cópia, coloque `set "ATELIER_PORT=8766"` num arquivo `instancia.local.cmd`, ao lado de `Iniciar.cmd`. Os inicializadores do servidor e do gerenciador de contas leem esse arquivo. Por padrão, cada cópia usa sua própria pasta `dados`. Os logins são separados por pasta e porta. Depois desta atualização, faça login novamente se a sessão anterior expirou.
+
 ## Recuperar a senha de administrador
 
 Abra `Gerenciar-Admin.bat` na pasta `atelier`. O menu mostra qual acervo foi aberto e fica disponível até você escolher **0**. Use **1** para listar contas, **2** para redefinir uma senha, **3** para criar outro administrador ou **4** para mudar o nome de login. As opções de senha e renomeação mostram uma lista numerada de contas. A senha é digitada duas vezes, sem aparecer no terminal. A redefinição mantém os cursos e os dados de estudo e invalida as sessões e conexões MCP anteriores da conta.
