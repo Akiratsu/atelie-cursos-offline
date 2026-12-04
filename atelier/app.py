@@ -170,6 +170,17 @@ def account_summary():
     return {"xp": xp, "level": xp//50+1, "level_progress": xp%50, "streak": streak}
 
 
+@app.get("/progresso")
+@signed_in
+def progress():
+    user = g.user["id"]
+    events = db().execute("""SELECT x.*,l.title,l.course FROM xp x JOIN lessons l ON l.id=x.lesson
+        WHERE x.user=? ORDER BY x.lesson DESC,x.activity""", (user,)).fetchall()
+    completed = db().execute("SELECT COUNT(*) FROM study WHERE user=? AND done=1", (user,)).fetchone()[0]
+    return render_template("app.html",page="progress",events=[row for row in events if allowed(g.user,row["course"])],
+                           completed=completed)
+
+
 @app.route("/perfil",methods=["GET","POST"])
 @signed_in
 def profile():
@@ -260,7 +271,7 @@ def home():
     mode = request.args.get("ver", "")
     term = request.args.get("q", "").strip()
     rows = db().execute("""
-        SELECT l.id,l.title,c.id AS course_id,c.title AS course,s.position,s.done,s.favorite,s.touched
+        SELECT l.id,l.title,c.id AS course_id,c.title AS course,s.position,s.done,s.favorite,s.touched,s.note
         FROM lessons l JOIN courses c ON c.id=l.course LEFT JOIN study s ON s.lesson=l.id AND s.user=?
         ORDER BY s.touched DESC,l.id
     """, (g.user["id"],)).fetchall()
@@ -268,7 +279,8 @@ def home():
     last = next((row for row in rows if row["touched"] and not row["done"]), None)
     visible = [row for row in rows if
                (not term or term.casefold() in f"{row['title']} {row['course']}".casefold())
-               and (mode != "favoritos" or row["favorite"]) and (mode != "historico" or row["touched"])]
+               and (mode != "favoritos" or row["favorite"]) and (mode != "historico" or row["touched"])
+               and (mode != "anotacoes" or row["note"])]
     courses = db().execute("""
         SELECT c.*,t.title AS trail_title,t.formation, COUNT(l.id) AS total,
         COUNT(DISTINCT l.module_id) AS modules,SUM(l.duration) AS duration,
@@ -277,10 +289,18 @@ def home():
         GROUP BY c.id ORDER BY t.position,t.id,c.position,c.id
     """, (g.user["id"],)).fetchall()
     formations = db().execute("SELECT * FROM formations ORDER BY id").fetchall()
-    selected = request.args.get("formacao", type=int) or formations[0]["id"]
+    if g.user["role"] != "root":
+        permitted = {row[0] for row in db().execute("""SELECT DISTINCT t.formation FROM enrollments e
+            JOIN courses c ON c.id=e.course JOIN trails t ON t.id=c.trail_id WHERE e.user=?""",(g.user["id"],))}
+        formations = [row for row in formations if row["id"] in permitted]
+    selected = request.args.get("formacao", type=int) or session.get("formation")
+    formation = next((row for row in formations if row["id"] == selected), formations[0] if formations else None)
+    selected = formation["id"] if formation else None
+    if selected:
+        session["formation"] = selected
     courses = [row for row in courses if row["formation"] == selected and allowed(g.user,row["id"])]
     return render_template("app.html", page="home", courses=courses, last=last, rows=visible, mode=mode, term=term,
-                           formations=formations, selected=selected)
+                           formations=formations, selected=selected, formation=formation)
 
 
 def lesson_context(course_id):
@@ -440,6 +460,13 @@ def file(kind, identifier):
     elif kind == "capa":
         require_course(identifier)
         path = get("courses", identifier)["cover"]
+    elif kind in {"formacao","formacao-mobile"}:
+        formation = get("formations",identifier)
+        if g.user["role"] != "root" and not db().execute("""SELECT 1 FROM enrollments e
+            JOIN courses c ON c.id=e.course JOIN trails t ON t.id=c.trail_id
+            WHERE e.user=? AND t.formation=?""",(g.user["id"],identifier)).fetchone():
+            abort(404)
+        path = formation["cover" if kind == "formacao" else "mobile_cover"]
     else:
         abort(404)
     if not path or not Path(path).is_file():
@@ -471,7 +498,8 @@ def save_upload(field, extensions):
     suffix = Path(item.filename).suffix.lower()
     if suffix not in extensions:
         raise ValueError("Formato de arquivo incompatível.")
-    if field == "cover":
+    image_sizes = {"cover":(1080,1920),"formation_cover":(1920,600),"formation_mobile":(1200,900)}
+    if field in image_sizes:
         from PIL import Image, ImageOps, UnidentifiedImageError
         target = MEDIA / f"{uuid4().hex}.webp"
         try:
@@ -479,7 +507,7 @@ def save_upload(field, extensions):
                 if image.width * image.height > 24_000_000:
                     raise ValueError("A imagem pode ter até 24 megapixels.")
                 thumbnail = ImageOps.exif_transpose(image)
-                thumbnail.thumbnail((1080,1920))
+                thumbnail.thumbnail(image_sizes[field])
                 thumbnail.save(target,format="WEBP")
         except (OSError,UnidentifiedImageError,Image.DecompressionBombError) as exc:
             raise ValueError("Não foi possível abrir a imagem da capa.") from exc
@@ -522,11 +550,22 @@ def admin():
         action, = fields("action")
         try:
             with db() as connection:
-                if action == "formation":
+                if action in {"formation","edit_formation"}:
                     title, = fields("title")
                     if not title:
                         raise ValueError("Informe o nome da formação.")
-                    connection.execute("INSERT INTO formations(title) VALUES(?)", (title,))
+                    covers = {".jpg",".jpeg",".png",".webp"}
+                    cover = save_upload("formation_cover",covers)
+                    mobile = save_upload("formation_mobile",covers)
+                    alt, = fields("cover_alt")
+                    if action == "formation":
+                        connection.execute("INSERT INTO formations(title,cover,mobile_cover,cover_alt) VALUES(?,?,?,?)",
+                                           (title,cover,mobile,alt))
+                    else:
+                        row = get("formations",request.form.get("id",type=int))
+                        connection.execute("UPDATE formations SET title=?,cover=?,mobile_cover=?,cover_alt=? WHERE id=?",
+                                           (title,"" if "remove_cover" in request.form else cover or row["cover"],
+                                            "" if "remove_mobile" in request.form else mobile or row["mobile_cover"],alt,row["id"]))
                 elif action == "trail":
                     formation = get("formations", request.form.get("formation", type=int))
                     title, = fields("title")

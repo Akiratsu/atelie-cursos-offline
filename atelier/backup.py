@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from zipfile import ZIP_STORED, ZipFile
 
 DEFAULT_DATA = Path(os.environ.get("ATELIER_DATA", Path(__file__).parent / "dados"))
-COLUMNS = (("courses","cover"),("lessons","video"),("resources","path"))
+COLUMNS = (("formations","cover"),("formations","mobile_cover"),("courses","cover"),("lessons","video"),("resources","path"))
 
 
 def backup(data, output):
@@ -24,6 +24,8 @@ def backup(data, output):
             with ZipFile(output,"x",compression=ZIP_STORED) as archive, closing(sqlite3.connect(snapshot)) as db:
                 files = {}
                 for table,column in COLUMNS:
+                    if column not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+                        continue
                     for identifier, path in db.execute(f"SELECT id,{column} FROM {table} WHERE {column}<>''").fetchall():
                         original = Path(path).resolve()
                         if not original.is_file():
@@ -70,6 +72,8 @@ def restore(archive_path, destination):
             if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                 raise ValueError("Banco do backup inválido.")
             for table,column in COLUMNS:
+                if column not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+                    continue
                 for identifier,path in db.execute(f"SELECT id,{column} FROM {table} WHERE {column}<>''").fetchall():
                     if path not in names or not path.startswith("arquivos/"):
                         raise ValueError("O backup contém referências incompletas.")

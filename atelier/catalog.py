@@ -20,6 +20,8 @@ def migrate(db):
         ):
             db.execute(statement)
         for table, columns in {
+            "formations": {"cover": "TEXT NOT NULL DEFAULT ''", "mobile_cover": "TEXT NOT NULL DEFAULT ''",
+                           "cover_alt": "TEXT NOT NULL DEFAULT ''"},
             "courses": {"trail_id": "INTEGER REFERENCES trails", "position": "INTEGER NOT NULL DEFAULT 0",
                         "cover": "TEXT NOT NULL DEFAULT ''", "cover_alt": "TEXT NOT NULL DEFAULT ''",
                         "cover_focus": "TEXT NOT NULL DEFAULT 'center'", "direct": "INTEGER NOT NULL DEFAULT 0"},
