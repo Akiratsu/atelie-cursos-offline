@@ -20,12 +20,16 @@
 {% macro course_fields(item, trails) %}
 <label>Trilha<select name="trail_id"><option value="">Usar nome de trilha abaixo</option>{% for trail in trails %}<option value="{{ trail.id }}" {% if item.trail_id|default(0) == trail.id or request.form.get('trail_id') == trail.id|string %}selected{% endif %}>{{ trail.formation_title }} / {{ trail.title }}</option>{% endfor %}</select></label>
 <label>Nova trilha na formação padrão<input name="trail" value="{{ item.trail|default(request.form.get('trail','')) }}"></label>
-<label>Capa do curso<input type="file" name="cover" accept="image/jpeg,image/png,image/webp" data-cover></label>
-<p class="field-help"><strong>Formato vertical 9:16.</strong> Tamanho recomendado: <strong>1080 × 1920 px</strong>. Aceita JPEG, PNG e WebP. Outras proporções são recortadas conforme o enquadramento selecionado.</p>
-<img class="cover-preview" alt="Prévia do enquadramento" {% if item.cover|default('') %}src="{{ url_for('file',kind='capa',identifier=item.id) }}"{% else %}hidden{% endif %}>
+<label>Capa vertical do curso<input type="file" name="cover" accept="image/jpeg,image/png,image/webp" data-cover="vertical"></label>
+<p class="field-help"><strong>607 × 1080 px</strong> para o carrossel. Aceita JPEG, PNG e WebP.</p>
+<img class="cover-preview" data-cover-preview="vertical" alt="Prévia vertical" {% if item.cover|default('') or item.horizontal_cover|default('') %}src="{{ url_for('file',kind='capa',identifier=item.id) }}"{% else %}hidden{% endif %}>
+<label>Capa horizontal do curso<input type="file" name="horizontal_cover" accept="image/jpeg,image/png,image/webp" data-cover="horizontal"></label>
+<p class="field-help"><strong>1080 × 607 px</strong> para a apresentação do curso. Se enviar só uma capa, ela será usada nos dois formatos, com recorte conforme o enquadramento.</p>
+<img class="cover-preview horizontal" data-cover-preview="horizontal" alt="Prévia horizontal" {% if item.cover|default('') or item.horizontal_cover|default('') %}src="{{ url_for('file',kind='capa-horizontal',identifier=item.id) }}"{% else %}hidden{% endif %}>
 <label>Descrição da imagem<input name="cover_alt" value="{{ item.cover_alt|default('') }}"></label>
 <label>Enquadramento<select name="focus"><option value="center">Centro</option>{% for value,label in [('top','Topo'),('bottom','Base'),('left','Esquerda'),('right','Direita')] %}<option value="{{ value }}" {% if item.cover_focus|default('') == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
 {% if item.cover|default('') %}<label class="check"><input type="checkbox" name="remove_cover">Remover capa</label>{% endif %}
+{% if item.horizontal_cover|default('') %}<label class="check"><input type="checkbox" name="remove_horizontal">Remover capa horizontal</label>{% endif %}
 <label class="check"><input type="checkbox" name="direct" {% if item.direct|default(1) %}checked{% endif %}>Abrir diretamente na primeira aula</label>
 {% endmacro %}
 {% macro action(name, label) %}
@@ -84,7 +88,7 @@
 <div class="course-strip" id="trail-{{ trail[0] }}">
 {% for item in items %}
 <a class="course-card" href="{{ url_for('course', identifier=item.id) }}">
-{% if item.cover %}<img class="cover" loading="lazy" src="{{ url_for('file',kind='capa',identifier=item.id) }}" alt="{{ item.cover_alt }}" style="object-position:{{ item.cover_focus }}">{% else %}<span class="course-icon" aria-hidden="true">✎</span>{% endif %}
+{% if item.cover or item.horizontal_cover %}<img class="cover" loading="lazy" src="{{ url_for('file',kind='capa',identifier=item.id) }}" alt="{{ item.cover_alt }}">{% else %}<span class="course-icon" aria-hidden="true">✎</span>{% endif %}
 <div class="course-caption"><h3>{{ item.title }}</h3>
 <div class="course-reveal">{% if item.description %}<p>{{ item.description }}</p>{% endif %}
 <div class="course-stats"><span>{{ item.total }} {{ 'aula' if item.total == 1 else 'aulas' }}</span>{% if item.modules > 1 %}<span>{{ item.modules }} módulos</span>{% endif %}{% if item.duration %}<span>{{ item.duration|duration_label }}</span>{% endif %}</div>
@@ -117,6 +121,7 @@
 {% else %}<section class="card"><p>Para ativar o assistente, inicie o Ollama no PC e configure <code>ATELIER_OLLAMA_MODEL</code> com o nome de um modelo local. A biblioteca e o copiloto copiável ficam disponíveis normalmente.</p></section>{% endif %}
 {% elif page == 'course' %}
 <p><a href="/">← Biblioteca</a></p><h1>{{ course.title }}</h1><p>{{ course.description }}</p>
+{% if course.cover or course.horizontal_cover %}<img class="course-hero" src="{{ url_for('file',kind='capa-horizontal',identifier=course.id) }}" alt="{{ course.cover_alt }}">{% endif %}
 {% for section, items in lessons|sections %}<section class="card"><h2>{{ section }}</h2><ul class="entries">
 {% for item in items %}<li><a href="{{ url_for('lesson', identifier=item.id) }}">{{ '✓ ' if item.done else '' }}{{ item.title }}</a></li>{% endfor %}
 </ul></section>{% else %}<p>Este curso ainda não tem aulas.</p>{% endfor %}

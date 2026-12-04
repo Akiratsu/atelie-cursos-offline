@@ -71,7 +71,13 @@ class OfflineFlow(unittest.TestCase):
             self.assertIn("/arquivo/formacao/2",catalog)
             self.assertIn("Ver todos",catalog)
             self.assertIn("7 min",catalog)
-            self.assertIn("1080 × 1920 px",client.get("/admin").get_data(as_text=True))
+            admin = client.get("/admin").get_data(as_text=True)
+            self.assertIn("607 × 1080 px",admin)
+            self.assertIn("1080 × 607 px",admin)
+            for variant, dimensions in (("capa",(607,1080)),("capa-horizontal",(1080,607))):
+                with client.get(f"/arquivo/{variant}/1") as response:
+                    self.assertEqual(response.mimetype,"image/webp")
+                    self.assertEqual(Image.open(io.BytesIO(response.data)).size,dimensions)
             lesson = client.get("/aula/1").get_data(as_text=True)
             self.assertIn("Comece pelo ponto de fuga.",lesson)
             self.assertIn("1 aula · 7 min",lesson)

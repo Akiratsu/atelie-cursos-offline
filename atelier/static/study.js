@@ -35,7 +35,7 @@ if (sidebar) {
 }
 for (const input of document.querySelectorAll('[data-cover]')) {
   const form = input.form;
-  const image = form.querySelector('.cover-preview');
+  const image = form.querySelector('[data-cover-preview="' + input.dataset.cover + '"]');
   const focus = form.elements.focus;
   let temporary;
   const original = image.getAttribute('src');

@@ -32,7 +32,7 @@ A verificação posterior na aula logada no Brave confirmou ações de copiar a 
 
 ### Imagens e montagem do catálogo
 
-O catálogo público da referência exibe os cartões em proporção vertical 9:16. O Ateliê recomenda arquivos de 1080 × 1920 px e usa a mesma proporção no cartão e na prévia administrativa. Essa resolução é uma recomendação de exportação, pois a dimensão original dos arquivos da referência não foi confirmada.
+As capturas do inspetor de imagens da referência mostram capas verticais de 607 × 1080 px e horizontais de 1080 × 607 px. O Ateliê usa esses tamanhos nas capas de curso. O painel aceita uma imagem por formato e reaproveita a disponível quando apenas uma é enviada. O enquadramento é aplicado ao gerar a imagem de apresentação.
 
 O banner público de formação é renderizado em 16:5 no desktop e 4:3 no celular. O painel do Ateliê recomenda 1920 × 600 px e 1200 × 900 px, respectivamente, com campos independentes e reaproveitamento da outra imagem quando apenas uma for enviada. Em Administração, o atalho para a área do aluno abre a biblioteca na conta atual. Uma conta de aluno matriculada é usada para validar as restrições de acesso.
 

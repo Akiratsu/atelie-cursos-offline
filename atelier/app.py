@@ -457,9 +457,28 @@ def file(kind, identifier):
         resource = get("resources", identifier)
         require_course(get("lessons", resource["lesson"])["course"])
         path = resource["path"]
-    elif kind == "capa":
+    elif kind in {"capa","capa-horizontal"}:
         require_course(identifier)
-        path = get("courses", identifier)["cover"]
+        course_row = get("courses", identifier)
+        if kind == "capa":
+            path = course_row["cover"] or course_row["horizontal_cover"]
+        else:
+            path = course_row["horizontal_cover"] or course_row["cover"]
+        if not path or not Path(path).is_file():
+            abort(404)
+        from PIL import Image, ImageOps
+        size = (607,1080) if kind == "capa" else (1080,607)
+        focus = {"top":(.5,0),"bottom":(.5,1),"left":(0,.5),"right":(1,.5)}
+        try:
+            with Image.open(path, formats=["JPEG","PNG","WEBP"]) as image:
+                framed = ImageOps.fit(image,size,Image.Resampling.LANCZOS,
+                                      centering=focus.get(course_row["cover_focus"],(.5,.5)))
+                output = io.BytesIO()
+                framed.save(output,format="WEBP")
+                output.seek(0)
+                return send_file(output,mimetype="image/webp",max_age=0)
+        except OSError:
+            abort(404)
     elif kind in {"formacao","formacao-mobile"}:
         formation = get("formations",identifier)
         if g.user["role"] != "root" and not db().execute("""SELECT 1 FROM enrollments e
@@ -498,7 +517,8 @@ def save_upload(field, extensions):
     suffix = Path(item.filename).suffix.lower()
     if suffix not in extensions:
         raise ValueError("Formato de arquivo incompatível.")
-    image_sizes = {"cover":(1080,1920),"formation_cover":(1920,600),"formation_mobile":(1200,900)}
+    image_sizes = {"cover":(1920,1920),"horizontal_cover":(1920,1920),
+                   "formation_cover":(1920,600),"formation_mobile":(1200,900)}
     if field in image_sizes:
         from PIL import Image, ImageOps, UnidentifiedImageError
         target = MEDIA / f"{uuid4().hex}.webp"
@@ -619,19 +639,21 @@ def admin():
                             trail = trail or "Sem trilha"
                             trail_id = named_group(connection,"trails","formation",formation,trail)
                         cover = save_upload("cover", {".jpg",".jpeg",".png",".webp"})
+                        horizontal = save_upload("horizontal_cover", {".jpg",".jpeg",".png",".webp"})
                         cover_alt, focus = fields("cover_alt","focus")
                         focus = focus if focus in {"center","top","bottom","left","right"} else "center"
                         direct = int("direct" in request.form)
                     if action == "edit_course":
                         course_row = get("courses", request.form.get("id", type=int))
                         image = "" if "remove_cover" in request.form else cover or course_row["cover"]
+                        landscape = "" if "remove_horizontal" in request.form else horizontal or course_row["horizontal_cover"]
                         connection.execute("""UPDATE courses SET title=?,trail=?,description=?,copilot=?,trail_id=?,
-                                           cover=?,cover_alt=?,cover_focus=?,direct=? WHERE id=?""",
-                                           (title,trail,description,copilot,trail_id,image,cover_alt,focus,direct,course_row["id"]))
+                                           cover=?,horizontal_cover=?,cover_alt=?,cover_focus=?,direct=? WHERE id=?""",
+                                           (title,trail,description,copilot,trail_id,image,landscape,cover_alt,focus,direct,course_row["id"]))
                     elif action != "preview":
-                        cursor = connection.execute("""INSERT INTO courses(title,trail,description,copilot,trail_id,cover,cover_alt,cover_focus,direct,position)
-                                                    SELECT ?,?,?,?,?,?,?,?,?,COALESCE(MAX(position),0)+1 FROM courses WHERE trail_id=?""",
-                                                    (title,trail,description,copilot,trail_id,cover,cover_alt,focus,direct,trail_id))
+                        cursor = connection.execute("""INSERT INTO courses(title,trail,description,copilot,trail_id,cover,horizontal_cover,cover_alt,cover_focus,direct,position)
+                                                    SELECT ?,?,?,?,?,?,?,?,?,?,COALESCE(MAX(position),0)+1 FROM courses WHERE trail_id=?""",
+                                                    (title,trail,description,copilot,trail_id,cover,horizontal,cover_alt,focus,direct,trail_id))
                         if action == "import":
                             for path in videos:
                                 parent = path.parent.relative_to(root)

@@ -9,7 +9,8 @@ from pathlib import Path, PurePosixPath
 from zipfile import ZIP_STORED, ZipFile
 
 DEFAULT_DATA = Path(os.environ.get("ATELIER_DATA", Path(__file__).parent / "dados"))
-COLUMNS = (("formations","cover"),("formations","mobile_cover"),("courses","cover"),("lessons","video"),("resources","path"))
+COLUMNS = (("formations","cover"),("formations","mobile_cover"),("courses","cover"),
+           ("courses","horizontal_cover"),("lessons","video"),("resources","path"))
 
 
 def backup(data, output):

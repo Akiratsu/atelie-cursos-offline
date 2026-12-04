@@ -34,7 +34,9 @@ progress{display:block;width:100%;accent-color:var(--accent);margin:.5rem 0 1rem
 input,textarea{font:inherit;color:var(--ink);padding:.55rem .7rem;border:1px solid var(--line);border-radius:7px;background:white;width:100%;min-width:0}
 select{font:inherit;color:var(--ink);padding:.55rem .7rem;border:1px solid var(--line);border-radius:7px;background:white;max-width:100%}
 .actions:has(label){align-items:end;margin:.65rem 0}
-.cover-preview{display:block;width:min(100%,13rem);aspect-ratio:9/16;object-fit:cover;border-radius:8px;margin-bottom:.85rem;background:#e9d9bf}
+.cover-preview{display:block;width:min(100%,13rem);aspect-ratio:607/1080;object-fit:cover;border-radius:8px;margin-bottom:.85rem;background:#e9d9bf}
+.cover-preview.horizontal,.course-hero{width:min(100%,28rem);aspect-ratio:1080/607}
+.course-hero{display:block;object-fit:cover;border-radius:8px;margin-bottom:1.25rem}
 .cover-preview[hidden]{display:none}
 textarea{resize:vertical;min-height:4rem}
 label{font-weight:600;display:grid;gap:.2rem}
@@ -74,7 +76,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22rem;overflow:auto;b
 .trail-controls[hidden],.player-tools[hidden],.syllabus[hidden]{display:none}
 .course-strip{display:grid;grid-auto-flow:column;grid-auto-columns:clamp(11rem,20vw,14rem);gap:1rem;overflow:auto;padding:.65rem .25rem .95rem;scroll-snap-type:x proximity}
 .course-strip.expanded{grid-auto-flow:row;grid-template-columns:repeat(auto-fill,minmax(min(100%,11rem),1fr));overflow:visible}
-.course-card{position:relative;isolation:isolate;display:block;aspect-ratio:9/16;overflow:hidden;scroll-snap-align:start;border-radius:12px;background:#4c3426;color:#fff5e7;box-shadow:0 4px 12px #35221826}
+.course-card{position:relative;isolation:isolate;display:block;aspect-ratio:607/1080;overflow:hidden;scroll-snap-align:start;border-radius:12px;background:#4c3426;color:#fff5e7;box-shadow:0 4px 12px #35221826}
 .course-card:hover,.course-card:focus-visible{color:#fff5e7;text-decoration:none;outline:3px solid #995a3d;outline-offset:2px}
 .course-card .cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .course-card .course-icon{position:absolute;inset:0;display:grid;place-items:center;width:auto;height:auto;margin:0;border-radius:0;color:#fff0d9;background:linear-gradient(148deg,#b98954,#59382c 72%);font-size:4rem}
