@@ -3,3 +3,6 @@ dados/
 dados-*/
 instancia.local.cmd
 __pycache__/
+frontend/node_modules/
+
+frontend/*.tsbuildinfo

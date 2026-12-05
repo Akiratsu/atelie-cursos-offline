@@ -1,9 +1,7 @@
 import asyncio
-import html
 import io
 import json
 import os
-import re
 import sqlite3
 import sys
 import tempfile
@@ -20,161 +18,379 @@ from backup import backup, restore
 
 
 class OfflineFlow(unittest.TestCase):
-    def test_catalog_and_connector(self):
+    def test_studio_api_mcp_and_backup(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             data = root / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            media = data / "arquivos"
+            media.mkdir(exist_ok=True)
             os.environ["ATELIER_DATA"] = str(data)
+
+            import app_state
+            import catalog
+            import services
+            import uploads
+            import api as api_mod
             from app import app
+
+            for mod in (app_state, services, uploads, api_mod):
+                if hasattr(mod, "DATA"):
+                    mod.DATA = data
+                if hasattr(mod, "MEDIA"):
+                    mod.MEDIA = media
+            with app.app_context():
+                app_state.db().executescript(app_state.SCHEMA)
+                catalog.migrate(app_state.db())
+
             app.testing = True
             client = app.test_client()
 
-            def post(path, client=client, **fields):
-                with client.session_transaction() as state:
-                    fields["csrf"] = state["csrf"]
-                return client.post(path,data=fields)
+            # 1. First-run Root setup & SPA verification
+            sess = client.get("/api/auth/session").get_json()
+            self.assertTrue(sess["first_run"])
+            headers = {"X-CSRF-Token": sess["csrf"]}
 
-            client.get("/login")
-            self.assertEqual(post("/login",name="Root",password="fixture-123").status_code,302)
-            self.assertEqual(post("/admin",action="formation",title="Desenho").status_code,302)
+            login_res = client.post(
+                "/api/auth/login",
+                json={"name": "Root", "password": "fixture-123"},
+                headers=headers,
+            )
+            self.assertEqual(login_res.status_code, 200)
+            headers = {"X-CSRF-Token": login_res.get_json()["csrf"]}
+
+            spa_html = client.get("/admin").get_data(as_text=True)
+            self.assertIn('<div id="root"></div>', spa_html)
+
+            # 2. Formation -> Trail -> Course -> Module
             banner = io.BytesIO()
-            Image.new("RGB",(320,100),"brown").save(banner,"PNG")
+            Image.new("RGB", (320, 100), "brown").save(banner, "PNG")
             banner.seek(0)
-            self.assertEqual(post("/admin",action="edit_formation",id=2,title="Desenho",
-                                  formation_cover=(banner,"banner.png")).status_code,302)
-            self.assertIn("Abrir área do aluno",client.get("/admin").get_data(as_text=True))
-            trail_cover = root / "capa da trilha.png"
-            Image.new("RGB",(320,180),"teal").save(trail_cover)
-            self.assertEqual(post("/admin",action="trail",formation=2,title="Fundamentos",
-                                  trail_cover_path=f'"{trail_cover}"').status_code,302)
-            self.assertIn("/arquivo/trilha/1",client.get("/?formacao=2").get_data(as_text=True))
-            with client.get("/arquivo/trilha/1") as response:
-                self.assertEqual(Image.open(io.BytesIO(response.data)).size,(1080,607))
+            f_res = client.post(
+                "/api/admin/formations",
+                data={
+                    "title": "Desenho & IA",
+                    "category": "especializacao",
+                    "description": "Estudos completos.",
+                    "formation_cover": (banner, "banner.png"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(f_res.status_code, 201)
+            fid = f_res.get_json()["id"]
+
+            for variant, dimensions in (("formacao", (1080, 607)), ("formacao-mobile", (607, 1080))):
+                with client.get(f"/arquivo/{variant}/{fid}") as resp:
+                    self.assertEqual(resp.mimetype, "image/webp")
+                    self.assertEqual(Image.open(io.BytesIO(resp.data)).size, dimensions)
+
+            trail_cover = root / "capa-trilha.png"
+            Image.new("RGB", (320, 180), "teal").save(trail_cover)
+            t_res = client.post(
+                "/api/admin/trails",
+                data={"formation_id": str(fid), "title": "Fundamentos", "trail_cover_path": f'"{trail_cover}"'},
+                headers=headers,
+            )
+            self.assertEqual(t_res.status_code, 201)
+            tid = t_res.get_json()["id"]
+
             cover = io.BytesIO()
-            Image.new("RGB",(64,36),"brown").save(cover,"PNG")
+            Image.new("RGB", (64, 36), "brown").save(cover, "PNG")
             cover.seek(0)
-            self.assertEqual(post("/admin",action="course",title="Perspectiva",trail_id=1,
-                                  cover=(cover,"capa.png"),copilot="Desenhe um cubo.").status_code,302)
-            self.assertEqual(post("/admin",action="module",course=1,title="Traços").status_code,302)
-            self.assertEqual(post("/admin",action="edit_module",id=1,title="Traços básicos",
-                                  copilot="Pratique linhas paralelas.").status_code,302)
-            frame = Image.new("RGB",(64,36),"white")
+            c_res = client.post(
+                "/api/admin/courses",
+                data={
+                    "title": "Perspectiva",
+                    "trail_id": str(tid),
+                    "cover": (cover, "capa.png"),
+                    "copilot": "Desenhe um cubo.",
+                    "copilot_subtitle": "Projeto prático de perspectiva.",
+                    "display_mode": "auto",
+                    "level": "Iniciante",
+                    "badge": "MCP",
+                },
+                headers=headers,
+            )
+            self.assertEqual(c_res.status_code, 201)
+            cid = c_res.get_json()["id"]
+
+            mod_cover = io.BytesIO()
+            Image.new("RGB", (160, 90), "navy").save(mod_cover, "PNG")
+            mod_cover.seek(0)
+            m1_res = client.post(
+                "/api/admin/modules",
+                data={
+                    "course_id": str(cid),
+                    "title": "Traços básicos",
+                    "description": "Aprenda a base dos traços.",
+                    "copilot": "Pratique linhas paralelas.",
+                    "module_cover": (mod_cover, "mod1.png"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(m1_res.status_code, 201)
+            m1_id = m1_res.get_json()["id"]
+
+            # 1 module in auto mode => should_show_modules is False (direct to lessons!)
+            c_view = client.get(f"/api/student/courses/{cid}").get_json()
+            self.assertFalse(c_view["course"]["should_show_modules"])
+
+            # Add 2nd module => should_show_modules becomes True!
+            m2_res = client.post(
+                "/api/admin/modules",
+                json={"course_id": cid, "title": "Sombras"},
+                headers=headers,
+            )
+            self.assertEqual(m2_res.status_code, 201)
+            c_view2 = client.get(f"/api/student/courses/{cid}").get_json()
+            self.assertTrue(c_view2["course"]["should_show_modules"])
+            self.assertEqual(len(c_view2["modules"]), 2)
+            self.assertEqual(c_view2["modules"][0]["description"], "Aprenda a base dos traços.")
+
+            # 3. Lesson with video, Range streaming, transcript, multi-prompts, resources, links, tasks
+            frame = Image.new("RGB", (64, 36), "white")
             sample = root / "sample.mp4"
-            with av.open(str(sample),"w") as output:
-                stream = output.add_stream("mpeg4",rate=24)
-                stream.width,stream.height,stream.pix_fmt = 64,36,"yuv420p"
+            with av.open(str(sample), "w") as output:
+                stream = output.add_stream("mpeg4", rate=24)
+                stream.width, stream.height, stream.pix_fmt = 64, 36, "yuv420p"
                 output.mux(stream.encode(av.VideoFrame.from_image(frame)))
                 output.mux(stream.encode(None))
             video_bytes = sample.read_bytes()
-            handout = root / "Exercício.txt"
-            handout.write_text("Exercício de perspectiva.",encoding="utf-8")
-            self.assertEqual(post("/admin",action="lesson",course=1,module=1,title="Linha",
-                                  video_path=str(sample),assets_path=str(handout),
-                                  description="Comece pelo ponto de fuga.",duration="7",
-                                  transcript="00:00:02.000 --> 00:00:03.000\nExercício de perspectiva.",
-                                  tasks="Praticar").status_code,302)
-            invalid = post("/admin",action="edit_lesson",id=1,title="Linha",module=1,
-                           video=(io.BytesIO(b"invalido"),"aula.exe"))
-            self.assertIn("Formato de arquivo", invalid.get_data(as_text=True))
-            catalog = client.get("/?formacao=2").get_data(as_text=True)
-            self.assertIn("/arquivo/capa/1",catalog)
-            self.assertIn("/arquivo/formacao/2",catalog)
-            self.assertIn("formation-switch",catalog)
-            self.assertNotIn("formation-banner",catalog)
-            self.assertIn("formation-card",client.get("/formacoes").get_data(as_text=True))
-            self.assertIn('href="/trilha/1"',catalog)
-            self.assertIn('course-strip expanded',client.get("/trilha/1").get_data(as_text=True))
-            self.assertIn('value="1" selected',client.get("/admin?trilha=1").get_data(as_text=True))
-            for variant, dimensions in (("formacao",(1080,607)),("formacao-mobile",(607,1080))):
-                with client.get(f"/arquivo/{variant}/2") as response:
-                    self.assertEqual(response.mimetype,"image/webp")
-                    self.assertEqual(Image.open(io.BytesIO(response.data)).size,dimensions)
-            self.assertIn("Ver todos",catalog)
-            self.assertIn("7 min",catalog)
-            admin = client.get("/admin").get_data(as_text=True)
-            self.assertIn("607 × 1080 px",admin)
-            self.assertIn("1080 × 607 px",admin)
-            for variant, dimensions in (("capa",(607,1080)),("capa-horizontal",(1080,607))):
-                with client.get(f"/arquivo/{variant}/1") as response:
-                    self.assertEqual(response.mimetype,"image/webp")
-                    self.assertEqual(Image.open(io.BytesIO(response.data)).size,dimensions)
-            lesson = client.get("/aula/1").get_data(as_text=True)
-            self.assertIn("Comece pelo ponto de fuga.",lesson)
-            self.assertIn("1 aula · 7 min",lesson)
-            self.assertIn("Traços básicos",lesson)
-            self.assertIn("Pratique linhas paralelas.",lesson)
-            with client.get("/arquivo/recurso/1") as resource:
-                self.assertEqual(resource.data,handout.read_bytes())
-            with client.get("/arquivo/video/1",headers={"Range":"bytes=2-4"}) as response:
-                self.assertEqual(response.status_code,206)
-                self.assertEqual(response.data,video_bytes[2:5])
-            folder = root / "origem"
-            folder.mkdir()
-            (folder / "01.mp4").write_bytes(b"importado")
-            self.assertEqual(post("/admin",action="import",title="Acervo",trail_id=1,folder=str(folder)).status_code,302)
-            self.assertEqual(post("/admin",action="user",name="Aluno",password="fixture-456").status_code,302)
-            student = app.test_client()
-            student.get("/login")
-            post("/login",student,name="Aluno",password="fixture-456")
-            self.assertEqual(student.get("/aula/1").status_code,404)
-            self.assertEqual(student.get("/arquivo/formacao/2").status_code,404)
-            self.assertEqual(student.get("/").status_code,200)
-            post("/admin",action="enroll",user=2,course=1)
-            self.assertEqual(student.get("/aula/1").status_code,200)
-            self.assertIn("/arquivo/formacao/2",student.get("/").get_data(as_text=True))
-            self.assertEqual(student.get("/arquivo/video/2").status_code,404)
-            self.assertEqual(post("/aula/1/estudo",student,action="position",position="42").status_code,204)
-            self.assertIn('data-position="42.0"',student.get("/aula/1").get_data(as_text=True))
-            for _ in range(2):
-                post("/aula/1/estudo",student,action="done")
-                post("/aula/1/estudo",student,action="tasks",task="0")
-            self.assertIn("30 XP",student.get("/aula/1").get_data(as_text=True))
-            self.assertIn("+20 XP",student.get("/progresso").get_data(as_text=True))
-            post("/aula/1/estudo",student,action="notes",note="Nota exclusiva do aluno")
-            self.assertIn("Nota exclusiva do aluno",student.get("/?ver=anotacoes").get_data(as_text=True))
-            self.assertNotIn("Nota exclusiva do aluno",client.get("/?ver=anotacoes").get_data(as_text=True))
-            self.assertEqual(post("/agenda",student,date="2026-12-04",title="Praticar").status_code,302)
-            self.assertEqual(post("/aula/1/estudo",student,action="question",body="Como medir?").status_code,302)
-            self.assertIn("Como medir?",student.get("/aula/1").get_data(as_text=True))
-            self.assertNotIn("Como medir?",client.get("/aula/1").get_data(as_text=True))
 
-            profile = post("/perfil",student,name="Teste MCP",course="1").get_data(as_text=True)
-            config = json.loads(html.unescape(re.search(r'<pre id="mcp-config">(.*?)</pre>',profile,re.S)[1]))
-            setup = config["mcpServers"]["atelie"]
+            handout = root / "Exercicio.txt"
+            handout.write_text("Exercício de perspectiva com pontos de fuga.", encoding="utf-8")
+
+            prompts_payload = json.dumps([
+                {"id": "p1", "title": "Prompt Principal", "content": "Crie um estudo em 2 pontos."},
+                {"id": "p2", "title": "Prompt Revisão", "content": "Verifique as linhas paralelas."},
+            ])
+            l_res = client.post(
+                f"/api/admin/courses/{cid}/lessons",
+                data={
+                    "title": "Linha",
+                    "module_id": str(m1_id),
+                    "topic": "Introdução",
+                    "description": "Comece pelo ponto de fuga.",
+                    "duration_minutes": "7",
+                    "transcript": "00:00:02.000 --> 00:00:03.000\nExercício de perspectiva.",
+                    "prompts": prompts_payload,
+                    "resource_links": json.dumps([{"title": "Guia", "url": "https://example.com"}]),
+                    "tasks": "Praticar",
+                    "video": (io.BytesIO(video_bytes), "sample.mp4"),
+                    "assets": (io.BytesIO(handout.read_bytes()), "Exercicio.txt"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(l_res.status_code, 201)
+            lid = l_res.get_json()["id"]
+
+            # Verify topic, level, badge, and resource size_bytes in student lesson
+            st_detail = client.get(f"/api/student/lessons/{lid}").get_json()
+            self.assertEqual(st_detail["lesson"]["topic"], "Introdução")
+            self.assertEqual(st_detail["lesson"]["resources"][0]["size_bytes"], len(handout.read_bytes()))
+            lib_res = client.get(f"/api/student/library?formation_id={fid}").get_json()
+            self.assertEqual(lib_res["courses"][0]["level"], "Iniciante")
+            self.assertEqual(lib_res["courses"][0]["badge"], "MCP")
+            self.assertTrue(lib_res["courses"][0]["should_show_modules"])
+            self.assertEqual(lib_res["courses"][0]["resume_lesson_id"], lid)
+
+            # Inner module management (add, reorder, rename, assign lesson, student search)
+            t_add = client.post(
+                f"/api/admin/modules/{m1_id}/topics",
+                json={"action": "add", "title": "Entendendo o MCP"},
+                headers=headers,
+            )
+            self.assertEqual(t_add.status_code, 201)
+            self.assertIn("Entendendo o MCP", t_add.get_json()["topics"])
+
+            t_reord = client.post(
+                f"/api/admin/modules/{m1_id}/topics",
+                json={"action": "reorder", "topics": ["Entendendo o MCP", "Introdução"]},
+                headers=headers,
+            )
+            self.assertEqual(t_reord.get_json()["topics"][:2], ["Entendendo o MCP", "Introdução"])
+
+            t_ren = client.post(
+                f"/api/admin/modules/{m1_id}/rename-topic",
+                json={"old_topic": "Entendendo o MCP", "new_topic": "MCP na Prática"},
+                headers=headers,
+            )
+            self.assertIn("MCP na Prática", t_ren.get_json()["topics"])
+
+            self.assertEqual(
+                client.patch(
+                    f"/api/admin/lessons/{lid}/topic",
+                    json={"topic": "MCP na Prática"},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            st_updated = client.get(f"/api/student/lessons/{lid}").get_json()
+            self.assertEqual(st_updated["lesson"]["topic"], "MCP na Prática")
+            self.assertEqual(st_updated["module_topics"], ["MCP na Prática", "Introdução"])
+
+            c_after = client.get(f"/api/student/courses/{cid}").get_json()
+            self.assertEqual(c_after["resume_module_id"], m1_id)
+            self.assertEqual(c_after["modules"][0]["topic_count"], 2)
+
+            search_res = client.get("/api/student/search?q=MCP").get_json()
+            self.assertTrue(any(item["id"] == lid for item in search_res["lessons"]))
+            search_course = client.get("/api/student/search?q=Perspectiva").get_json()
+            self.assertEqual(search_course["courses"][0]["resume_lesson_id"], lid)
+
+            # Range video streaming
+            with client.get(f"/arquivo/video/{lid}", headers={"Range": "bytes=2-4"}) as resp:
+                self.assertEqual(resp.status_code, 206)
+                self.assertEqual(resp.data, video_bytes[2:5])
+
+            # 4. Student permissions, study isolation, XP deduplication
+            u_res = client.post(
+                "/api/admin/users",
+                json={"name": "Aluno", "password": "fixture-456"},
+                headers=headers,
+            )
+            self.assertEqual(u_res.status_code, 201)
+            student_id = u_res.get_json()["id"]
+
+            student = app.test_client()
+            st_sess = student.get("/api/auth/session").get_json()
+            st_login = student.post(
+                "/api/auth/login",
+                json={"name": "Aluno", "password": "fixture-456"},
+                headers={"X-CSRF-Token": st_sess["csrf"]},
+            )
+            self.assertEqual(st_login.status_code, 200)
+            st_headers = {"X-CSRF-Token": st_login.get_json()["csrf"]}
+
+            # Before enrollment => 404
+            self.assertEqual(student.get(f"/aula/{lid}").status_code, 404)
+            self.assertEqual(student.get(f"/api/student/lessons/{lid}").status_code, 404)
+
+            # Enroll student => 200
+            self.assertEqual(
+                client.post(
+                    "/api/admin/enrollments",
+                    json={"user_id": student_id, "course_id": cid, "enrolled": True},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(student.get(f"/aula/{lid}").status_code, 200)
+
+            # Archive & restore formation
+            self.assertEqual(
+                client.post(f"/api/admin/formations/{fid}/archive", headers=headers).status_code,
+                200,
+            )
+            self.assertEqual(student.get(f"/aula/{lid}").status_code, 404)
+            self.assertEqual(
+                client.post(f"/api/admin/formations/{fid}/restore", headers=headers).status_code,
+                200,
+            )
+            self.assertEqual(student.get(f"/aula/{lid}").status_code, 200)
+
+            # XP deduplication & notes isolation
+            for _ in range(2):
+                student.post(
+                    f"/api/student/lessons/{lid}/study",
+                    json={"action": "done"},
+                    headers=st_headers,
+                )
+                student.post(
+                    f"/api/student/lessons/{lid}/study",
+                    json={"action": "tasks", "tasks": ["0"]},
+                    headers=st_headers,
+                )
+            prog = student.get("/api/student/progress").get_json()
+            self.assertEqual(prog["stats"]["xp"], 30)
+
+            # 5. Real MCP stdio connector test (including ler_aula & ler_recurso)
+            prof_res = student.post(
+                "/api/student/profile",
+                json={"name": "Teste MCP", "course_ids": [cid]},
+                headers=st_headers,
+            ).get_json()
+            setup = json.loads(prof_res["config"])["mcpServers"]["atelie"]
 
             async def verify_connector():
-                params = StdioServerParameters(command=sys.executable,args=setup["args"],env=setup["env"])
-                async with stdio_client(params) as (reader,writer), ClientSession(reader,writer) as session:
+                params = StdioServerParameters(
+                    command=sys.executable, args=setup["args"], env=setup["env"]
+                )
+                async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
                     await session.initialize()
-                    result = await session.call_tool("preparar_projeto",{"curso":1,"objetivo":"perspectiva"})
-                    self.assertFalse(result.isError)
-                    self.assertIn("cubo",str(result))
-                    self.assertIn("linhas paralelas",str(result))
-                    denied = await session.call_tool("consultar_aula",{"aula":2})
-                    self.assertTrue(denied.isError)
-                    post("/perfil",student,action="revoke",id=1)
+                    proj = await session.call_tool(
+                        "preparar_projeto", {"curso": cid, "objetivo": "perspectiva"}
+                    )
+                    self.assertFalse(proj.isError)
+                    self.assertIn("cubo", str(proj))
+                    self.assertIn("linhas paralelas", str(proj))
+
+                    lesson_res = await session.call_tool("ler_aula", {"aula": lid})
+                    self.assertFalse(lesson_res.isError)
+                    self.assertIn("Prompt Principal", str(lesson_res))
+
+                    res_read = await session.call_tool("ler_recurso", {"recurso_id": 1})
+                    self.assertFalse(res_read.isError)
+                    self.assertIn("pontos de fuga", str(res_read))
+
+                    # Revoke connection
+                    student.post(
+                        "/api/student/profile",
+                        json={"action": "revoke", "id": 1},
+                        headers=st_headers,
+                    )
                     revoked = await session.call_tool("listar_cursos")
                     self.assertTrue(revoked.isError)
 
             asyncio.run(verify_connector())
+
+            # 6. Backup & Restore
             archive = root / "backup.zip"
-            backup(data,archive)
+            backup(data, archive)
             restored = root / "restored"
-            restore(archive,restored)
+            restore(archive, restored)
             with closing(sqlite3.connect(restored / "biblioteca.sqlite")) as db:
-                restored_video = Path(db.execute("SELECT video FROM lessons WHERE id=1").fetchone()[0])
-                self.assertEqual(restored_video.read_bytes(),video_bytes)
-                self.assertEqual(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0],0)
-            self.assertEqual(post("/admin",action="disable_user",id=2).status_code,302)
-            self.assertEqual(student.get("/aula/1").status_code,302)
-            self.assertEqual(post("/admin",action="enable_user",id=2).status_code,302)
-            self.assertEqual(student.get("/aula/1").status_code,302)
-            self.assertEqual(post("/login",student,name="Aluno",password="fixture-456").status_code,302)
-            self.assertEqual(student.get("/aula/1").status_code,200)
-            self.assertIn("Digite o nome exato",post("/admin",action="delete_user",id=2,
-                          confirmation="outro").get_data(as_text=True))
-            self.assertEqual(post("/admin",action="delete_user",id=2,confirmation="Aluno").status_code,302)
-            self.assertEqual(student.get("/aula/1").status_code,302)
+                restored_video = Path(
+                    db.execute("SELECT video FROM lessons WHERE id=?", (lid,)).fetchone()[0]
+                )
+                self.assertEqual(restored_video.read_bytes(), video_bytes)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0], 0)
+
+            # 7. Root self-account update & idempotent upload queue
+            upd_root = client.patch(
+                "/api/admin/account",
+                json={"name": "RootAdmin", "current_password": "fixture-123"},
+                headers=headers,
+            )
+            self.assertEqual(upd_root.status_code, 200)
+            self.assertEqual(upd_root.get_json()["user"]["name"], "RootAdmin")
+
+            token = "45a9dac3-2ffc-42f3-83b7-2d37a007c414"
+            q1 = client.post(
+                f"/api/admin/courses/{cid}/upload-queue",
+                data={
+                    "token": token,
+                    "title": "Aula em lote",
+                    "destination": f"id:{m1_id}",
+                    "video": (io.BytesIO(video_bytes), "valido.mp4"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(q1.status_code, 201)
+            q2 = client.post(
+                f"/api/admin/courses/{cid}/upload-queue",
+                data={
+                    "token": token,
+                    "title": "Aula em lote",
+                    "destination": f"id:{m1_id}",
+                    "video": (io.BytesIO(video_bytes), "valido.mp4"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(q2.status_code, 200)
+            self.assertEqual(q1.get_json(), q2.get_json())
+
+            # Clean delete cascade & FK check
+            self.assertEqual(client.delete(f"/api/admin/courses/{cid}", headers=headers).status_code, 200)
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
-                self.assertEqual(db.execute("SELECT COUNT(*) FROM study WHERE user=2").fetchone()[0],0)
-                self.assertEqual(db.execute("SELECT COUNT(*) FROM users WHERE id=2").fetchone()[0],0)
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])

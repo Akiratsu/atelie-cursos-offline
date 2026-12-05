@@ -1,0 +1,212 @@
+import { useState } from 'react';
+import {
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  FolderTree,
+  Layers,
+  Plus,
+  Search,
+  Sparkles,
+} from 'lucide-react';
+import type { AdminCatalogResponse } from '../../types';
+
+interface CatalogSidebarProps {
+  catalog: AdminCatalogResponse;
+  selectedFormationId: number | null;
+  selectedTrailId: number | null;
+  selectedCourseId: number | null;
+  onSelectOverview: () => void;
+  onSelectFormation: (id: number) => void;
+  onSelectTrail: (id: number) => void;
+  onSelectCourse: (id: number) => void;
+  onNewFormation: () => void;
+}
+
+export function CatalogSidebar({
+  catalog,
+  selectedFormationId,
+  selectedTrailId,
+  selectedCourseId,
+  onSelectOverview,
+  onSelectFormation,
+  onSelectTrail,
+  onSelectCourse,
+  onNewFormation,
+}: CatalogSidebarProps) {
+  const [search, setSearch] = useState('');
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+
+  const activeFormations = catalog.formations.filter((f) => !f.archived);
+  const term = search.trim().toLowerCase();
+
+  const toggle = (key: string) => {
+    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  return (
+    <aside className="flex h-full flex-col rounded-2xl border border-[var(--line)] bg-[var(--surface)]">
+      <div className="border-b border-[var(--line)] p-3.5">
+        <div className="mb-2.5 flex items-center justify-between">
+          <button
+            type="button"
+            onClick={onSelectOverview}
+            className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[var(--muted)] hover:text-[var(--accent)]"
+          >
+            <FolderTree className="h-4 w-4" />
+            Catálogo
+          </button>
+          <button
+            type="button"
+            onClick={onNewFormation}
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-1 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+            title="Nova formação"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Formação
+          </button>
+        </div>
+
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filtrar árvore..."
+            className="w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] py-1.5 pr-2.5 pl-8 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+          />
+        </div>
+      </div>
+
+      <div className="flex-1 space-y-1 overflow-y-auto p-2.5">
+        {activeFormations.length === 0 && (
+          <p className="px-2 py-4 text-center text-xs text-[var(--muted)]">
+            Nenhuma formação ativa. Crie a primeira acima.
+          </p>
+        )}
+
+        {activeFormations.map((formation) => {
+          const trails = catalog.trails.filter((t) => t.formation === formation.id);
+          const fOpen = term ? true : !collapsed[`f-${formation.id}`];
+          const fMatch = !term || formation.title.toLowerCase().includes(term);
+
+          const matchingTrails = trails.filter((trail) => {
+            if (!term || fMatch) return true;
+            if (trail.title.toLowerCase().includes(term)) return true;
+            return catalog.courses.some(
+              (c) => c.trail_id === trail.id && c.title.toLowerCase().includes(term),
+            );
+          });
+
+          if (term && !fMatch && matchingTrails.length === 0) return null;
+
+          return (
+            <div key={formation.id} className="space-y-0.5">
+              <div
+                className={`flex items-center gap-1 rounded-xl px-2 py-1.5 text-sm transition ${
+                  selectedFormationId === formation.id && !selectedTrailId && !selectedCourseId
+                    ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                    : 'text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => toggle(`f-${formation.id}`)}
+                  className="rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                  aria-label="Expandir formação"
+                >
+                  {fOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectFormation(formation.id)}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                >
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  <span className="truncate">{formation.title}</span>
+                </button>
+              </div>
+
+              {fOpen && (
+                <div className="ml-3.5 space-y-0.5 border-l border-[var(--line)] pl-2">
+                  {matchingTrails.map((trail) => {
+                    const courses = catalog.courses.filter((c) => c.trail_id === trail.id);
+                    const tOpen = term ? true : !collapsed[`t-${trail.id}`];
+                    const tMatch = !term || trail.title.toLowerCase().includes(term) || fMatch;
+                    const visibleCourses = courses.filter(
+                      (c) => !term || tMatch || c.title.toLowerCase().includes(term),
+                    );
+
+                    return (
+                      <div key={trail.id} className="space-y-0.5">
+                        <div
+                          className={`flex items-center gap-1 rounded-lg px-2 py-1 text-xs transition ${
+                            selectedTrailId === trail.id && !selectedCourseId
+                              ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                              : 'text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => toggle(`t-${trail.id}`)}
+                            className="rounded p-0.5 text-[var(--muted)]"
+                            aria-label="Expandir trilha"
+                          >
+                            {tOpen ? (
+                              <ChevronDown className="h-3 w-3" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSelectTrail(trail.id)}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                          >
+                            <Layers className="h-3 w-3 shrink-0 text-[var(--muted)]" />
+                            <span className="truncate">{trail.title}</span>
+                          </button>
+                          <span className="text-[10px] text-[var(--muted)]">{courses.length}</span>
+                        </div>
+
+                        {tOpen && visibleCourses.length > 0 && (
+                          <div className="ml-3.5 space-y-0.5 border-l border-[var(--line)] pl-2">
+                            {visibleCourses.map((course) => (
+                              <button
+                                key={course.id}
+                                type="button"
+                                onClick={() => onSelectCourse(course.id)}
+                                className={`flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-left text-xs transition ${
+                                  selectedCourseId === course.id
+                                    ? 'bg-[var(--accent)] font-semibold text-white'
+                                    : 'text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]'
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <BookOpen className="h-3 w-3 shrink-0" />
+                                  <span className="truncate">{course.title}</span>
+                                </span>
+                                <span
+                                  className={`shrink-0 text-[10px] ${
+                                    selectedCourseId === course.id ? 'text-white/80' : 'text-[var(--muted)]'
+                                  }`}
+                                >
+                                  {course.lesson_count}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </aside>
+  );
+}

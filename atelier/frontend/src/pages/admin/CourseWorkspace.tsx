@@ -1,0 +1,1281 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  DndContext,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  arrayMove,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  CheckCircle2,
+  Edit3,
+  ExternalLink,
+  FileText,
+  Film,
+  FolderPlus,
+  FolderUp,
+  GripVertical,
+  Layers,
+  Loader2,
+  Paperclip,
+  Pencil,
+  Plus,
+  Sparkles,
+  Trash2,
+  UploadCloud,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { ApiError, apiFetch, uploadWithProgress } from '../../api/client';
+import { ConfirmDialog } from '../../components/ConfirmDialog';
+import { DropzoneField } from '../../components/DropzoneField';
+import { useAuth } from '../../context/AuthContext';
+import type {
+  CourseDetailResponse,
+  LessonDetail,
+  ModuleItem,
+} from '../../types';
+import { formatDuration } from '../../utils/format';
+import { BatchVideoQueue } from './BatchVideoQueue';
+import { LessonEditorModal } from './LessonEditorModal';
+
+interface SortableLessonRowProps {
+  lesson: LessonDetail;
+  moduleTopics: string[];
+  onEdit: (lesson: LessonDetail) => void;
+  onDelete: (lesson: LessonDetail) => void;
+  onWhisper: (lesson: LessonDetail) => void;
+  onChangeTopic: (lessonId: number, topic: string) => void;
+}
+
+function SortableLessonRow({
+  lesson,
+  moduleTopics,
+  onEdit,
+  onDelete,
+  onWhisper,
+  onChangeTopic,
+}: SortableLessonRowProps) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: `lesson-${lesson.id}`,
+  });
+
+  const style: React.CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.55 : 1,
+  };
+
+  const activeJob = lesson.media_jobs.find(
+    (j) => j.status === 'na fila' || j.status === 'executando',
+  );
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={style}
+      className="group flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 transition hover:border-[var(--accent)]/60"
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+        <button
+          type="button"
+          {...attributes}
+          {...listeners}
+          className="cursor-grab rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] active:cursor-grabbing"
+          title="Arrastar para reordenar"
+        >
+          <GripVertical className="h-4 w-4" />
+        </button>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onEdit(lesson)}
+              className="truncate text-left text-sm font-semibold text-[var(--ink)] hover:text-[var(--accent)]"
+            >
+              {lesson.title}
+            </button>
+            {lesson.duration > 0 && (
+              <span className="shrink-0 text-xs text-[var(--muted)]">
+                {formatDuration(lesson.duration)}
+              </span>
+            )}
+          </div>
+
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <select
+              value={lesson.topic || ''}
+              onChange={(e) => onChangeTopic(lesson.id, e.target.value)}
+              title="Mover aula para módulo interno"
+              className="max-w-[175px] truncate rounded-md border border-[var(--line)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink)] outline-none hover:border-[var(--accent)]"
+            >
+              <option value="">Sem módulo interno</option>
+              {moduleTopics.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+            <span
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium ${
+                lesson.has_video
+                  ? lesson.video_exists
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-red-500/15 text-[var(--danger)]'
+                  : 'bg-[var(--surface-muted)] text-[var(--muted)]'
+              }`}
+            >
+              <Film className="h-3 w-3" />
+              {lesson.has_video ? (lesson.video_exists ? 'Vídeo OK' : 'Vídeo ausente') : 'Sem vídeo'}
+            </span>
+
+            <span
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium ${
+                lesson.has_transcript
+                  ? 'bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                  : 'bg-[var(--surface-muted)] text-[var(--muted)]'
+              }`}
+            >
+              <FileText className="h-3 w-3" />
+              {lesson.has_transcript ? 'Transcrição' : 'Sem transcrição'}
+            </span>
+
+            {lesson.prompts.length > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-300">
+                <Sparkles className="h-3 w-3" />
+                {lesson.prompts.length} {lesson.prompts.length === 1 ? 'Prompt' : 'Prompts'}
+              </span>
+            )}
+
+            {(lesson.resources.length > 0 || lesson.resource_links.length > 0) && (
+              <span className="inline-flex items-center gap-1 rounded-md bg-purple-500/15 px-1.5 py-0.5 font-medium text-purple-700 dark:text-purple-300">
+                <Paperclip className="h-3 w-3" />
+                {lesson.resources.length + lesson.resource_links.length} Recurso(s)
+              </span>
+            )}
+
+            {activeJob && (
+              <span className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-medium text-[var(--accent)]">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                {activeJob.kind === 'transcript' ? 'Whisper' : 'OCR'}: {activeJob.status}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-1">
+        {lesson.has_video && !lesson.has_transcript && !activeJob && (
+          <button
+            type="button"
+            onClick={() => onWhisper(lesson)}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)]"
+            title="Gerar transcrição com Whisper local"
+          >
+            <Wand2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span className="hidden md:inline">Transcrever</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => onEdit(lesson)}
+          className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+        >
+          <Edit3 className="h-3.5 w-3.5" />
+          Editar
+        </button>
+
+        <Link
+          to={`/aula/${lesson.id}`}
+          className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-1.5 text-[var(--muted)] hover:text-[var(--ink)]"
+          title="Abrir aula como aluno"
+        >
+          <ExternalLink className="h-3.5 w-3.5" />
+        </Link>
+
+        <button
+          type="button"
+          onClick={() => onDelete(lesson)}
+          className="rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
+          title="Excluir aula"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface SortableModuleCardProps {
+  module: ModuleItem;
+  moduleIndex: number;
+  totalModules: number;
+  lessons: LessonDetail[];
+  onAddLesson: (moduleId: number, defaultTopic?: string) => void;
+  onEditLesson: (lesson: LessonDetail) => void;
+  onDeleteLesson: (lesson: LessonDetail) => void;
+  onWhisperLesson: (lesson: LessonDetail) => void;
+  onUpdateModule: (moduleId: number, formData: FormData) => Promise<void>;
+  onDeleteModule: (module: ModuleItem) => void;
+  onReorderLessons: (moduleId: number, orderedIds: number[]) => Promise<void>;
+  onAddInnerTopic: (moduleId: number, title: string) => Promise<void>;
+  onRenameInnerTopic: (moduleId: number, oldTopic: string, newTopic: string) => Promise<void>;
+  onDeleteInnerTopic: (moduleId: number, title: string) => Promise<void>;
+  onReorderInnerTopics: (moduleId: number, topics: string[]) => Promise<void>;
+  onChangeLessonTopic: (lessonId: number, topic: string) => Promise<void>;
+}
+
+function SortableModuleCard({
+  module,
+  moduleIndex,
+  totalModules,
+  lessons,
+  onAddLesson,
+  onEditLesson,
+  onDeleteLesson,
+  onWhisperLesson,
+  onUpdateModule,
+  onDeleteModule,
+  onReorderLessons,
+  onAddInnerTopic,
+  onRenameInnerTopic,
+  onDeleteInnerTopic,
+  onReorderInnerTopics,
+  onChangeLessonTopic,
+}: SortableModuleCardProps) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: `module-${module.id}`,
+  });
+
+  const [editing, setEditing] = useState(false);
+  const [title, setTitle] = useState(module.title);
+  const [description, setDescription] = useState(module.description || '');
+  const [copilot, setCopilot] = useState(module.copilot);
+  const [copilotSubtitle, setCopilotSubtitle] = useState(module.copilot_subtitle || '');
+  const [coverFiles, setCoverFiles] = useState<File[]>([]);
+  const [copilotVideoFiles, setCopilotVideoFiles] = useState<File[]>([]);
+  const [removeCover, setRemoveCover] = useState(false);
+  const [removeCopilotVideo, setRemoveCopilotVideo] = useState(false);
+  const [newTopicTitle, setNewTopicTitle] = useState('');
+  const [renamingTopic, setRenamingTopic] = useState<string | null>(null);
+  const [renameTopicValue, setRenameTopicValue] = useState('');
+
+  const moduleTopics = Array.from(
+    new Set([
+      ...(module.topics || []),
+      ...lessons.map((l) => (l.topic || '').trim()).filter(Boolean),
+    ]),
+  );
+
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
+
+  const style: React.CSSProperties = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+    opacity: isDragging ? 0.6 : 1,
+  };
+
+  const handleLessonDragEnd = async (event: DragEndEvent) => {
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const oldIndex = lessons.findIndex((l) => `lesson-${l.id}` === active.id);
+    const newIndex = lessons.findIndex((l) => `lesson-${l.id}` === over.id);
+    if (oldIndex === -1 || newIndex === -1) return;
+    const reordered = arrayMove(lessons, oldIndex, newIndex);
+    await onReorderLessons(
+      module.id,
+      reordered.map((l) => l.id),
+    );
+  };
+
+  const saveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+    const form = new FormData();
+    form.set('title', title.trim());
+    form.set('description', description.trim());
+    form.set('copilot', copilot);
+    form.set('copilot_subtitle', copilotSubtitle.trim());
+    if (coverFiles[0]) form.set('module_cover', coverFiles[0]);
+    if (copilotVideoFiles[0]) form.set('copilot_video', copilotVideoFiles[0]);
+    if (removeCover) form.set('remove_cover', '1');
+    if (removeCopilotVideo) form.set('remove_copilot_video', '1');
+    await onUpdateModule(module.id, form);
+    setEditing(false);
+  };
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={style}
+      className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] shadow-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            {...attributes}
+            {...listeners}
+            className="cursor-grab rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-muted)] active:cursor-grabbing"
+            title="Arrastar módulo"
+          >
+            <GripVertical className="h-4 w-4" />
+          </button>
+          <h3 className="truncate text-sm font-bold text-[var(--ink)]">
+            {totalModules > 1 ? `Sessão ${moduleIndex + 1}: ` : ''}
+            {module.title}
+          </h3>
+          <span className="rounded-full bg-[var(--surface-muted)] px-2 py-0.5 text-[11px] font-semibold text-[var(--muted)]">
+            {lessons.length} {lessons.length === 1 ? 'aula' : 'aulas'}
+          </span>
+          {moduleTopics.length > 0 && (
+            <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
+              {moduleTopics.length} {moduleTopics.length === 1 ? 'módulo interno' : 'módulos internos'}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onAddLesson(module.id, '')}
+            className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Nova aula
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTitle(module.title);
+              setDescription(module.description || '');
+              setCopilot(module.copilot);
+              setCopilotSubtitle(module.copilot_subtitle || '');
+              setCoverFiles([]);
+              setCopilotVideoFiles([]);
+              setRemoveCover(false);
+              setRemoveCopilotVideo(false);
+              setEditing((v) => !v);
+            }}
+            className="rounded-lg border border-[var(--line)] px-2.5 py-1 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-muted)]"
+          >
+            {editing ? 'Fechar' : 'Editar módulo'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onDeleteModule(module)}
+            className="rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
+            title="Excluir módulo"
+          >
+            <Trash2 className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {editing && (
+        <form
+          onSubmit={saveEdit}
+          className="space-y-4 border-b border-[var(--line)] bg-[var(--surface-muted)]/40 p-4"
+        >
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-[var(--muted)]">Nome do módulo</span>
+              <input
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--ink)]"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-[var(--muted)]">
+                Subtítulo do Copiloto IA (opcional)
+              </span>
+              <input
+                type="text"
+                value={copilotSubtitle}
+                onChange={(e) => setCopilotSubtitle(e.target.value)}
+                placeholder="Resumo do entregável do módulo..."
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--ink)]"
+              />
+            </label>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold text-[var(--muted)]">
+              Descrição do módulo (exibida no card da grade de módulos)
+            </span>
+            <input
+              type="text"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Resumo do que o aluno aprende neste módulo..."
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--ink)]"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold text-[var(--muted)]">
+              Prompt do Copiloto IA deste módulo (abre no modal Copiar para a IA)
+            </span>
+            <textarea
+              rows={4}
+              value={copilot}
+              onChange={(e) => setCopilot(e.target.value)}
+              placeholder="Instruções e prompt completo do módulo..."
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 font-mono text-xs text-[var(--ink)]"
+            />
+          </label>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-2">
+              <DropzoneField
+                label="Capa do Módulo (16:9, opcional)"
+                hint="Exibida na grade quando o curso tem 2+ módulos"
+                accept="image/jpeg,image/png,image/webp"
+                files={coverFiles}
+                onFilesChange={(f) => {
+                  setCoverFiles(f);
+                  if (f.length) setRemoveCover(false);
+                }}
+              />
+              {module.has_cover && (
+                <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
+                  <input
+                    type="checkbox"
+                    checked={removeCover}
+                    onChange={(e) => setRemoveCover(e.target.checked)}
+                  />
+                  Remover capa do módulo
+                </label>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <DropzoneField
+                label="Vídeo do Copiloto (opcional)"
+                hint="MP4 ou WebM explicando como usar o Copiloto"
+                accept="video/*,.mp4,.webm,.mov"
+                files={copilotVideoFiles}
+                onFilesChange={(f) => {
+                  setCopilotVideoFiles(f);
+                  if (f.length) setRemoveCopilotVideo(false);
+                }}
+              />
+              {module.has_copilot_video && (
+                <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
+                  <input
+                    type="checkbox"
+                    checked={removeCopilotVideo}
+                    onChange={(e) => setRemoveCopilotVideo(e.target.checked)}
+                  />
+                  Remover vídeo do Copiloto
+                </label>
+              )}
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              Salvar módulo
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Inner Module Builder Bar */}
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const clean = newTopicTitle.trim();
+          if (!clean) return;
+          await onAddInnerTopic(module.id, clean);
+          setNewTopicTitle('');
+        }}
+        className="flex flex-wrap items-center gap-2 border-b border-[var(--line)] bg-[var(--bg)]/50 px-4 py-2.5"
+      >
+        <span className="inline-flex items-center gap-1 text-[11px] font-bold tracking-wide text-[var(--muted)] uppercase">
+          <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
+          Módulos Internos:
+        </span>
+        <input
+          type="text"
+          value={newTopicTitle}
+          onChange={(e) => setNewTopicTitle(e.target.value)}
+          placeholder="Criar módulo interno (ex: Introdução, Entendendo o MCP...)"
+          className="min-w-[200px] flex-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+        />
+        <button
+          type="submit"
+          className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+        >
+          <FolderPlus className="h-3.5 w-3.5" />
+          Criar módulo interno
+        </button>
+      </form>
+
+      <div className="space-y-3 p-3">
+        {moduleTopics.length > 0 ? (
+          <>
+            {moduleTopics.map((topicName, tIdx) => {
+              const topicLessons = lessons.filter((l) => (l.topic || '').trim() === topicName);
+              const isRenaming = renamingTopic === topicName;
+              return (
+                <div
+                  key={topicName}
+                  className="rounded-xl border border-[var(--line)] bg-[var(--surface-muted)]/30 p-2.5"
+                >
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
+                    {isRenaming ? (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          const next = renameTopicValue.trim();
+                          if (next && next !== topicName) {
+                            await onRenameInnerTopic(module.id, topicName, next);
+                          }
+                          setRenamingTopic(null);
+                        }}
+                        className="flex flex-1 items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={renameTopicValue}
+                          onChange={(e) => setRenameTopicValue(e.target.value)}
+                          className="min-w-[160px] flex-1 rounded-lg border border-[var(--accent)] bg-[var(--surface)] px-2.5 py-1 text-xs font-bold text-[var(--ink)] outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="rounded-lg bg-[var(--accent)] p-1 text-white"
+                          title="Salvar nome"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRenamingTopic(null)}
+                          className="rounded-lg border border-[var(--line)] p-1 text-[var(--muted)]"
+                          title="Cancelar"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </form>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-bold tracking-wide text-[var(--ink)] uppercase">
+                          {topicName}
+                        </span>
+                        <span className="rounded-full bg-[var(--surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--muted)]">
+                          {topicLessons.length} {topicLessons.length === 1 ? 'aula' : 'aulas'}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={tIdx === 0}
+                        onClick={() => {
+                          const next = [...moduleTopics];
+                          [next[tIdx - 1], next[tIdx]] = [next[tIdx], next[tIdx - 1]];
+                          void onReorderInnerTopics(module.id, next);
+                        }}
+                        className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] disabled:opacity-30"
+                        title="Mover seção para cima"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={tIdx === moduleTopics.length - 1}
+                        onClick={() => {
+                          const next = [...moduleTopics];
+                          [next[tIdx], next[tIdx + 1]] = [next[tIdx + 1], next[tIdx]];
+                          void onReorderInnerTopics(module.id, next);
+                        }}
+                        className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] disabled:opacity-30"
+                        title="Mover seção para baixo"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRenamingTopic(topicName);
+                          setRenameTopicValue(topicName);
+                        }}
+                        className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)]"
+                        title="Renomear módulo interno"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteInnerTopic(module.id, topicName)}
+                        className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--danger)]"
+                        title="Remover módulo interno (as aulas continuam no curso)"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onAddLesson(module.id, topicName)}
+                        className="ml-1 inline-flex items-center gap-1 rounded-lg bg-[var(--surface)] px-2 py-1 text-[11px] font-semibold text-[var(--accent)] border border-[var(--line)] hover:border-[var(--accent)]"
+                      >
+                        <Plus className="h-3 w-3" /> Aula aqui
+                      </button>
+                    </div>
+                  </div>
+
+                  {topicLessons.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)]/50 px-3 py-2 text-center text-[11px] text-[var(--muted)]">
+                      Módulo interno vazio — clique em "+ Aula aqui" ou mova uma aula existente usando o seletor ao lado do título.
+                    </p>
+                  ) : (
+                    <DndContext
+                      sensors={sensors}
+                      collisionDetection={closestCenter}
+                      onDragEnd={(e) => {
+                        const { active, over } = e;
+                        if (!over || active.id === over.id) return;
+                        const oldIdx = topicLessons.findIndex((l) => `lesson-${l.id}` === active.id);
+                        const newIdx = topicLessons.findIndex((l) => `lesson-${l.id}` === over.id);
+                        if (oldIdx === -1 || newIdx === -1) return;
+                        const reorderedSub = arrayMove(topicLessons, oldIdx, newIdx);
+                        const subIter = reorderedSub[Symbol.iterator]();
+                        const fullOrdered = lessons.map((l) =>
+                          (l.topic || '').trim() === topicName ? subIter.next().value! : l,
+                        );
+                        void onReorderLessons(
+                          module.id,
+                          fullOrdered.map((l) => l.id),
+                        );
+                      }}
+                    >
+                      <SortableContext
+                        items={topicLessons.map((l) => `lesson-${l.id}`)}
+                        strategy={verticalListSortingStrategy}
+                      >
+                        <div className="space-y-1.5">
+                          {topicLessons.map((lesson) => (
+                            <SortableLessonRow
+                              key={lesson.id}
+                              lesson={lesson}
+                              moduleTopics={moduleTopics}
+                              onEdit={onEditLesson}
+                              onDelete={onDeleteLesson}
+                              onWhisper={onWhisperLesson}
+                              onChangeTopic={(lid, t) => void onChangeLessonTopic(lid, t)}
+                            />
+                          ))}
+                        </div>
+                      </SortableContext>
+                    </DndContext>
+                  )}
+                </div>
+              );
+            })}
+
+            {lessons.some((l) => !(l.topic || '').trim()) && (
+              <div className="rounded-xl border border-dashed border-[var(--line)] p-2.5">
+                <div className="mb-2 flex items-center justify-between px-1">
+                  <span className="text-[11px] font-bold tracking-wide text-[var(--muted)] uppercase">
+                    Aulas sem módulo interno (use o seletor na aula para organizar)
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {lessons
+                    .filter((l) => !(l.topic || '').trim())
+                    .map((lesson) => (
+                      <SortableLessonRow
+                        key={lesson.id}
+                        lesson={lesson}
+                        moduleTopics={moduleTopics}
+                        onEdit={onEditLesson}
+                        onDelete={onDeleteLesson}
+                        onWhisper={onWhisperLesson}
+                        onChangeTopic={(lid, t) => void onChangeLessonTopic(lid, t)}
+                      />
+                    ))}
+                </div>
+              </div>
+            )}
+          </>
+        ) : lessons.length === 0 ? (
+          <p className="py-4 text-center text-xs text-[var(--muted)]">
+            Sessão vazia. Crie um Módulo Interno acima (ex: Introdução) ou clique em "+ Nova aula".
+          </p>
+        ) : (
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragEnd={(e) => void handleLessonDragEnd(e)}
+          >
+            <SortableContext
+              items={lessons.map((l) => `lesson-${l.id}`)}
+              strategy={verticalListSortingStrategy}
+            >
+              {lessons.map((lesson) => (
+                <SortableLessonRow
+                  key={lesson.id}
+                  lesson={lesson}
+                  moduleTopics={moduleTopics}
+                  onEdit={onEditLesson}
+                  onDelete={onDeleteLesson}
+                  onWhisper={onWhisperLesson}
+                  onChangeTopic={(lid, t) => void onChangeLessonTopic(lid, t)}
+                />
+              ))}
+            </SortableContext>
+          </DndContext>
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface CourseWorkspaceProps {
+  courseId: number;
+  onEditCourse: () => void;
+  onOpenFolderImport: () => void;
+  onDeleteCourse: () => void;
+  onCatalogChanged: () => void;
+}
+
+export function CourseWorkspace({
+  courseId,
+  onEditCourse,
+  onOpenFolderImport,
+  onDeleteCourse,
+  onCatalogChanged,
+}: CourseWorkspaceProps) {
+  const { notify } = useAuth();
+  const [detail, setDetail] = useState<CourseDetailResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [showUploadQueue, setShowUploadQueue] = useState(false);
+  const [newModuleTitle, setNewModuleTitle] = useState('');
+  const [lessonModalOpen, setLessonModalOpen] = useState(false);
+  const [editingLesson, setEditingLesson] = useState<LessonDetail | null>(null);
+  const [defaultModuleId, setDefaultModuleId] = useState<number | null>(null);
+  const [defaultTopic, setDefaultTopic] = useState<string>('');
+  const [confirmTarget, setConfirmTarget] = useState<{
+    kind: 'module' | 'lesson';
+    id: number;
+    title: string;
+  } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
+
+  const loadCourse = useCallback(async () => {
+    try {
+      const data = await apiFetch<CourseDetailResponse>(`/api/admin/courses/${courseId}`);
+      setDetail(data);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao carregar curso.', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [courseId, notify]);
+
+  useEffect(() => {
+    setLoading(true);
+    void loadCourse();
+  }, [loadCourse]);
+
+  // Poll live job statuses while any Whisper/OCR job is active
+  useEffect(() => {
+    if (!detail) return;
+    const hasActive = detail.media_jobs.some(
+      (j) => j.status === 'na fila' || j.status === 'executando',
+    );
+    if (!hasActive) return;
+    const timer = window.setInterval(() => {
+      void loadCourse();
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, [detail, loadCourse]);
+
+  const handleCreateModule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newModuleTitle.trim()) return;
+    try {
+      await apiFetch('/api/admin/modules', {
+        method: 'POST',
+        body: JSON.stringify({ course_id: courseId, title: newModuleTitle.trim() }),
+      });
+      setNewModuleTitle('');
+      notify('Módulo criado!', 'success');
+      await loadCourse();
+      onCatalogChanged();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao criar módulo.', 'error');
+    }
+  };
+
+  const handleUpdateModule = async (moduleId: number, formData: FormData) => {
+    try {
+      await uploadWithProgress(`/api/admin/modules/${moduleId}`, 'PATCH', formData);
+      notify('Módulo atualizado!', 'success');
+      await loadCourse();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao atualizar módulo.', 'error');
+    }
+  };
+
+  const handleModuleDragEnd = async (event: DragEndEvent) => {
+    if (!detail) return;
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const oldIdx = detail.modules.findIndex((m) => `module-${m.id}` === active.id);
+    const newIdx = detail.modules.findIndex((m) => `module-${m.id}` === over.id);
+    if (oldIdx === -1 || newIdx === -1) return;
+    const reordered = arrayMove(detail.modules, oldIdx, newIdx);
+    setDetail({ ...detail, modules: reordered });
+    await apiFetch('/api/admin/modules/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ ordered_ids: reordered.map((m) => m.id) }),
+    });
+  };
+
+  const handleReorderLessons = async (moduleId: number, orderedIds: number[]) => {
+    if (!detail) return;
+    const orderMap = new Map(orderedIds.map((id, idx) => [id, idx + 1]));
+    const updatedLessons = detail.lessons
+      .map((l) => (orderMap.has(l.id) ? { ...l, position: orderMap.get(l.id)! } : l))
+      .sort((a, b) => a.position - b.position);
+    setDetail({ ...detail, lessons: updatedLessons });
+    await apiFetch('/api/admin/lessons/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ module_id: moduleId, ordered_ids: orderedIds }),
+    });
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmTarget) return;
+    setDeleting(true);
+    try {
+      const url =
+        confirmTarget.kind === 'module'
+          ? `/api/admin/modules/${confirmTarget.id}`
+          : `/api/admin/lessons/${confirmTarget.id}`;
+      await apiFetch(url, { method: 'DELETE' });
+      notify(
+        confirmTarget.kind === 'module' ? 'Módulo excluído.' : 'Aula excluída.',
+        'success',
+      );
+      setConfirmTarget(null);
+      await loadCourse();
+      onCatalogChanged();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao excluir.', 'error');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleWhisper = async (lesson: LessonDetail) => {
+    try {
+      await apiFetch(`/api/admin/lessons/${lesson.id}/process`, {
+        method: 'POST',
+        body: JSON.stringify({ kind: 'transcript' }),
+      });
+      notify(`Transcrição Whisper iniciada para "${lesson.title}".`, 'success');
+      await loadCourse();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao iniciar transcrição.', 'error');
+    }
+  };
+
+  const handleAddInnerTopic = async (moduleId: number, topicTitle: string) => {
+    try {
+      await apiFetch(`/api/admin/modules/${moduleId}/topics`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'add', title: topicTitle }),
+      });
+      notify(`Módulo interno "${topicTitle}" criado!`, 'success');
+      await loadCourse();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao criar módulo interno.', 'error');
+    }
+  };
+
+  const handleRenameInnerTopic = async (moduleId: number, oldTopic: string, newTopic: string) => {
+    try {
+      await apiFetch(`/api/admin/modules/${moduleId}/rename-topic`, {
+        method: 'POST',
+        body: JSON.stringify({ old_topic: oldTopic, new_topic: newTopic }),
+      });
+      notify('Módulo interno renomeado!', 'success');
+      await loadCourse();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao renomear seção.', 'error');
+    }
+  };
+
+  const handleDeleteInnerTopic = async (moduleId: number, topicTitle: string) => {
+    try {
+      await apiFetch(`/api/admin/modules/${moduleId}/topics`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'delete', title: topicTitle }),
+      });
+      notify(`Seção "${topicTitle}" removida (aulas mantidas no módulo).`, 'info');
+      await loadCourse();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao remover seção.', 'error');
+    }
+  };
+
+  const handleReorderInnerTopics = async (moduleId: number, topics: string[]) => {
+    try {
+      await apiFetch(`/api/admin/modules/${moduleId}/topics`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'reorder', topics }),
+      });
+      await loadCourse();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao reordenar seções.', 'error');
+    }
+  };
+
+  const handleChangeLessonTopic = async (lessonId: number, nextTopic: string) => {
+    try {
+      await apiFetch(`/api/admin/lessons/${lessonId}/topic`, {
+        method: 'PATCH',
+        body: JSON.stringify({ topic: nextTopic }),
+      });
+      await loadCourse();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao mover aula.', 'error');
+    }
+  };
+
+  if (loading || !detail) {
+    return (
+      <div className="flex items-center justify-center rounded-2xl border border-[var(--line)] bg-[var(--surface)] py-20 text-sm text-[var(--muted)]">
+        <Loader2 className="mr-2 h-5 w-5 animate-spin text-[var(--accent)]" />
+        Carregando estúdio do curso...
+      </div>
+    );
+  }
+
+  const totalDuration = detail.lessons.reduce((sum, l) => sum + (l.duration || 0), 0);
+
+  return (
+    <div className="space-y-5">
+      {/* Sticky Course Header */}
+      <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-xs">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-4">
+            {detail.course.cover_url ? (
+              <img
+                src={detail.course.cover_url}
+                alt={detail.course.cover_alt}
+                className="h-20 w-14 shrink-0 rounded-xl border border-[var(--line)] object-cover"
+              />
+            ) : (
+              <div className="flex h-20 w-14 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-xl font-bold text-[var(--accent)]">
+                ✎
+              </div>
+            )}
+            <div>
+              <h2 className="text-xl font-bold text-[var(--ink)]">{detail.course.title}</h2>
+              {detail.course.description && (
+                <p className="mt-1 max-w-2xl text-sm text-[var(--muted)]">
+                  {detail.course.description}
+                </p>
+              )}
+              <div className="mt-2 flex flex-wrap gap-2 text-xs text-[var(--muted)]">
+                <span>{detail.modules.length} módulos</span>
+                <span>•</span>
+                <span>{detail.lessons.length} aulas</span>
+                {totalDuration > 0 && (
+                  <>
+                    <span>•</span>
+                    <span>{formatDuration(totalDuration)}</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setShowUploadQueue((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                showUploadQueue
+                  ? 'bg-[var(--ink)] text-[var(--surface)]'
+                  : 'bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)]'
+              }`}
+            >
+              <UploadCloud className="h-4 w-4" />
+              {showUploadQueue ? 'Ocultar Upload em Lote' : 'Enviar Vídeos em Lote'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setEditingLesson(null);
+                setDefaultModuleId(detail.modules[0]?.id || null);
+                setDefaultTopic('');
+                setLessonModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+            >
+              <Plus className="h-4 w-4 text-[var(--accent)]" />
+              Nova Aula
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenFolderImport}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)]"
+            >
+              <FolderUp className="h-4 w-4" />
+              Importar Pasta
+            </button>
+
+            <button
+              type="button"
+              onClick={onEditCourse}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)]"
+            >
+              <Edit3 className="h-4 w-4" />
+              Configurar Curso
+            </button>
+
+            <Link
+              to={`/curso/${courseId}`}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)]"
+            >
+              <ExternalLink className="h-4 w-4" />
+              Ver como Aluno
+            </Link>
+
+            <button
+              type="button"
+              onClick={onDeleteCourse}
+              className="rounded-xl border border-red-500/30 px-2.5 py-2 text-xs font-medium text-[var(--danger)] hover:bg-red-500/10"
+              title="Excluir curso"
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Batch Upload Queue */}
+      {showUploadQueue && (
+        <BatchVideoQueue
+          courseId={courseId}
+          modules={detail.modules}
+          onUploaded={() => {
+            void loadCourse();
+            onCatalogChanged();
+          }}
+          onEditLesson={(lessonId) => {
+            const target = detail.lessons.find((l) => l.id === lessonId) || null;
+            if (target) {
+              setEditingLesson(target);
+              setLessonModalOpen(true);
+            }
+          }}
+        />
+      )}
+
+      {/* 2-Layer Module Explanation + New Outer Module / Session Form */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/50 px-4 py-2.5 text-xs text-[var(--ink)]">
+        <div className="flex items-center gap-2">
+          <Layers className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+          <span>
+            <strong>Estrutura dupla:</strong>{' '}
+            {detail.modules.length > 1 || detail.course.display_mode === 'modules' ? (
+              <>
+                Este curso tem <strong>{detail.modules.length} Sessões</strong> — abrir o curso mostra a <strong>aba de Sessões</strong> e cada card abre direto no player com seus <strong>Módulos Internos</strong>.
+              </>
+            ) : (
+              <>
+                Curso com <strong>1 Sessão</strong> — o aluno abre <strong>direto nas aulas</strong> com seus <strong>Módulos Internos</strong> (ex: Introdução, Entendendo o MCP) disponíveis na barra lateral. Adicione 2+ sessões abaixo para ativar a aba de Sessões.
+              </>
+            )}
+          </span>
+        </div>
+      </div>
+
+      <form
+        onSubmit={handleCreateModule}
+        className="flex flex-wrap items-center gap-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface)] px-4 py-3"
+      >
+        <input
+          type="text"
+          value={newModuleTitle}
+          onChange={(e) => setNewModuleTitle(e.target.value)}
+          placeholder="Nova Sessão / Módulo externo (ex: Módulo 01 — Fundamentos)..."
+          className="min-w-[220px] flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+        />
+        <button
+          type="submit"
+          className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ink)] px-4 py-2 text-xs font-semibold text-[var(--surface)] hover:opacity-90"
+        >
+          <Plus className="h-4 w-4" />
+          Adicionar Módulo / Sessão
+        </button>
+      </form>
+
+      {/* Modules & Lessons */}
+      <DndContext
+        sensors={sensors}
+        collisionDetection={closestCenter}
+        onDragEnd={(e) => void handleModuleDragEnd(e)}
+      >
+        <SortableContext
+          items={detail.modules.map((m) => `module-${m.id}`)}
+          strategy={verticalListSortingStrategy}
+        >
+          <div className="space-y-4">
+            {detail.modules.map((module, moduleIndex) => (
+              <SortableModuleCard
+                key={module.id}
+                module={module}
+                moduleIndex={moduleIndex}
+                totalModules={detail.modules.length}
+                lessons={detail.lessons.filter((l) => l.module_id === module.id)}
+                onAddLesson={(modId, topicName) => {
+                  setEditingLesson(null);
+                  setDefaultModuleId(modId);
+                  setDefaultTopic(topicName || '');
+                  setLessonModalOpen(true);
+                }}
+                onEditLesson={(lesson) => {
+                  setEditingLesson(lesson);
+                  setDefaultModuleId(lesson.module_id);
+                  setDefaultTopic(lesson.topic || '');
+                  setLessonModalOpen(true);
+                }}
+                onDeleteLesson={(lesson) =>
+                  setConfirmTarget({ kind: 'lesson', id: lesson.id, title: lesson.title })
+                }
+                onWhisperLesson={(lesson) => void handleWhisper(lesson)}
+                onUpdateModule={handleUpdateModule}
+                onDeleteModule={(mod) =>
+                  setConfirmTarget({ kind: 'module', id: mod.id, title: mod.title })
+                }
+                onReorderLessons={handleReorderLessons}
+                onAddInnerTopic={handleAddInnerTopic}
+                onRenameInnerTopic={handleRenameInnerTopic}
+                onDeleteInnerTopic={handleDeleteInnerTopic}
+                onReorderInnerTopics={handleReorderInnerTopics}
+                onChangeLessonTopic={handleChangeLessonTopic}
+              />
+            ))}
+          </div>
+        </SortableContext>
+      </DndContext>
+
+      {detail.modules.length === 0 && (
+        <div className="rounded-2xl border border-dashed border-[var(--line)] bg-[var(--surface)] p-10 text-center">
+          <p className="text-sm font-medium text-[var(--ink)]">
+            Este curso ainda não possui módulos ou aulas.
+          </p>
+          <p className="mt-1 text-xs text-[var(--muted)]">
+            Crie um módulo acima ou clique em "Enviar Vídeos em Lote" para começar.
+          </p>
+        </div>
+      )}
+
+      {/* Media Jobs History */}
+      {detail.media_jobs.length > 0 && (
+        <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-4">
+          <h4 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-[var(--muted)]">
+            Fila de Transcrição &amp; OCR
+          </h4>
+          <div className="space-y-1.5 text-xs">
+            {detail.media_jobs.slice(0, 8).map((job) => (
+              <div
+                key={job.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg)] px-3 py-1.5"
+              >
+                <span className="font-medium text-[var(--ink)]">
+                  {job.lesson_title} •{' '}
+                  <span className="text-[var(--muted)]">
+                    {job.kind === 'transcript' ? 'Transcrição Whisper' : 'OCR Quadros'}
+                  </span>
+                </span>
+                <span
+                  className={`font-semibold ${
+                    job.status === 'erro'
+                      ? 'text-[var(--danger)]'
+                      : job.status === 'concluído'
+                        ? 'text-[var(--success)]'
+                        : 'text-[var(--accent)]'
+                  }`}
+                >
+                  {job.status} {job.detail ? `— ${job.detail}` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <LessonEditorModal
+        open={lessonModalOpen}
+        courseId={courseId}
+        lesson={editingLesson}
+        defaultModuleId={defaultModuleId}
+        defaultTopic={defaultTopic}
+        modules={detail.modules}
+        existingTopics={Array.from(
+          new Set([
+            ...detail.modules.flatMap((m) => m.topics || []),
+            ...detail.lessons.map((l) => l.topic).filter(Boolean),
+          ]),
+        )}
+        onClose={() => setLessonModalOpen(false)}
+        onSaved={() => {
+          void loadCourse();
+          onCatalogChanged();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmTarget !== null}
+        title={
+          confirmTarget?.kind === 'module'
+            ? `Excluir módulo "${confirmTarget.title}"?`
+            : `Excluir aula "${confirmTarget?.title}"?`
+        }
+        description={
+          confirmTarget?.kind === 'module'
+            ? 'Todas as aulas, vídeos e anexos dentro deste módulo também serão removidos permanentemente.'
+            : 'O vídeo, transcrição, prompts, anexos e progresso desta aula serão removidos.'
+        }
+        confirmLabel="Excluir definitivamente"
+        busy={deleting}
+        onConfirm={() => void handleConfirmDelete()}
+        onCancel={() => setConfirmTarget(null)}
+      />
+    </div>
+  );
+}

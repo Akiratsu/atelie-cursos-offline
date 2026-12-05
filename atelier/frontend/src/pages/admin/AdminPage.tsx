@@ -1,0 +1,1117 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  DndContext,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  arrayMove,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
+import {
+  Archive,
+  ArchiveRestore,
+  BookOpen,
+  ChevronRight,
+  Cpu,
+  Edit3,
+  FolderPlus,
+  FolderUp,
+  GripVertical,
+  Layers,
+  Plus,
+  Sparkles,
+  Trash2,
+  Users,
+} from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
+import { ApiError, apiFetch, uploadWithProgress } from '../../api/client';
+import { ConfirmDialog } from '../../components/ConfirmDialog';
+import { DropzoneField } from '../../components/DropzoneField';
+import { useAuth } from '../../context/AuthContext';
+import type {
+  AdminCatalogResponse,
+  CourseSummary,
+  Formation,
+  Trail,
+} from '../../types';
+import { formatDuration } from '../../utils/format';
+import { CatalogSidebar } from './CatalogSidebar';
+import { CourseModal } from './CourseModal';
+import { CourseWorkspace } from './CourseWorkspace';
+import { FolderImportModal } from './FolderImportModal';
+import { FormationModal } from './FormationModal';
+import { SystemPanel } from './SystemPanel';
+import { UsersPanel } from './UsersPanel';
+
+function SortableTrailCard({
+  trail,
+  courseCount,
+  onOpen,
+  onEdit,
+  onDelete,
+}: {
+  trail: Trail;
+  courseCount: number;
+  onOpen: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition } = useSortable({
+    id: `trail-${trail.id}`,
+  });
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-4 transition hover:border-[var(--accent)]/60"
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-3">
+        <button
+          type="button"
+          {...attributes}
+          {...listeners}
+          className="cursor-grab rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-muted)]"
+          title="Arrastar para reordenar"
+        >
+          <GripVertical className="h-4 w-4" />
+        </button>
+
+        {trail.cover_url ? (
+          <img
+            src={trail.cover_url}
+            alt={trail.title}
+            className="h-12 w-20 shrink-0 rounded-lg border border-[var(--line)] object-cover"
+          />
+        ) : (
+          <div className="flex h-12 w-20 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)] text-[var(--muted)]">
+            <Layers className="h-5 w-5" />
+          </div>
+        )}
+
+        <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left">
+          <h3 className="truncate text-sm font-bold text-[var(--ink)] hover:text-[var(--accent)]">
+            {trail.title}
+          </h3>
+          <p className="text-xs text-[var(--muted)]">
+            {courseCount} {courseCount === 1 ? 'curso' : 'cursos'} • Posição {trail.position}
+          </p>
+        </button>
+      </div>
+
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={onOpen}
+          className="rounded-xl bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+        >
+          Abrir cursos
+        </button>
+        <button
+          type="button"
+          onClick={onEdit}
+          className="rounded-xl border border-[var(--line)] p-2 text-[var(--muted)] hover:text-[var(--ink)]"
+          title="Editar trilha"
+        >
+          <Edit3 className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          onClick={onDelete}
+          className="rounded-xl border border-[var(--line)] p-2 text-[var(--muted)] hover:text-[var(--danger)]"
+          title="Excluir trilha"
+        >
+          <Trash2 className="h-4 w-4" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SortableCourseCard({
+  course,
+  onOpen,
+  onDelete,
+}: {
+  course: CourseSummary;
+  onOpen: () => void;
+  onDelete: () => void;
+}) {
+  const { attributes, listeners, setNodeRef, transform, transition } = useSortable({
+    id: `course-${course.id}`,
+  });
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-4 transition hover:border-[var(--accent)]/60"
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-3">
+        <button
+          type="button"
+          {...attributes}
+          {...listeners}
+          className="cursor-grab rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-muted)]"
+          title="Arrastar para reordenar"
+        >
+          <GripVertical className="h-4 w-4" />
+        </button>
+
+        {course.cover_url ? (
+          <img
+            src={course.cover_url}
+            alt={course.cover_alt}
+            className="h-16 w-11 shrink-0 rounded-lg border border-[var(--line)] object-cover"
+          />
+        ) : (
+          <div className="flex h-16 w-11 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+            <BookOpen className="h-5 w-5" />
+          </div>
+        )}
+
+        <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left">
+          <h4 className="truncate text-sm font-bold text-[var(--ink)] hover:text-[var(--accent)]">
+            {course.title}
+          </h4>
+          <p className="mt-0.5 text-xs text-[var(--muted)]">
+            {course.module_count} módulos • {course.lesson_count} aulas
+            {course.total_duration > 0 ? ` • ${formatDuration(course.total_duration)}` : ''}
+          </p>
+        </button>
+      </div>
+
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={onOpen}
+          className="rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+        >
+          Gerenciar Aulas &amp; Vídeos
+        </button>
+        <button
+          type="button"
+          onClick={onDelete}
+          className="rounded-xl border border-[var(--line)] p-2 text-[var(--muted)] hover:text-[var(--danger)]"
+          title="Excluir curso"
+        >
+          <Trash2 className="h-4 w-4" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function AdminPage() {
+  const { notify } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const [catalog, setCatalog] = useState<AdminCatalogResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const sectionTab =
+    searchParams.get('secao') === 'contas'
+      ? 'contas'
+      : searchParams.get('secao') === 'sistema'
+        ? 'sistema'
+        : 'catalogo';
+
+  const selectedCourseId = Number(searchParams.get('curso')) || null;
+  const selectedTrailId = Number(searchParams.get('trilha')) || null;
+  const selectedFormationId = Number(searchParams.get('formacao')) || null;
+
+  // Modals
+  const [formationModalOpen, setFormationModalOpen] = useState(false);
+  const [editingFormation, setEditingFormation] = useState<Formation | null>(null);
+
+  const [courseModalOpen, setCourseModalOpen] = useState(false);
+  const [editingCourse, setEditingCourse] = useState<CourseSummary | null>(null);
+
+  const [folderImportOpen, setFolderImportOpen] = useState(false);
+  const [folderImportCourseId, setFolderImportCourseId] = useState<number | null>(null);
+
+  // Trail inline creation / edit
+  const [newTrailTitle, setNewTrailTitle] = useState('');
+  const [newTrailCover, setNewTrailCover] = useState<File[]>([]);
+  const [editingTrail, setEditingTrail] = useState<Trail | null>(null);
+  const [editTrailTitle, setEditTrailTitle] = useState('');
+  const [editTrailCover, setEditTrailCover] = useState<File[]>([]);
+  const [removeTrailCover, setRemoveTrailCover] = useState(false);
+
+  // Trail sections
+  const [newSectionTitle, setNewSectionTitle] = useState('');
+
+  // Confirm delete
+  const [confirmDelete, setConfirmDelete] = useState<{
+    kind: 'formation_archive' | 'formation_delete' | 'trail' | 'section' | 'course';
+    id: number;
+    title: string;
+  } | null>(null);
+
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
+
+  const loadCatalog = useCallback(async () => {
+    try {
+      const data = await apiFetch<AdminCatalogResponse>('/api/admin/catalog');
+      setCatalog(data);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao carregar catálogo.', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void loadCatalog();
+  }, [loadCatalog]);
+
+  const activeCourse =
+    catalog?.courses.find((c) => c.id === selectedCourseId) || null;
+  const derivedTrailId = activeCourse?.trail_id || selectedTrailId;
+  const activeTrail = catalog?.trails.find((t) => t.id === derivedTrailId) || null;
+  const derivedFormationId = activeTrail?.formation || selectedFormationId;
+  const activeFormation =
+    catalog?.formations.find((f) => f.id === derivedFormationId && !f.archived) || null;
+
+  const setView = (params: Record<string, string | number | null>) => {
+    const next = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== null && v !== '') next.set(k, String(v));
+    }
+    setSearchParams(next);
+  };
+
+  const handleCreateTrail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeFormation || !newTrailTitle.trim()) return;
+    try {
+      const form = new FormData();
+      form.set('formation_id', String(activeFormation.id));
+      form.set('title', newTrailTitle.trim());
+      if (newTrailCover[0]) form.set('trail_cover', newTrailCover[0]);
+      const res = await uploadWithProgress<{ id: number }>('/api/admin/trails', 'POST', form);
+      setNewTrailTitle('');
+      setNewTrailCover([]);
+      notify('Trilha criada!', 'success');
+      await loadCatalog();
+      setView({ trilha: res.id });
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao criar trilha.', 'error');
+    }
+  };
+
+  const handleSaveTrailEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTrail) return;
+    try {
+      const form = new FormData();
+      form.set('title', editTrailTitle.trim());
+      if (editTrailCover[0]) form.set('trail_cover', editTrailCover[0]);
+      if (removeTrailCover) form.set('remove_cover', '1');
+      await uploadWithProgress(`/api/admin/trails/${editingTrail.id}`, 'PATCH', form);
+      setEditingTrail(null);
+      notify('Trilha atualizada!', 'success');
+      await loadCatalog();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao atualizar trilha.', 'error');
+    }
+  };
+
+  const handleCreateSection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTrail || !newSectionTitle.trim()) return;
+    try {
+      await apiFetch('/api/admin/trail-sections', {
+        method: 'POST',
+        body: JSON.stringify({ trail_id: activeTrail.id, title: newSectionTitle.trim() }),
+      });
+      setNewSectionTitle('');
+      notify('Seção criada!', 'success');
+      await loadCatalog();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao criar seção.', 'error');
+    }
+  };
+
+  const handleReorderTrails = async (event: DragEndEvent) => {
+    if (!catalog || !activeFormation) return;
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const list = catalog.trails.filter((t) => t.formation === activeFormation.id);
+    const oldIdx = list.findIndex((t) => `trail-${t.id}` === active.id);
+    const newIdx = list.findIndex((t) => `trail-${t.id}` === over.id);
+    if (oldIdx === -1 || newIdx === -1) return;
+    const reordered = arrayMove(list, oldIdx, newIdx);
+    await apiFetch('/api/admin/trails/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ ordered_ids: reordered.map((t) => t.id) }),
+    });
+    await loadCatalog();
+  };
+
+  const handleReorderCourses = async (event: DragEndEvent, sectionId: number | null) => {
+    if (!catalog || !activeTrail) return;
+    const { active, over } = event;
+    if (!over || active.id === over.id) return;
+    const list = catalog.courses.filter(
+      (c) => c.trail_id === activeTrail.id && c.trail_section_id === sectionId,
+    );
+    const oldIdx = list.findIndex((c) => `course-${c.id}` === active.id);
+    const newIdx = list.findIndex((c) => `course-${c.id}` === over.id);
+    if (oldIdx === -1 || newIdx === -1) return;
+    const reordered = arrayMove(list, oldIdx, newIdx);
+    await apiFetch('/api/admin/courses/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ ordered_ids: reordered.map((c) => c.id) }),
+    });
+    await loadCatalog();
+  };
+
+  const handleRestoreFormation = async (id: number) => {
+    await apiFetch(`/api/admin/formations/${id}/restore`, { method: 'POST' });
+    notify('Formação restaurada!', 'success');
+    await loadCatalog();
+  };
+
+  const handleConfirmedDelete = async () => {
+    if (!confirmDelete) return;
+    try {
+      if (confirmDelete.kind === 'formation_archive') {
+        await apiFetch(`/api/admin/formations/${confirmDelete.id}/archive`, { method: 'POST' });
+        notify('Formação arquivada.', 'success');
+        setView({});
+      } else if (confirmDelete.kind === 'formation_delete') {
+        await apiFetch(`/api/admin/formations/${confirmDelete.id}`, { method: 'DELETE' });
+        notify('Formação excluída permanentemente.', 'success');
+        setView({});
+      } else if (confirmDelete.kind === 'trail') {
+        await apiFetch(`/api/admin/trails/${confirmDelete.id}`, { method: 'DELETE' });
+        notify('Trilha excluída.', 'success');
+        setView({ formacao: activeFormation?.id || '' });
+      } else if (confirmDelete.kind === 'section') {
+        await apiFetch(`/api/admin/trail-sections/${confirmDelete.id}`, { method: 'DELETE' });
+        notify('Seção removida.', 'success');
+      } else if (confirmDelete.kind === 'course') {
+        await apiFetch(`/api/admin/courses/${confirmDelete.id}`, { method: 'DELETE' });
+        notify('Curso excluído.', 'success');
+        setView({ trilha: activeTrail?.id || '' });
+      }
+      setConfirmDelete(null);
+      await loadCatalog();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao executar ação.', 'error');
+    }
+  };
+
+  if (loading || !catalog) {
+    return (
+      <div className="mx-auto max-w-[1600px] p-8 text-center text-sm text-[var(--muted)]">
+        Carregando Admin Studio...
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-auto max-w-[1600px] space-y-5 px-4 py-6 sm:px-6">
+      {/* Top Studio Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1
+            className="text-2xl font-bold tracking-tight text-[var(--ink)] sm:text-3xl"
+            style={{ fontFamily: 'var(--font-serif)' }}
+          >
+            Admin Studio
+          </h1>
+          <p className="text-xs text-[var(--muted)]">
+            Gerencie Formações, Trilhas, Cursos, Módulos, Vídeos, Transcrições, Prompts e Recursos.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-1">
+          <button
+            type="button"
+            onClick={() => setView({})}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              sectionTab === 'catalogo'
+                ? 'bg-[var(--accent)] text-white'
+                : 'text-[var(--muted)] hover:text-[var(--ink)]'
+            }`}
+          >
+            <Layers className="h-4 w-4" />
+            Catálogo &amp; Estúdio
+          </button>
+          <button
+            type="button"
+            onClick={() => setView({ secao: 'contas' })}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              sectionTab === 'contas'
+                ? 'bg-[var(--accent)] text-white'
+                : 'text-[var(--muted)] hover:text-[var(--ink)]'
+            }`}
+          >
+            <Users className="h-4 w-4" />
+            Contas &amp; Matrículas
+          </button>
+          <button
+            type="button"
+            onClick={() => setView({ secao: 'sistema' })}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              sectionTab === 'sistema'
+                ? 'bg-[var(--accent)] text-white'
+                : 'text-[var(--muted)] hover:text-[var(--ink)]'
+            }`}
+          >
+            <Cpu className="h-4 w-4" />
+            Sistema &amp; IA
+          </button>
+        </div>
+      </div>
+
+      {sectionTab === 'contas' && <UsersPanel courses={catalog.courses} />}
+
+      {sectionTab === 'sistema' && (
+        <SystemPanel onJumpCourse={(courseId) => setView({ curso: courseId })} />
+      )}
+
+      {sectionTab === 'catalogo' && (
+        <div className="grid gap-5 lg:grid-cols-[290px_minmax(0,1fr)]">
+          {/* Left Tree */}
+          <div className="lg:sticky lg:top-20 lg:h-[calc(100vh-7rem)]">
+            <CatalogSidebar
+              catalog={catalog}
+              selectedFormationId={activeFormation?.id || null}
+              selectedTrailId={activeTrail?.id || null}
+              selectedCourseId={activeCourse?.id || null}
+              onSelectOverview={() => setView({})}
+              onSelectFormation={(id) => setView({ formacao: id })}
+              onSelectTrail={(id) => setView({ trilha: id })}
+              onSelectCourse={(id) => setView({ curso: id })}
+              onNewFormation={() => {
+                setEditingFormation(null);
+                setFormationModalOpen(true);
+              }}
+            />
+          </div>
+
+          {/* Right Workspace */}
+          <div className="min-w-0 space-y-5">
+            {/* Breadcrumb */}
+            <nav className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-[var(--muted)]">
+              <button
+                type="button"
+                onClick={() => setView({})}
+                className="hover:text-[var(--accent)] hover:underline"
+              >
+                Formações
+              </button>
+              {activeFormation && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                  <button
+                    type="button"
+                    onClick={() => setView({ formacao: activeFormation.id })}
+                    className="hover:text-[var(--accent)] hover:underline"
+                  >
+                    {activeFormation.title}
+                  </button>
+                </>
+              )}
+              {activeTrail && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                  <button
+                    type="button"
+                    onClick={() => setView({ trilha: activeTrail.id })}
+                    className="hover:text-[var(--accent)] hover:underline"
+                  >
+                    {activeTrail.title}
+                  </button>
+                </>
+              )}
+              {activeCourse && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                  <span className="font-bold text-[var(--ink)]">{activeCourse.title}</span>
+                </>
+              )}
+            </nav>
+
+            {/* LEVEL 1: Overview of Formations */}
+            {!activeFormation && (
+              <div className="space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+                  <div>
+                    <h2 className="text-lg font-bold text-[var(--ink)]">
+                      Formações &amp; Especializações
+                    </h2>
+                    <p className="text-xs text-[var(--muted)]">
+                      Selecione uma formação para organizar suas trilhas, ou crie uma nova.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingFormation(null);
+                      setFormationModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Nova Formação
+                  </button>
+                </div>
+
+                <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                  {catalog.formations
+                    .filter((f) => !f.archived)
+                    .map((formation) => {
+                      const trailCount = catalog.trails.filter(
+                        (t) => t.formation === formation.id,
+                      ).length;
+                      return (
+                        <div
+                          key={formation.id}
+                          className="flex flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] transition hover:border-[var(--accent)]"
+                        >
+                          {formation.cover_url ? (
+                            <img
+                              src={formation.cover_url}
+                              alt={formation.cover_alt}
+                              className="aspect-video w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex aspect-video w-full items-center justify-center bg-[var(--accent-soft)] text-3xl text-[var(--accent)]">
+                              ◩
+                            </div>
+                          )}
+                          <div className="flex flex-1 flex-col p-4">
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--accent)]">
+                              {formation.category === 'especializacao'
+                                ? 'Especialização'
+                                : 'Formação'}
+                            </span>
+                            <h3 className="mt-1 text-base font-bold text-[var(--ink)]">
+                              {formation.title}
+                            </h3>
+                            {formation.description && (
+                              <p className="mt-1 line-clamp-2 text-xs text-[var(--muted)]">
+                                {formation.description}
+                              </p>
+                            )}
+                            <div className="mt-auto flex items-center justify-between pt-4">
+                              <span className="text-xs text-[var(--muted)]">
+                                {trailCount} {trailCount === 1 ? 'trilha' : 'trilhas'}
+                              </span>
+                              <div className="flex gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingFormation(formation);
+                                    setFormationModalOpen(true);
+                                  }}
+                                  className="rounded-xl border border-[var(--line)] p-1.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                                  title="Editar formação"
+                                >
+                                  <Edit3 className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setView({ formacao: formation.id })}
+                                  className="rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+                                >
+                                  Abrir
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+
+                {catalog.formations.some((f) => f.archived) && (
+                  <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+                    <h3 className="mb-3 text-sm font-bold text-[var(--muted)]">
+                      Formações Arquivadas
+                    </h3>
+                    <div className="space-y-2">
+                      {catalog.formations
+                        .filter((f) => f.archived)
+                        .map((f) => (
+                          <div
+                            key={f.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg)] px-4 py-2.5"
+                          >
+                            <span className="text-sm font-medium text-[var(--ink)]">{f.title}</span>
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleRestoreFormation(f.id)}
+                                className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                              >
+                                <ArchiveRestore className="h-3.5 w-3.5" />
+                                Restaurar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConfirmDelete({
+                                    kind: 'formation_delete',
+                                    id: f.id,
+                                    title: f.title,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-xl border border-red-500/30 px-3 py-1.5 text-xs font-semibold text-[var(--danger)] hover:bg-red-500/10"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Excluir de vez
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* LEVEL 2: Inside a Formation -> Manage Trails */}
+            {activeFormation && !activeTrail && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                      <Sparkles className="h-5 w-5" />
+                    </div>
+                    <div>
+                      <h2 className="text-xl font-bold text-[var(--ink)]">
+                        {activeFormation.title}
+                      </h2>
+                      <p className="text-xs text-[var(--muted)]">
+                        {activeFormation.description || 'Arraste para reordenar as trilhas desta formação.'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingFormation(activeFormation);
+                        setFormationModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Editar Formação
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfirmDelete({
+                          kind: 'formation_archive',
+                          id: activeFormation.id,
+                          title: activeFormation.title,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 px-3.5 py-2 text-xs font-semibold text-[var(--danger)] hover:bg-red-500/10"
+                    >
+                      <Archive className="h-3.5 w-3.5" />
+                      Arquivar
+                    </button>
+                  </div>
+                </div>
+
+                {/* New Trail Form */}
+                <form
+                  onSubmit={handleCreateTrail}
+                  className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5"
+                >
+                  <h3 className="text-sm font-bold text-[var(--ink)]">Nova Trilha</h3>
+                  <div className="grid gap-3 sm:grid-cols-[1fr_auto]">
+                    <input
+                      type="text"
+                      required
+                      value={newTrailTitle}
+                      onChange={(e) => setNewTrailTitle(e.target.value)}
+                      placeholder="Nome da trilha (ex: Seja bem-vindo!, Agentes Autônomos...)"
+                      className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-5 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+                    >
+                      <Plus className="h-4 w-4" />
+                      Criar Trilha
+                    </button>
+                  </div>
+                  <DropzoneField
+                    label="Capa da trilha (opcional · 1080 × 607 px)"
+                    accept="image/jpeg,image/png,image/webp"
+                    files={newTrailCover}
+                    onFilesChange={setNewTrailCover}
+                  />
+                </form>
+
+                {/* Trails List */}
+                <DndContext
+                  sensors={sensors}
+                  collisionDetection={closestCenter}
+                  onDragEnd={(e) => void handleReorderTrails(e)}
+                >
+                  <SortableContext
+                    items={catalog.trails
+                      .filter((t) => t.formation === activeFormation.id)
+                      .map((t) => `trail-${t.id}`)}
+                    strategy={verticalListSortingStrategy}
+                  >
+                    <div className="space-y-3">
+                      {catalog.trails
+                        .filter((t) => t.formation === activeFormation.id)
+                        .map((trail) => (
+                          <SortableTrailCard
+                            key={trail.id}
+                            trail={trail}
+                            courseCount={
+                              catalog.courses.filter((c) => c.trail_id === trail.id).length
+                            }
+                            onOpen={() => setView({ trilha: trail.id })}
+                            onEdit={() => {
+                              setEditingTrail(trail);
+                              setEditTrailTitle(trail.title);
+                              setEditTrailCover([]);
+                              setRemoveTrailCover(false);
+                            }}
+                            onDelete={() =>
+                              setConfirmDelete({
+                                kind: 'trail',
+                                id: trail.id,
+                                title: trail.title,
+                              })
+                            }
+                          />
+                        ))}
+                    </div>
+                  </SortableContext>
+                </DndContext>
+              </div>
+            )}
+
+            {/* LEVEL 3: Inside a Trail -> Manage Sections & Courses */}
+            {activeTrail && !activeCourse && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+                  <div>
+                    <h2 className="text-xl font-bold text-[var(--ink)]">{activeTrail.title}</h2>
+                    <p className="text-xs text-[var(--muted)]">
+                      Gerencie os cursos, seções e importe pastas completas para esta trilha.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCourse(null);
+                        setCourseModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+                    >
+                      <Plus className="h-4 w-4" />
+                      Novo Curso
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFolderImportCourseId(null);
+                        setFolderImportOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                    >
+                      <FolderUp className="h-4 w-4 text-[var(--accent)]" />
+                      Importar Pasta do PC
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingTrail(activeTrail);
+                        setEditTrailTitle(activeTrail.title);
+                        setEditTrailCover([]);
+                        setRemoveTrailCover(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)]"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Editar Trilha
+                    </button>
+                  </div>
+                </div>
+
+                {/* Courses directly in Trail */}
+                {(() => {
+                  const directCourses = catalog.courses.filter(
+                    (c) => c.trail_id === activeTrail.id && !c.trail_section_id,
+                  );
+                  return (
+                    <div className="space-y-3">
+                      {directCourses.length > 0 && (
+                        <DndContext
+                          sensors={sensors}
+                          collisionDetection={closestCenter}
+                          onDragEnd={(e) => void handleReorderCourses(e, null)}
+                        >
+                          <SortableContext
+                            items={directCourses.map((c) => `course-${c.id}`)}
+                            strategy={verticalListSortingStrategy}
+                          >
+                            <div className="space-y-2.5">
+                              {directCourses.map((course) => (
+                                <SortableCourseCard
+                                  key={course.id}
+                                  course={course}
+                                  onOpen={() => setView({ curso: course.id })}
+                                  onDelete={() =>
+                                    setConfirmDelete({
+                                      kind: 'course',
+                                      id: course.id,
+                                      title: course.title,
+                                    })
+                                  }
+                                />
+                              ))}
+                            </div>
+                          </SortableContext>
+                        </DndContext>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Trail Sections */}
+                {catalog.trail_sections
+                  .filter((s) => s.trail_id === activeTrail.id)
+                  .map((section) => {
+                    const secCourses = catalog.courses.filter(
+                      (c) => c.trail_id === activeTrail.id && c.trail_section_id === section.id,
+                    );
+                    return (
+                      <div
+                        key={section.id}
+                        className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--surface-muted)]/35 p-4"
+                      >
+                        <div className="flex items-center justify-between">
+                          <h3 className="text-sm font-bold text-[var(--ink)]">{section.title}</h3>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmDelete({
+                                kind: 'section',
+                                id: section.id,
+                                title: section.title,
+                              })
+                            }
+                            className="text-xs text-[var(--muted)] hover:text-[var(--danger)]"
+                          >
+                            Remover seção
+                          </button>
+                        </div>
+
+                        <DndContext
+                          sensors={sensors}
+                          collisionDetection={closestCenter}
+                          onDragEnd={(e) => void handleReorderCourses(e, section.id)}
+                        >
+                          <SortableContext
+                            items={secCourses.map((c) => `course-${c.id}`)}
+                            strategy={verticalListSortingStrategy}
+                          >
+                            <div className="space-y-2.5">
+                              {secCourses.map((course) => (
+                                <SortableCourseCard
+                                  key={course.id}
+                                  course={course}
+                                  onOpen={() => setView({ curso: course.id })}
+                                  onDelete={() =>
+                                    setConfirmDelete({
+                                      kind: 'course',
+                                      id: course.id,
+                                      title: course.title,
+                                    })
+                                  }
+                                />
+                              ))}
+                            </div>
+                          </SortableContext>
+                        </DndContext>
+                      </div>
+                    );
+                  })}
+
+                {/* Add Trail Section */}
+                <form
+                  onSubmit={handleCreateSection}
+                  className="flex flex-wrap items-center gap-2.5 rounded-2xl border border-[var(--line)] bg-[var(--surface)] px-4 py-3"
+                >
+                  <FolderPlus className="h-4 w-4 text-[var(--muted)]" />
+                  <input
+                    type="text"
+                    value={newSectionTitle}
+                    onChange={(e) => setNewSectionTitle(e.target.value)}
+                    placeholder="Nova seção opcional para agrupar cursos nesta trilha..."
+                    className="min-w-[220px] flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-sm text-[var(--ink)]"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded-xl border border-[var(--line)] px-4 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                  >
+                    Criar seção
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {/* LEVEL 4: Inside a Course -> Course Studio */}
+            {activeCourse && (
+              <CourseWorkspace
+                courseId={activeCourse.id}
+                onEditCourse={() => {
+                  setEditingCourse(activeCourse);
+                  setCourseModalOpen(true);
+                }}
+                onOpenFolderImport={() => {
+                  setFolderImportCourseId(activeCourse.id);
+                  setFolderImportOpen(true);
+                }}
+                onDeleteCourse={() =>
+                  setConfirmDelete({
+                    kind: 'course',
+                    id: activeCourse.id,
+                    title: activeCourse.title,
+                  })
+                }
+                onCatalogChanged={() => void loadCatalog()}
+              />
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Trail Edit Modal */}
+      {editingTrail && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={handleSaveTrailEdit}
+            className="w-full max-w-lg space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-6 shadow-2xl"
+          >
+            <h3 className="text-lg font-bold text-[var(--ink)]">Editar Trilha</h3>
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+                Nome da trilha
+              </span>
+              <input
+                type="text"
+                required
+                value={editTrailTitle}
+                onChange={(e) => setEditTrailTitle(e.target.value)}
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)]"
+              />
+            </label>
+            <DropzoneField
+              label="Capa da trilha (1080 × 607 px)"
+              accept="image/jpeg,image/png,image/webp"
+              files={editTrailCover}
+              onFilesChange={(f) => {
+                setEditTrailCover(f);
+                if (f.length) setRemoveTrailCover(false);
+              }}
+            />
+            {editingTrail.has_cover && (
+              <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
+                <input
+                  type="checkbox"
+                  checked={removeTrailCover}
+                  onChange={(e) => setRemoveTrailCover(e.target.checked)}
+                />
+                Remover capa atual
+              </label>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingTrail(null)}
+                className="rounded-xl border border-[var(--line)] px-4 py-2 text-xs font-medium text-[var(--ink)]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white"
+              >
+                Salvar trilha
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <FormationModal
+        open={formationModalOpen}
+        formation={editingFormation}
+        onClose={() => setFormationModalOpen(false)}
+        onSaved={(id) => {
+          setFormationModalOpen(false);
+          void loadCatalog();
+          setView({ formacao: id });
+        }}
+      />
+
+      <CourseModal
+        open={courseModalOpen}
+        course={editingCourse}
+        defaultTrailId={activeTrail?.id || null}
+        trails={catalog.trails}
+        trailSections={catalog.trail_sections}
+        onClose={() => setCourseModalOpen(false)}
+        onSaved={(id) => {
+          setCourseModalOpen(false);
+          void loadCatalog();
+          setView({ curso: id });
+        }}
+      />
+
+      <FolderImportModal
+        open={folderImportOpen}
+        existingCourseId={folderImportCourseId}
+        defaultTrailId={activeTrail?.id || null}
+        trails={catalog.trails}
+        onClose={() => setFolderImportOpen(false)}
+        onImported={(courseId) => {
+          setFolderImportOpen(false);
+          void loadCatalog();
+          setView({ curso: courseId });
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmDelete !== null}
+        title={`Confirmar ação em "${confirmDelete?.title}"?`}
+        description={
+          confirmDelete?.kind === 'formation_archive'
+            ? 'A formação e seus cursos ficarão ocultos da biblioteca. Os arquivos e progresso são preservados para restauração.'
+            : confirmDelete?.kind === 'section'
+              ? 'Os cursos desta seção continuarão na trilha sem agrupamento.'
+              : 'Esta exclusão remove permanentemente o item e seus conteúdos vinculados.'
+        }
+        confirmLabel={confirmDelete?.kind === 'formation_archive' ? 'Arquivar' : 'Excluir'}
+        onConfirm={() => void handleConfirmedDelete()}
+        onCancel={() => setConfirmDelete(null)}
+      />
+    </div>
+  );
+}

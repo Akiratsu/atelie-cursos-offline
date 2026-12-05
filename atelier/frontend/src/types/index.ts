@@ -1,0 +1,314 @@
+export interface User {
+  id: number;
+  name: string;
+  role: 'root' | 'aluno';
+}
+
+export interface AccountStats {
+  xp: number;
+  level: number;
+  level_progress: number;
+  streak: number;
+}
+
+export interface SessionInfo {
+  user: User | null;
+  csrf: string;
+  first_run: boolean;
+  stats: AccountStats;
+}
+
+export interface Formation {
+  id: number;
+  title: string;
+  category: 'formacao' | 'especializacao';
+  description: string;
+  cover_alt: string;
+  archived: boolean;
+  has_cover: boolean;
+  has_mobile_cover: boolean;
+  cover_url: string | null;
+  mobile_cover_url: string | null;
+}
+
+export interface Trail {
+  id: number;
+  formation: number;
+  formation_title: string;
+  title: string;
+  position: number;
+  archived: boolean;
+  has_cover: boolean;
+  cover_url: string | null;
+  topics?: string[];
+}
+
+export interface TrailSection {
+  id: number;
+  trail_id: number;
+  title: string;
+  position: number;
+}
+
+export interface CourseSummary {
+  id: number;
+  title: string;
+  description: string;
+  copilot: string;
+  copilot_subtitle: string;
+  has_copilot_video: boolean;
+  copilot_video_url: string | null;
+  trail_id: number;
+  trail_section_id: number | null;
+  position: number;
+  direct: boolean;
+  display_mode: 'auto' | 'direct' | 'modules';
+  level: string;
+  badge: string;
+  cover_focus: 'center' | 'top' | 'bottom' | 'left' | 'right';
+  cover_alt: string;
+  has_cover: boolean;
+  has_horizontal_cover: boolean;
+  cover_url: string | null;
+  horizontal_cover_url: string | null;
+  module_count: number;
+  lesson_count: number;
+  total_duration: number;
+  video_count: number;
+  transcript_count: number;
+  prompt_count: number;
+}
+
+export interface ModuleItem {
+  id: number;
+  course: number;
+  title: string;
+  description: string;
+  position: number;
+  copilot: string;
+  copilot_subtitle: string;
+  has_copilot_video: boolean;
+  copilot_video_url: string | null;
+  has_cover: boolean;
+  cover_url: string | null;
+  topics?: string[];
+}
+
+export interface PromptBlock {
+  id: string;
+  title: string;
+  content: string;
+}
+
+export interface ResourceLink {
+  title: string;
+  url: string;
+}
+
+export interface LessonResource {
+  id: number;
+  lesson: number;
+  title: string;
+  is_image: boolean;
+  size_bytes?: number;
+  download_url: string;
+  preview_url: string | null;
+  exists?: boolean;
+}
+
+export interface MediaJob {
+  id: number;
+  lesson: number;
+  course?: number;
+  lesson_title: string;
+  kind: 'transcript' | 'ocr';
+  status: string;
+  detail: string;
+}
+
+export interface LessonDetail {
+  id: number;
+  course: number;
+  module_id: number;
+  module_title: string;
+  section: string;
+  topic: string;
+  position: number;
+  title: string;
+  description: string;
+  has_video: boolean;
+  video_exists: boolean;
+  video_name: string;
+  video_url: string | null;
+  duration: number;
+  transcript: string;
+  has_transcript: boolean;
+  visual_text: string;
+  has_ocr: boolean;
+  prompt: string;
+  prompts: PromptBlock[];
+  tasks: string;
+  tasks_list: string[];
+  resource_links: ResourceLink[];
+  resources: LessonResource[];
+  media_jobs: MediaJob[];
+}
+
+export interface CourseDetailResponse {
+  course: {
+    id: number;
+    title: string;
+    trail: string;
+    trail_id: number;
+    trail_section_id: number | null;
+    description: string;
+    copilot: string;
+    copilot_subtitle: string;
+    has_copilot_video: boolean;
+    copilot_video_url: string | null;
+    position: number;
+    cover_alt: string;
+    cover_focus: 'center' | 'top' | 'bottom' | 'left' | 'right';
+    direct: boolean;
+    display_mode: 'auto' | 'direct' | 'modules';
+    level: string;
+    badge: string;
+    has_cover: boolean;
+    has_horizontal_cover: boolean;
+    cover_url: string | null;
+    horizontal_cover_url: string | null;
+  };
+  modules: ModuleItem[];
+  lessons: LessonDetail[];
+  media_jobs: MediaJob[];
+}
+
+export interface AdminCatalogResponse {
+  formations: Formation[];
+  trails: Trail[];
+  trail_sections: TrailSection[];
+  courses: CourseSummary[];
+}
+
+export interface SystemStatus {
+  whisper_ready: boolean;
+  whisper_path: string;
+  tesseract_ready: boolean;
+  ollama_ready: boolean;
+  ollama_model: string;
+  missing_videos: Array<{ id: number; course: number; title: string; video: string }>;
+  recent_jobs: MediaJob[];
+}
+
+export interface AdminUser {
+  id: number;
+  name: string;
+  role: 'root' | 'aluno';
+  active: boolean;
+  enrolled_courses: number[];
+}
+
+export interface ScannedFolderItem {
+  relative_path: string;
+  video_path: string;
+  title: string;
+  module: string;
+  duration: number;
+  has_transcript_file: boolean;
+  transcript_path: string | null;
+  attachments: string[];
+}
+
+export interface StudentLibraryResponse {
+  formations: Array<{
+    id: number;
+    title: string;
+    category: string;
+    cover_url: string | null;
+  }>;
+  current_formation: { id: number; title: string; description: string } | null;
+  trail_page: { id: number; title: string; formation: number; position: number } | null;
+  trails: Array<{ id: number; title: string; position: number; cover_url: string | null }>;
+  courses: Array<{
+    id: number;
+    title: string;
+    description: string;
+    trail_id: number;
+    trail_title: string;
+    trail_section_id: number | null;
+    section_title: string | null;
+    total: number;
+    modules: number;
+    duration: number;
+    done: number;
+    direct: boolean;
+    display_mode?: 'auto' | 'direct' | 'modules';
+    should_show_modules?: boolean;
+    resume_lesson_id?: number | null;
+    level?: string;
+    badge?: string;
+    cover_url: string | null;
+    cover_alt: string;
+  }>;
+  resume: { id: number; title: string; course: string; course_id: number } | null;
+  filtered_lessons: Array<{
+    id: number;
+    title: string;
+    course_id: number;
+    course: string;
+    position: number;
+    done: boolean;
+    favorite: boolean;
+    note: string;
+  }>;
+}
+
+export interface StudentLessonResponse {
+  lesson: {
+    id: number;
+    title: string;
+    description: string;
+    section: string;
+    topic: string;
+    module_id: number;
+    video_url: string | null;
+    duration: number;
+    transcript: string;
+    prompts: PromptBlock[];
+    tasks_list: string[];
+    resource_links: ResourceLink[];
+    resources: LessonResource[];
+  };
+  course: { id: number; title: string; display_mode?: string; module_count?: number };
+  module_topics?: string[];
+  trail: { id: number; title: string; position: number };
+  formation: { id: number; title: string };
+  copilot: string;
+  copilot_modal: {
+    title: string;
+    subtitle: string;
+    prompt: string;
+    video_url: string | null;
+  } | null;
+  lesson_number: number;
+  previous_id: number | null;
+  next_id: number | null;
+  study: {
+    position: number;
+    done: boolean;
+    favorite: boolean;
+    note: string;
+    tasks: string[];
+    reaction: number;
+  };
+  questions: Array<{ id: number; body: string; resolved: boolean }>;
+  syllabus: Array<{
+    id: number;
+    title: string;
+    module_id: number;
+    module_title: string;
+    topic: string;
+    duration: number;
+    done: boolean;
+  }>;
+}

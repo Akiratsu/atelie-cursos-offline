@@ -9,7 +9,10 @@ def lesson_material(db, row):
     for resource in db.execute("SELECT id,title,path FROM resources WHERE lesson=?", (row["id"],)):
         name = resource["title"]
         text = ""
-        if Path(name).suffix.lower() in {".txt", ".md", ".csv", ".srt", ".vtt", ".json"}:
+        if Path(name).suffix.lower() in {
+            ".txt", ".md", ".markdown", ".csv", ".srt", ".vtt", ".json",
+            ".py", ".ts", ".tsx", ".js", ".jsx", ".sql", ".html", ".css", ".yaml", ".yml", ".toml",
+        }:
             try:
                 with Path(resource["path"]).open(encoding="utf-8-sig", errors="replace") as stream:
                     text = stream.read(20000)

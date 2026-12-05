@@ -4,12 +4,12 @@ Plataforma web privada para estudar usando arquivos do próprio PC.
 
 ## Instalar no Windows
 
-1. Instale Python 3.13 e abra `Iniciar.cmd`. Na primeira execução, o inicializador instala as dependências.
-2. Abra [127.0.0.1:8765](http://127.0.0.1:8765) no Brave e crie a conta Root.
-3. Em **Administração**, crie uma formação, uma trilha e um curso. Use **Adicionar aula e enviar vídeo** para carregar um arquivo por aula. Também é possível indicar uma pasta, conferir a prévia e importar a estrutura. A importação referencia os vídeos no lugar. O envio individual copia o arquivo para o acervo.
-4. Crie contas de aluno e atribua cursos em **Matrículas**. Os alunos têm agenda, estudos, dúvidas e notas próprios.
+1. Abra `Iniciar.cmd` na pasta `Atelie-Sandbox`. Se o ambiente Python ainda não estiver configurado, instale Python 3.13. Na primeira execução, o inicializador instala as dependências.
+2. Abra no Brave o endereço mostrado pelo inicializador. A porta preferida desta cópia é 8765. Se o banco estiver vazio, crie a conta Root na tela de login.
+3. Em **Administração → Catálogo**, monte a formação, a trilha e o curso. Crie os módulos e adicione os vídeos por **Enviar vídeos**.
+4. Em **Administração → Contas e matrículas**, crie uma conta de aluno e matricule-a no curso. Abra uma janela privativa no Brave para testar o login do aluno sem sair da conta Root.
 
-Em **Contas locais**, abra uma conta de aluno para desativar, reativar, redefinir a senha ou excluir. A desativação mantém os dados de estudo. A exclusão exige digitar o nome da conta. Em **Organizar módulos**, edite o nome e as instruções do copiloto de cada módulo. O botão **Copiar para a IA** na aula reúne as instruções do curso, as do módulo e o prompt daquela aula. As anotações pessoais continuam no painel de estudo da aula.
+Em **Contas locais**, abra uma conta de aluno para desativar, reativar, redefinir a senha ou excluir. Em **Módulos**, edite os nomes e as instruções do copiloto. Na aula, **Copiar para a IA** reúne as instruções do curso e do módulo e o prompt daquela aula.
 
 Para compatibilidade no Brave, prefira MP4 com vídeo H.264 e áudio AAC ou WebM. A duração pode ser preenchida manualmente ou calculada no envio. A pasta de dados padrão é `dados`, configurável com `ATELIER_DATA`.
 
@@ -23,11 +23,23 @@ Abra `Gerenciar-Admin.bat` na pasta `atelier`. O menu mostra qual acervo foi abe
 
 Para uma cópia de teste, abra o menu no mesmo terminal em que você configurou `ATELIER_DATA`, ou passe a pasta explicitamente, por exemplo `.\Gerenciar-Admin.bat --dados .\dados-teste`. O utilitário exige acesso local ao arquivo do banco. Para um ambiente hospedado, defina um processo de recuperação com verificação da identidade do administrador.
 
-## Montar uma trilha com capa
+## Montar um curso
 
-Em **Administração → Formações e trilhas → Nova trilha**, selecione a formação, dê um nome e envie a capa horizontal de **1080 × 607 px**. Você pode selecionar o arquivo, arrastá-lo para o campo ou abrir **Usar caminho no PC** e colar o caminho completo. Depois de salvar, abra **Editar trilha** e clique em **Adicionar curso à trilha**. A administração abre com a trilha já selecionada. Esse fluxo também está disponível na página da trilha pela biblioteca.
+Em **Administração → Catálogo**, abra uma formação e escolha **Nova trilha**. A capa horizontal usa **1080 × 607 px**. Trilhas com o mesmo nome aparecem com posição e ID. Na trilha, use **Seções da trilha** para agrupar cursos e **Novo curso** para escolher a seção ou cadastrar diretamente na trilha. Em **Editar curso**, você pode mover um curso existente.
 
-Nas aulas, o seletor, a área de soltar e o caminho completo também estão disponíveis para vídeos, materiais e transcrições. Enviar pelo caminho copia o vídeo ou material para a pasta de dados da instalação. **Importar uma pasta** continua referenciando os vídeos em seus caminhos de origem.
+No curso, use **Novo módulo** para organizar as aulas e **Enviar vídeos** para arrastar arquivos ou pastas. No Brave, também é possível selecionar vários vídeos ou escolher uma pasta. A fila sugere um módulo pelo nome da pasta que contém cada vídeo. Confira os títulos e destinos antes de enviar. **Cancelar restante** deixa o envio atual terminar, e **Repetir falhas** reenvia só os itens que falharam. Mantenha a página aberta enquanto houver itens na fila.
+
+Use **Editar aula** para alterar os dados, anexar materiais ou trocar o vídeo. O envio individual e os caminhos completos no PC continuam disponíveis. **Importar aulas de uma pasta**, em **Novo curso**, referencia os vídeos em seus caminhos de origem.
+
+## Testar o percurso do aluno
+
+Na biblioteca, abra a formação e a trilha do curso. Use **Começar curso** ou **Continuar curso** no índice. Se o curso abrir diretamente no player, use o caminho no topo para voltar ao índice. Em telas estreitas, abra **Mostrar lista de aulas** para navegar pelos módulos.
+
+Assista a um trecho, pause e recarregue a aula para conferir a retomada. Em **Minhas anotações**, escreva e salve uma nota. Use **Concluir e avançar** para abrir a próxima aula. Volte ao índice e confira a contagem de aulas concluídas e o destino de **Continuar curso**. Os dados de estudo pertencem à conta usada para o teste.
+
+## Recompilar a interface
+
+A versão publicada inclui a interface compilada em `static/spa`. Ao alterar o código em `frontend`, rode `npm ci` e `npm run build` nessa pasta.
 
 ## IA local
 
