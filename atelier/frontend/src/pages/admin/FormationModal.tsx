@@ -15,7 +15,7 @@ interface FormationModalProps {
 export function FormationModal({ open, formation, onClose, onSaved }: FormationModalProps) {
   const { notify } = useAuth();
   const [title, setTitle] = useState('');
-  const [category, setCategory] = useState<'formacao' | 'especializacao'>('formacao');
+  const [category, setCategory] = useState<'formacao' | 'especializacao' | 'trilha'>('formacao');
   const [description, setDescription] = useState('');
   const [coverAlt, setCoverAlt] = useState('');
   const [coverFiles, setCoverFiles] = useState<File[]>([]);
@@ -66,7 +66,8 @@ export function FormationModal({ open, formation, onClose, onSaved }: FormationM
         formation ? 'PATCH' : 'POST',
         form,
       );
-      notify(formation ? 'Formação atualizada.' : 'Formação criada!', 'success');
+      notify(formation ? 'Categoria atualizada.' : 'Categoria criada!', 'success');
+      window.dispatchEvent(new Event('atelie:formations-changed'));
       onSaved(res.id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Erro ao salvar formação.');
@@ -115,15 +116,18 @@ export function FormationModal({ open, formation, onClose, onSaved }: FormationM
 
             <label className="block space-y-1">
               <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                Tipo
+                Categoria do conteúdo
               </span>
               <select
                 value={category}
-                onChange={(e) => setCategory(e.target.value as 'formacao' | 'especializacao')}
+                onChange={(e) =>
+                  setCategory(e.target.value as 'formacao' | 'especializacao' | 'trilha')
+                }
                 className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
               >
                 <option value="formacao">Formação</option>
                 <option value="especializacao">Especialização</option>
+                <option value="trilha">Trilha</option>
               </select>
             </label>
           </div>

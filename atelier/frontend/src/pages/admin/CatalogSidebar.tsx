@@ -60,10 +60,10 @@ export function CatalogSidebar({
             type="button"
             onClick={onNewFormation}
             className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-1 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
-            title="Nova formação"
+            title="Criar Formação, Especialização ou Trilha"
           >
             <Plus className="h-3.5 w-3.5" />
-            Formação
+            Portal
           </button>
         </div>
 
@@ -126,6 +126,13 @@ export function CatalogSidebar({
                   <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                   <span className="truncate">{formation.title}</span>
                 </button>
+                <span className="shrink-0 rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--muted)] uppercase">
+                  {formation.category === 'especializacao'
+                    ? 'Espec.'
+                    : formation.category === 'trilha'
+                      ? 'Trilha'
+                      : 'Form.'}
+                </span>
               </div>
 
               {fOpen && (

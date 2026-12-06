@@ -347,6 +347,20 @@ def _course_detail_payload(course_id):
 # ---------------------------------------------------------------------------
 
 
+def _get_platform_preferences():
+    rows = {
+        r["key"]: r["value"]
+        for r in db().execute("SELECT key, value FROM platform_settings").fetchall()
+    }
+    fmt = rows.get("transcript_copy_format", "txt")
+    if fmt not in {"txt", "srt", "vtt"}:
+        fmt = "txt"
+    return {
+        "transcript_copy_format": fmt,
+        "auto_captions": rows.get("auto_captions", "1") != "0",
+    }
+
+
 @api_bp.get("/auth/session")
 def get_session():
     first_run = db().execute("SELECT 1 FROM users LIMIT 1").fetchone() is None
@@ -355,7 +369,13 @@ def get_session():
     if g.user:
         user_data = {"id": g.user["id"], "name": g.user["name"], "role": g.user["role"]}
         stats = account_stats(g.user["id"])
-    return jsonify(user=user_data, csrf=session.get("csrf", ""), first_run=first_run, stats=stats)
+    return jsonify(
+        user=user_data,
+        csrf=session.get("csrf", ""),
+        first_run=first_run,
+        stats=stats,
+        preferences=_get_platform_preferences(),
+    )
 
 
 @api_bp.post("/auth/login")
@@ -453,6 +473,8 @@ def admin_catalog():
                 "formation": t["formation"],
                 "formation_title": t["formation_title"],
                 "title": t["title"],
+                "description": (t["description"] if "description" in t.keys() else "") or "",
+                "icon": (t["icon"] if "icon" in t.keys() else "") or "",
                 "position": t["position"],
                 "archived": bool(t["archived"]),
                 "has_cover": bool(t["cover"]),
@@ -547,6 +569,7 @@ def admin_system_status():
         tesseract_ready=bool(tesseract_cmd),
         ollama_ready=ollama_ready,
         ollama_model=ollama_model,
+        preferences=_get_platform_preferences(),
         missing_videos=missing_videos,
         recent_jobs=[
             {
@@ -563,6 +586,31 @@ def admin_system_status():
     )
 
 
+@api_bp.route("/admin/settings", methods=["GET", "PATCH"])
+@api_root_only
+def api_admin_settings():
+    if request.method == "PATCH":
+        data = _payload()
+        with db() as connection:
+            if "transcript_copy_format" in data:
+                fmt = _field(data, "transcript_copy_format").lower()
+                if fmt not in {"txt", "srt", "vtt"}:
+                    return jsonify(error="Escolha um formato válido: txt, srt ou vtt."), 400
+                connection.execute(
+                    "INSERT INTO platform_settings(key, value) VALUES('transcript_copy_format', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (fmt,),
+                )
+            if "auto_captions" in data:
+                val = "1" if str(data.get("auto_captions")).lower() in {"1", "true", "on"} else "0"
+                connection.execute(
+                    "INSERT INTO platform_settings(key, value) VALUES('auto_captions', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (val,),
+                )
+    return jsonify(ok=True, preferences=_get_platform_preferences())
+
+
 # ---------------------------------------------------------------------------
 # Admin: Formations
 # ---------------------------------------------------------------------------
@@ -576,7 +624,7 @@ def api_create_formation():
     if not title:
         return jsonify(error="Informe o nome da formação."), 400
     category = _field(data, "category", "formacao")
-    if category not in {"formacao", "especializacao"}:
+    if category not in {"formacao", "especializacao", "trilha"}:
         category = "formacao"
     description = _field(data, "description")
     cover_alt = _field(data, "cover_alt")
@@ -603,7 +651,7 @@ def api_update_formation(formation_id):
     data = _payload()
     title = _field(data, "title") or row["title"]
     category = _field(data, "category") or row["category"]
-    if category not in {"formacao", "especializacao"}:
+    if category not in {"formacao", "especializacao", "trilha"}:
         category = "formacao"
     description = _field(data, "description") if "description" in data else row["description"]
     cover_alt = _field(data, "cover_alt") if "cover_alt" in data else row["cover_alt"]
@@ -673,12 +721,16 @@ def api_create_trail():
     title = _field(data, "title")
     if not title:
         return jsonify(error="Informe o nome da trilha."), 400
+    description = _field(data, "description")
+    icon = _field(data, "icon")[:16]
     try:
         with staged_uploads(), db() as connection:
             trail_id = append_group(connection, "trails", "formation", formation_id, title)
             cover = save_upload("trail_cover", IMAGE_EXTENSIONS)
-            if cover:
-                connection.execute("UPDATE trails SET cover=? WHERE id=?", (cover, trail_id))
+            connection.execute(
+                "UPDATE trails SET cover=?, description=?, icon=? WHERE id=?",
+                (cover, description, icon, trail_id),
+            )
         return jsonify(ok=True, id=trail_id), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -690,6 +742,8 @@ def api_update_trail(trail_id):
     row = get("trails", trail_id)
     data = _payload()
     title = _field(data, "title") or row["title"]
+    description = _field(data, "description") if "description" in data else (row["description"] if "description" in row.keys() else "")
+    icon = (_field(data, "icon")[:16]) if "icon" in data else (row["icon"] if "icon" in row.keys() else "")
     formation_id = _int_or_none(data.get("formation_id")) or row["formation"]
     if formation_id != row["formation"]:
         if get("formations", formation_id)["archived"]:
@@ -700,8 +754,8 @@ def api_update_trail(trail_id):
             cover = save_upload("trail_cover", IMAGE_EXTENSIONS)
             new_cover = "" if remove_cover else (cover or row["cover"])
             connection.execute(
-                "UPDATE trails SET title=?, formation=?, cover=? WHERE id=?",
-                (title, formation_id, new_cover, trail_id),
+                "UPDATE trails SET title=?, formation=?, cover=?, description=?, icon=? WHERE id=?",
+                (title, formation_id, new_cover, description, icon, trail_id),
             )
             cleanup_orphaned_media(connection, [row["cover"]])
         return jsonify(ok=True, id=trail_id)
@@ -1831,7 +1885,11 @@ def api_set_enrollment():
 @api_signed_in
 def api_student_formations():
     formations = available_formations()
+    selected_id = session.get("formation")
+    if not any(f["id"] == selected_id for f in formations):
+        selected_id = formations[0]["id"] if formations else None
     return jsonify(
+        current_formation_id=selected_id,
         formations=[
             {
                 "id": f["id"],
@@ -1842,7 +1900,7 @@ def api_student_formations():
                 "cover_url": f"/arquivo/formacao/{f['id']}" if (f["cover"] or f["mobile_cover"]) else None,
             }
             for f in formations
-        ]
+        ],
     )
 
 
@@ -1905,11 +1963,12 @@ def api_student_library():
     if selected_id:
         session["formation"] = selected_id
 
-    courses = [row for row in courses if row["formation"] == selected_id and allowed(g.user, row["id"])]
+    all_formation_courses = [row for row in courses if row["formation"] == selected_id and allowed(g.user, row["id"])]
+    courses = all_formation_courses
     if trail_row:
         if not current_formation or current_formation["id"] != trail_row["formation"]:
             return jsonify(error="Trilha não encontrada."), 404
-        courses = [row for row in courses if row["trail_id"] == trail_id]
+        courses = [row for row in all_formation_courses if row["trail_id"] == trail_id]
         if g.user["role"] != "root" and not courses:
             return jsonify(error="Trilha indisponível."), 404
 
@@ -1919,7 +1978,7 @@ def api_student_library():
         else []
     )
     if g.user["role"] != "root":
-        visible_trails = {row["trail_id"] for row in courses}
+        visible_trails = {row["trail_id"] for row in all_formation_courses}
         listed_trails = [row for row in listed_trails if row["id"] in visible_trails]
 
     ordered_course_lessons = {}
@@ -1954,6 +2013,7 @@ def api_student_library():
         current_formation={
             "id": current_formation["id"],
             "title": current_formation["title"],
+            "category": current_formation["category"] or "formacao",
             "description": current_formation["description"] or "",
         }
         if current_formation
@@ -1961,6 +2021,9 @@ def api_student_library():
         trail_page={
             "id": trail_row["id"],
             "title": trail_row["title"],
+            "description": (trail_row["description"] if "description" in trail_row.keys() else "") or "",
+            "icon": (trail_row["icon"] if "icon" in trail_row.keys() else "") or "",
+            "cover_url": f"/arquivo/trilha/{trail_row['id']}" if trail_row["cover"] else None,
             "formation": trail_row["formation"],
             "position": trail_row["position"],
         }
@@ -1970,8 +2033,14 @@ def api_student_library():
             {
                 "id": t["id"],
                 "title": t["title"],
+                "description": (t["description"] if "description" in t.keys() else "") or "",
+                "icon": (t["icon"] if "icon" in t.keys() else "") or "",
                 "position": t["position"],
                 "cover_url": f"/arquivo/trilha/{t['id']}" if t["cover"] else None,
+                "steps": sum(1 for c in all_formation_courses if c["trail_id"] == t["id"]),
+                "completed_steps": sum(
+                    1 for c in all_formation_courses if c["trail_id"] == t["id"] and c["total"] > 0 and c["done"] >= c["total"]
+                ),
             }
             for t in listed_trails
         ],
@@ -2154,6 +2223,8 @@ def api_student_lesson(lesson_id):
             "title": module["title"],
             "subtitle": module["copilot_subtitle"] or course_row["copilot_subtitle"] or "",
             "prompt": module["copilot"],
+            "course_id": course_row["id"],
+            "module_id": module["id"],
             "video_url": f"/arquivo/copiloto-modulo/{module['id']}"
             if module["copilot_video"]
             else (
@@ -2167,6 +2238,8 @@ def api_student_lesson(lesson_id):
             "title": course_row["title"],
             "subtitle": course_row["copilot_subtitle"] or "",
             "prompt": course_row["copilot"],
+            "course_id": course_row["id"],
+            "module_id": module["id"],
             "video_url": f"/arquivo/copiloto-curso/{course_row['id']}"
             if course_row["copilot_video"]
             else None,
@@ -2300,10 +2373,20 @@ def api_student_study(lesson_id):
             )
             connection.execute("INSERT OR IGNORE INTO xp VALUES(?, ?, 'lesson', 20)", (user, lesson_id))
             connection.execute("INSERT OR IGNORE INTO study_days VALUES(?, date('now', 'localtime'))", (user,))
+        elif action == "undone":
+            connection.execute(
+                "UPDATE study SET done=0, touched=CURRENT_TIMESTAMP WHERE user=? AND lesson=?",
+                (user, lesson_id),
+            )
+            connection.execute(
+                "DELETE FROM xp WHERE user=? AND lesson=? AND activity='lesson'",
+                (user, lesson_id),
+            )
         else:
             return jsonify(error="Ação inválida."), 400
 
-    return jsonify(ok=True, stats=account_stats(user))
+    done_row = db().execute("SELECT done FROM study WHERE user=? AND lesson=?", (user, lesson_id)).fetchone()
+    return jsonify(ok=True, done=bool(done_row and done_row["done"]), stats=account_stats(user))
 
 
 @api_bp.get("/student/progress")
@@ -2557,3 +2640,171 @@ def api_student_assistant():
             sources=sources,
             model=model,
         )
+
+
+# ---------------------------------------------------------------------------
+# Platform Menu Links & E-books (Admin + Student)
+# ---------------------------------------------------------------------------
+
+
+def _validate_platform_url(raw_url):
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    if url.startswith("/") and not url.startswith("//") and not re.search(r"[\s\\]", url):
+        return url[:500]
+    try:
+        parsed = urlsplit(url)
+        valid = (
+            parsed.scheme in {"http", "https"}
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+        )
+    except ValueError:
+        valid = False
+    if not valid or re.search(r"[\s\\]", url):
+        raise ValueError("Informe uma URL válida (https://..., http://... ou caminho /pagina).")
+    return url[:500]
+
+
+def _serialize_platform_resource(row):
+    path_str = row["file_path"] or ""
+    file_obj = Path(path_str) if path_str else None
+    exists = bool(file_obj and file_obj.is_file())
+    suffix = Path(row["file_name"] or path_str).suffix.lower() if (row["file_name"] or path_str) else ""
+    return {
+        "id": row["id"],
+        "kind": row["kind"] or "link",
+        "title": row["title"],
+        "description": row["description"] or "",
+        "url": row["url"] or "",
+        "file_name": row["file_name"] or "",
+        "has_file": bool(path_str),
+        "file_exists": exists,
+        "size_bytes": file_obj.stat().st_size if exists else 0,
+        "is_pdf": suffix == ".pdf",
+        "file_url": f"/arquivo/plataforma-recurso/{row['id']}" if path_str else None,
+        "download_url": f"/arquivo/plataforma-recurso/{row['id']}?download=1" if path_str else None,
+        "icon": row["icon"] or "sparkles",
+        "show_in_menu": bool(row["show_in_menu"]),
+        "position": row["position"],
+    }
+
+
+@api_bp.get("/student/platform-resources")
+@api_signed_in
+def api_student_platform_resources():
+    rows = db().execute(
+        "SELECT * FROM platform_resources ORDER BY position, id"
+    ).fetchall()
+    return jsonify(items=[_serialize_platform_resource(r) for r in rows])
+
+
+@api_bp.get("/admin/platform-resources")
+@api_root_only
+def api_admin_platform_resources():
+    rows = db().execute(
+        "SELECT * FROM platform_resources ORDER BY position, id"
+    ).fetchall()
+    return jsonify(items=[_serialize_platform_resource(r) for r in rows])
+
+
+@api_bp.post("/admin/platform-resources")
+@api_root_only
+def api_create_platform_resource():
+    data = _payload()
+    kind = _field(data, "kind", "link")
+    if kind not in {"link", "ebook"}:
+        kind = "link"
+    title = _field(data, "title")
+    if not title:
+        return jsonify(error="Informe o título do item."), 400
+    description = _field(data, "description")
+    icon = _field(data, "icon", "book" if kind == "ebook" else "sparkles")[:32]
+    show_in_menu = 1 if str(data.get("show_in_menu", "1")).lower() in {"1", "true", "on"} else 0
+    try:
+        url = _validate_platform_url(data.get("url"))
+        file_obj = request.files.get("file")
+        if kind == "link" and not url and not (file_obj and file_obj.filename):
+            return jsonify(error="Informe a URL do link."), 400
+        if kind == "ebook" and not url and not (file_obj and file_obj.filename):
+            return jsonify(error="Envie o arquivo do E-book (PDF/EPUB/etc.) ou informe um link."), 400
+
+        with staged_uploads(), db() as connection:
+            saved_path = ""
+            file_name = ""
+            if file_obj and file_obj.filename:
+                saved_path = save_attachment(file_obj)
+                file_name = Path(file_obj.filename).name[:200]
+            pos_row = connection.execute(
+                "SELECT COALESCE(MAX(position), 0) + 1 FROM platform_resources"
+            ).fetchone()
+            position = pos_row[0] if pos_row else 1
+            item_id = connection.execute(
+                """INSERT INTO platform_resources(kind, title, description, url, file_path, file_name, icon, show_in_menu, position)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (kind, title, description, url, saved_path, file_name, icon, show_in_menu, position),
+            ).lastrowid
+        return jsonify(ok=True, id=item_id), 201
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.patch("/admin/platform-resources/<int:item_id>")
+@api_root_only
+def api_update_platform_resource(item_id):
+    row = get("platform_resources", item_id)
+    data = _payload()
+    kind = _field(data, "kind") or row["kind"]
+    if kind not in {"link", "ebook"}:
+        kind = row["kind"]
+    title = _field(data, "title") or row["title"]
+    description = _field(data, "description") if "description" in data else row["description"]
+    icon = (_field(data, "icon")[:32]) if "icon" in data else row["icon"]
+    show_in_menu = (
+        1 if str(data.get("show_in_menu")).lower() in {"1", "true", "on"} else 0
+    ) if "show_in_menu" in data else row["show_in_menu"]
+    remove_file = str(data.get("remove_file", "")).lower() in {"1", "true", "on"}
+    try:
+        url = _validate_platform_url(data.get("url")) if "url" in data else row["url"]
+        with staged_uploads(), db() as connection:
+            file_obj = request.files.get("file")
+            new_path = "" if remove_file else row["file_path"]
+            new_name = "" if remove_file else row["file_name"]
+            if file_obj and file_obj.filename:
+                new_path = save_attachment(file_obj)
+                new_name = Path(file_obj.filename).name[:200]
+            connection.execute(
+                """UPDATE platform_resources
+                   SET kind=?, title=?, description=?, url=?, file_path=?, file_name=?, icon=?, show_in_menu=?
+                   WHERE id=?""",
+                (kind, title, description, url, new_path, new_name, icon, show_in_menu, item_id),
+            )
+            cleanup_orphaned_media(connection, [row["file_path"]])
+        return jsonify(ok=True)
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/platform-resources/reorder")
+@api_root_only
+def api_reorder_platform_resources():
+    data = _payload()
+    ordered_ids = data.get("ordered_ids") or []
+    with db() as connection:
+        connection.executemany(
+            "UPDATE platform_resources SET position=? WHERE id=?",
+            ((idx, int(rid)) for idx, rid in enumerate(ordered_ids, 1)),
+        )
+    return jsonify(ok=True)
+
+
+@api_bp.delete("/admin/platform-resources/<int:item_id>")
+@api_root_only
+def api_delete_platform_resource(item_id):
+    row = get("platform_resources", item_id)
+    with db() as connection:
+        connection.execute("DELETE FROM platform_resources WHERE id=?", (item_id,))
+        cleanup_orphaned_media(connection, [row["file_path"]])
+    return jsonify(ok=True)

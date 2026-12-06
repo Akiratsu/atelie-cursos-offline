@@ -12,40 +12,38 @@ import {
   Download,
   ExternalLink,
   FileText,
-  Maximize2,
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
-  Pause,
-  Play,
   RotateCcw,
-  RotateCw,
   Search,
   Settings,
   Sparkles,
   ThumbsDown,
   ThumbsUp,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ApiError, apiFetch, getCsrfToken } from '../../api/client';
 import { CopilotModal } from '../../components/CopilotModal';
+import { VideoPlayer } from '../../components/VideoPlayer';
 import { useAuth } from '../../context/AuthContext';
-import type { StudentLessonResponse } from '../../types';
-import { formatBytes, formatDuration, formatTimecode } from '../../utils/format';
-import { parseTranscript } from '../../utils/vtt';
+import type { StudentLessonResponse, TranscriptCopyFormat } from '../../types';
+import { formatBytes, formatDuration } from '../../utils/format';
+import {
+  formatTranscriptForCopy,
+  hasTimedSubtitles,
+  parseTranscript,
+} from '../../utils/vtt';
 
 export function LessonPage() {
-  const { user, updateStats, notify } = useAuth();
+  const { user, preferences, updateStats, notify } = useAuth();
   const { lessonId } = useParams();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
   const videoRef = useRef<HTMLVideoElement>(null);
-  const playerWrapRef = useRef<HTMLDivElement>(null);
   const lastSavedPosRef = useRef<number>(0);
 
   const [data, setData] = useState<StudentLessonResponse | null>(null);
@@ -55,10 +53,7 @@ export function LessonPage() {
   // Player UI state
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [muted, setMuted] = useState(false);
-  const [volume, setVolume] = useState(1);
-  const [playbackRate, setPlaybackRate] = useState(() => {
+  const [playbackRate] = useState(() => {
     const saved = Number(localStorage.getItem('atelie-default-speed') || '1');
     return Number.isFinite(saved) && saved >= 0.5 && saved <= 2 ? saved : 1;
   });
@@ -66,6 +61,9 @@ export function LessonPage() {
   // Transcript & Study UI state
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [transcriptQuery, setTranscriptQuery] = useState('');
+  const [copyFormat, setCopyFormat] = useState<TranscriptCopyFormat>(
+    preferences.transcript_copy_format,
+  );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [studyTab, setStudyTab] = useState<'tasks' | 'notes' | 'questions'>('tasks');
   const [noteDraft, setNoteDraft] = useState('');
@@ -87,6 +85,10 @@ export function LessonPage() {
       setLoading(false);
     }
   }, [lessonId, notify]);
+
+  useEffect(() => {
+    setCopyFormat(preferences.transcript_copy_format);
+  }, [preferences.transcript_copy_format]);
 
   useEffect(() => {
     void loadLesson();
@@ -137,7 +139,6 @@ export function LessonPage() {
     if (!vid || !data) return;
     vid.playbackRate = playbackRate;
     const onMetadata = () => {
-      setDuration(Number.isFinite(vid.duration) ? vid.duration : 0);
       const tParam = searchParams.get('t');
       const target = tParam !== null ? Number(tParam) : data.study.position;
       if (Number.isFinite(target) && target > 0 && target < vid.duration) {
@@ -208,20 +209,6 @@ export function LessonPage() {
     vid.currentTime = seconds;
     void vid.play();
     vid.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  };
-
-  const togglePlay = () => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    if (vid.paused) void vid.play();
-    else vid.pause();
-  };
-
-  const toggleFullscreen = async () => {
-    const wrap = playerWrapRef.current;
-    if (!wrap) return;
-    if (document.fullscreenElement === wrap) await document.exitFullscreen();
-    else await wrap.requestFullscreen();
   };
 
   const moduleCount = useMemo(() => {
@@ -368,20 +355,38 @@ export function LessonPage() {
               <p className="mt-2 text-sm text-[var(--muted)]">{data.lesson.description}</p>
             )}
 
-            <div className="mt-4 flex flex-wrap gap-2">
+            <div className="mt-4 flex flex-wrap items-center gap-2">
               {data.lesson.transcript && (
-                <button
-                  type="button"
-                  onClick={() => void copyText('header-transcript', data.lesson.transcript)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
-                >
-                  {copiedKey === 'header-transcript' ? (
-                    <Check className="h-3.5 w-3.5 text-[var(--success)]" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  Copiar transcrição
-                </button>
+                <div className="inline-flex items-center overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        'header-transcript',
+                        formatTranscriptForCopy(data.lesson.transcript, copyFormat),
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--surface-muted)]"
+                  >
+                    {copiedKey === 'header-transcript' ? (
+                      <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    Copiar transcrição ({copyFormat.toUpperCase()})
+                  </button>
+                  <select
+                    value={copyFormat}
+                    onChange={(e) => setCopyFormat(e.target.value as TranscriptCopyFormat)}
+                    aria-label="Formato ao copiar transcrição"
+                    title="Formato da transcrição (TXT para IA, SRT ou VTT)"
+                    className="border-l border-[var(--line)] bg-[var(--surface)] px-2 py-1.5 text-[11px] font-bold text-[var(--accent)] uppercase outline-none"
+                  >
+                    <option value="txt">TXT</option>
+                    <option value="srt">SRT</option>
+                    <option value="vtt">VTT</option>
+                  </select>
+                </div>
               )}
               <button
                 type="button"
@@ -420,162 +425,33 @@ export function LessonPage() {
             </div>
           </header>
 
-          {/* Video Player */}
+          {/* Video Player (github.com/muxinc/media-chrome) */}
           {data.lesson.video_url ? (
-            <div
-              ref={playerWrapRef}
-              className="group relative overflow-hidden rounded-2xl border border-[var(--line)] bg-[#0c0b0a] shadow-lg"
-            >
-              <video
-                ref={videoRef}
-                playsInline
-                preload="metadata"
-                src={data.lesson.video_url}
-                onClick={togglePlay}
-                onPlay={() => setPlaying(true)}
-                onPause={() => {
-                  setPlaying(false);
-                  saveVideoPosition(false);
-                }}
-                onTimeUpdate={() => setCurrentTime(videoRef.current?.currentTime || 0)}
-                onDurationChange={() => setDuration(videoRef.current?.duration || 0)}
-                onSeeked={() => saveVideoPosition(false)}
-                onEnded={() => {
-                  const autoplay = localStorage.getItem('atelie-autoplay') === '1';
-                  if (autoplay && scopedNextId) {
-                    void sendStudyAction({ action: 'next' }, false).then(() =>
-                      navigate(`/aula/${scopedNextId}${moduleSuffix}`),
-                    );
-                  }
-                }}
-                className="aspect-video max-h-[68vh] w-full bg-black object-contain"
-              />
-
-              {!playing && (
-                <button
-                  type="button"
-                  onClick={togglePlay}
-                  aria-label="Reproduzir vídeo"
-                  className="absolute top-1/2 left-1/2 flex h-16 w-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow-2xl transition hover:scale-105"
-                >
-                  <Play className="ml-0.5 h-7 w-7 fill-current" />
-                </button>
-              )}
-
-              <div className="bg-gradient-to-t from-black/95 via-black/75 to-transparent px-4 pt-6 pb-3 text-white">
-                <input
-                  type="range"
-                  min={0}
-                  max={duration || 0}
-                  step={0.2}
-                  value={currentTime}
-                  onChange={(e) => {
-                    const val = Number(e.target.value);
-                    if (videoRef.current) videoRef.current.currentTime = val;
-                    setCurrentTime(val);
-                  }}
-                  className="mb-2 h-1.5 w-full cursor-pointer accent-[var(--accent)]"
-                />
-
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={togglePlay}
-                      className="rounded-lg bg-white/15 px-2.5 py-1.5 font-semibold hover:bg-white/25"
-                    >
-                      {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (videoRef.current)
-                          videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 10);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2 py-1.5 hover:bg-white/20"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" /> 10s
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (videoRef.current)
-                          videoRef.current.currentTime = Math.min(duration, videoRef.current.currentTime + 10);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg bg-white/10 px-2 py-1.5 hover:bg-white/20"
-                    >
-                      10s <RotateCw className="h-3.5 w-3.5" />
-                    </button>
-
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const vid = videoRef.current;
-                          if (!vid) return;
-                          vid.muted = !vid.muted;
-                          setMuted(vid.muted);
-                        }}
-                        className="rounded-lg p-1.5 hover:bg-white/15"
-                      >
-                        {muted || volume === 0 ? (
-                          <VolumeX className="h-4 w-4" />
-                        ) : (
-                          <Volume2 className="h-4 w-4" />
-                        )}
-                      </button>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.05}
-                        value={muted ? 0 : volume}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          setVolume(val);
-                          if (videoRef.current) {
-                            videoRef.current.volume = val;
-                            videoRef.current.muted = val === 0;
-                            setMuted(val === 0);
-                          }
-                        }}
-                        className="hidden w-16 accent-[var(--accent)] sm:block"
-                      />
-                    </div>
-
-                    <span className="font-mono text-[11px] text-white/80">
-                      {formatTimecode(currentTime)} / {formatTimecode(duration)}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={playbackRate}
-                      onChange={(e) => {
-                        const rate = Number(e.target.value);
-                        setPlaybackRate(rate);
-                        if (videoRef.current) videoRef.current.playbackRate = rate;
-                      }}
-                      className="rounded-lg bg-white/15 px-2 py-1 text-xs font-semibold text-white outline-none"
-                    >
-                      {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((r) => (
-                        <option key={r} value={r} className="bg-neutral-900">
-                          {r}×
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => void toggleFullscreen()}
-                      className="rounded-lg bg-white/15 p-1.5 hover:bg-white/25"
-                      title="Tela cheia"
-                    >
-                      <Maximize2 className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <VideoPlayer
+              src={data.lesson.video_url}
+              subtitleVttUrl={
+                hasTimedSubtitles(data.lesson.transcript)
+                  ? `/aula/${data.lesson.id}/legendas.vtt`
+                  : null
+              }
+              autoCaptions={preferences.auto_captions}
+              videoRef={videoRef}
+              playing={playing}
+              playbackRate={playbackRate}
+              onPlayStateChange={setPlaying}
+              onTimeUpdate={setCurrentTime}
+              onDurationChange={() => {}}
+              onPauseSave={() => saveVideoPosition(false)}
+              onSeekedSave={() => saveVideoPosition(false)}
+              onEnded={() => {
+                const autoplay = localStorage.getItem('atelie-autoplay') === '1';
+                if (autoplay && scopedNextId) {
+                  void sendStudyAction({ action: 'next' }, false).then(() =>
+                    navigate(`/aula/${scopedNextId}${moduleSuffix}`),
+                  );
+                }
+              }}
+            />
           ) : (
             <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-8 text-center text-sm text-[var(--muted)]">
               Aula sem vídeo cadastrado.
@@ -641,17 +517,32 @@ export function LessonPage() {
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={() => void copyText('transcript', data.lesson.transcript)}
+                    onClick={() =>
+                      void copyText(
+                        'transcript',
+                        formatTranscriptForCopy(data.lesson.transcript, copyFormat),
+                      )
+                    }
                     className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
                   >
-                    <Copy className="h-3.5 w-3.5" /> Copiar tudo
+                    <Copy className="h-3.5 w-3.5" /> Copiar {copyFormat.toUpperCase()}
                   </button>
-                  <a
-                    href={`/aula/${data.lesson.id}/transcricao.txt`}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const content = formatTranscriptForCopy(data.lesson.transcript, copyFormat);
+                      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `aula-${data.lesson.id}.${copyFormat}`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
                     className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
                   >
-                    <Download className="h-3.5 w-3.5" /> Baixar TXT
-                  </a>
+                    <Download className="h-3.5 w-3.5" /> Baixar {copyFormat.toUpperCase()}
+                  </button>
                 </div>
               </div>
 
@@ -939,17 +830,33 @@ export function LessonPage() {
               <button
                 type="button"
                 onClick={async () => {
-                  await sendStudyAction({ action: 'done' }, true);
-                  notify('Aula concluída! +20 XP', 'success');
+                  if (data.study.done) {
+                    await sendStudyAction({ action: 'undone' }, true);
+                    notify('Conclusão desmarcada — você pode rever e concluir quando terminar.', 'info');
+                  } else {
+                    await sendStudyAction({ action: 'done' }, true);
+                    notify('Aula concluída! +20 XP', 'success');
+                  }
                 }}
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-4 py-2 text-xs font-semibold ${
+                title={
                   data.study.done
-                    ? 'border-[var(--success)] bg-emerald-500/15 text-[var(--success)]'
-                    : 'border-[var(--line)] bg-[var(--surface)] text-[var(--ink)]'
+                    ? 'Clique para desmarcar a conclusão e rever esta aula depois'
+                    : 'Marcar aula como concluída (+20 XP)'
+                }
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-4 py-2 text-xs font-semibold transition ${
+                  data.study.done
+                    ? 'border-[var(--success)] bg-emerald-500/15 text-[var(--success)] hover:border-amber-500/50 hover:bg-amber-500/10 hover:text-amber-400'
+                    : 'border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)]'
                 }`}
               >
                 <CheckCircle2 className="h-4 w-4" />
-                {data.study.done ? 'Concluída' : 'Concluir aula'}
+                <span>{data.study.done ? 'Concluída' : 'Concluir aula'}</span>
+                {data.study.done && (
+                  <span className="ml-1 inline-flex items-center gap-1 rounded-md bg-black/15 px-1.5 py-0.5 text-[10px]">
+                    <RotateCcw className="h-3 w-3" />
+                    Desfazer
+                  </span>
+                )}
               </button>
             </div>
 
@@ -995,7 +902,7 @@ export function LessonPage() {
               </div>
             </div>
 
-            {(data.copilot_modal || data.copilot) && (
+            {data.copilot_modal || data.copilot ? (
               <button
                 type="button"
                 onClick={() => setCopilotModalOpen(true)}
@@ -1014,7 +921,18 @@ export function LessonPage() {
                 </div>
                 <Copy className="h-4 w-4 shrink-0 text-[var(--accent)]" />
               </button>
-            )}
+            ) : user?.role === 'root' ? (
+              <Link
+                to={`/admin?curso=${data.course.id}`}
+                className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-3 text-left text-xs text-[var(--muted)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <span className="flex items-center gap-2 font-semibold">
+                  <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                  Configurar Copiloto IA deste módulo
+                </span>
+                <Settings className="h-3.5 w-3.5" />
+              </Link>
+            ) : null}
 
             <div className="space-y-3">
               {Array.from(topicGroups.entries()).map(([groupTitle, items]) => {
@@ -1102,6 +1020,8 @@ export function LessonPage() {
           title={data.copilot_modal?.title || data.course.title}
           subtitle={data.copilot_modal?.subtitle}
           prompt={data.copilot_modal?.prompt || data.copilot}
+          courseId={data.copilot_modal?.course_id || data.course.id}
+          moduleId={data.copilot_modal?.module_id || data.lesson.module_id}
           videoUrl={data.copilot_modal?.video_url}
           onClose={() => setCopilotModalOpen(false)}
         />

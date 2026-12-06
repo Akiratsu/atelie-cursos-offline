@@ -11,7 +11,7 @@ from zipfile import ZIP_STORED, ZipFile
 DEFAULT_DATA = Path(os.environ.get("ATELIER_DATA", Path(__file__).parent / "dados"))
 COLUMNS = (("formations","cover"),("formations","mobile_cover"),("trails","cover"),("courses","cover"),
            ("courses","horizontal_cover"),("courses","copilot_video"),("modules","cover"),
-           ("modules","copilot_video"),("lessons","video"),("resources","path"))
+           ("modules","copilot_video"),("lessons","video"),("resources","path"),("platform_resources","file_path"))
 
 
 def backup(data, output):

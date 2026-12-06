@@ -15,7 +15,7 @@ from knowledge import lesson_material, search
 server = FastMCP("Ateliê")
 DATA = Path(os.environ.get("ATELIER_DATA", Path(__file__).parent / "dados"))
 TEXT_EXTENSIONS = {
-    ".txt", ".md", ".markdown", ".csv", ".srt", ".vtt", ".json",
+    ".txt", ".md", ".markdown", ".csv", ".srt", ".vtt", ".json", ".excalidraw",
     ".py", ".ts", ".tsx", ".js", ".jsx", ".sql", ".html", ".css",
     ".yaml", ".yml", ".toml", ".xml", ".sh", ".ps1",
 }
@@ -198,6 +198,8 @@ def ler_aula(aula: int, pagina: int = 1) -> dict:
             "ocr": row["visual_text"],
             "links": links,
             "copiloto": row["module_copilot"] or row["course_copilot"] or "",
+            "modulo_id": row["module_id"],
+            "curso_id": row["course"],
             "recursos": lesson_material(db, row),
         }
 
@@ -236,6 +238,53 @@ def ler_recurso(recurso_id: int) -> dict:
             "legivel_como_texto": readable,
             "conteudo": content,
             "nota": "" if readable else "Arquivo binário; abra ou baixe diretamente pela plataforma Ateliê.",
+        }
+
+
+@server.tool()
+def obter_copiloto(curso: int, modulo: int | None = None) -> dict:
+    """Leia o prompt completo do Copiloto IA de um módulo (ou curso) junto às aulas e recursos para execução via MCP."""
+    with access() as (db, connection):
+        if curso not in course_ids(db, connection):
+            raise ValueError("Curso indisponível.")
+        course_row = db.execute(
+            "SELECT id, title, copilot, copilot_subtitle FROM courses WHERE id=?",
+            (curso,),
+        ).fetchone()
+        if not course_row:
+            raise ValueError("Curso não encontrado.")
+        mod_row = None
+        if modulo is not None:
+            mod_row = db.execute(
+                "SELECT id, title, description, copilot, copilot_subtitle FROM modules WHERE id=? AND course=?",
+                (modulo, curso),
+            ).fetchone()
+        else:
+            mod_row = db.execute(
+                "SELECT id, title, description, copilot, copilot_subtitle FROM modules WHERE course=? AND copilot<>'' ORDER BY position, id LIMIT 1",
+                (curso,),
+            ).fetchone()
+        lessons = ordered_lessons(db, curso)
+        if mod_row:
+            lessons = [l for l in lessons if l["module_id"] == mod_row["id"]]
+        prompt = ((mod_row["copilot"] if mod_row else "") or course_row["copilot"] or "").strip()
+        subtitle = ((mod_row["copilot_subtitle"] if mod_row else "") or course_row["copilot_subtitle"] or "").strip()
+        return {
+            "curso_id": course_row["id"],
+            "curso": course_row["title"],
+            "modulo_id": mod_row["id"] if mod_row else None,
+            "modulo": mod_row["title"] if mod_row else None,
+            "subtitulo": subtitle,
+            "copiloto": prompt,
+            "aulas": [
+                {
+                    "id": l["id"],
+                    "titulo": l["title"],
+                    "secao_interna": l["topic"] if "topic" in l.keys() else "",
+                    "prompts_count": len(_lesson_prompts(l)),
+                }
+                for l in lessons
+            ],
         }
 
 

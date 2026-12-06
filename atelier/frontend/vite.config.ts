@@ -3,8 +3,6 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import path from 'node:path';
 
-const backend = process.env.ATELIER_API_URL || 'http://127.0.0.1:8765';
-
 export default defineConfig(({ command }) => ({
   plugins: [react(), tailwindcss()],
   base: command === 'build' ? '/static/spa/' : '/',
@@ -16,10 +14,10 @@ export default defineConfig(({ command }) => ({
   server: {
     port: 5173,
     proxy: {
-      '/api': backend,
-      '/arquivo': backend,
-      '/aula': backend,
-      '/admin/curso': backend,
+      '/api': 'http://127.0.0.1:8766',
+      '/arquivo': 'http://127.0.0.1:8766',
+      '/aula': 'http://127.0.0.1:8766',
+      '/admin/curso': 'http://127.0.0.1:8766',
     },
   },
 }));

@@ -72,3 +72,5 @@ def get(table, identifier):
 
 def fields(*names):
     return tuple(request.form.get(name, "").strip() for name in names)
+
+

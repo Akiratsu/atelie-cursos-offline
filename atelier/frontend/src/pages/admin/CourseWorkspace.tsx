@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch, uploadWithProgress } from '../../api/client';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
+import { CopilotModal } from '../../components/CopilotModal';
 import { DropzoneField } from '../../components/DropzoneField';
 import { useAuth } from '../../context/AuthContext';
 import type {
@@ -261,7 +262,8 @@ function SortableModuleCard({
     id: `module-${module.id}`,
   });
 
-  const [editing, setEditing] = useState(false);
+  const [editMode, setEditMode] = useState<'geral' | 'copiloto' | null>(null);
+  const [previewCopilot, setPreviewCopilot] = useState(false);
   const [title, setTitle] = useState(module.title);
   const [description, setDescription] = useState(module.description || '');
   const [copilot, setCopilot] = useState(module.copilot);
@@ -315,7 +317,18 @@ function SortableModuleCard({
     if (removeCover) form.set('remove_cover', '1');
     if (removeCopilotVideo) form.set('remove_copilot_video', '1');
     await onUpdateModule(module.id, form);
-    setEditing(false);
+    setEditMode(null);
+  };
+
+  const syncModuleDrafts = () => {
+    setTitle(module.title);
+    setDescription(module.description || '');
+    setCopilot(module.copilot);
+    setCopilotSubtitle(module.copilot_subtitle || '');
+    setCoverFiles([]);
+    setCopilotVideoFiles([]);
+    setRemoveCover(false);
+    setRemoveCopilotVideo(false);
   };
 
   return (
@@ -347,9 +360,36 @@ function SortableModuleCard({
               {moduleTopics.length} {moduleTopics.length === 1 ? 'módulo interno' : 'módulos internos'}
             </span>
           )}
+          {module.copilot.trim() && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+              <Sparkles className="h-3 w-3" /> Copiloto IA ativo
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              syncModuleDrafts();
+              setEditMode((prev) => (prev === 'copiloto' ? null : 'copiloto'));
+            }}
+            className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+              editMode === 'copiloto'
+                ? 'bg-[var(--ink)] text-[var(--surface)]'
+                : module.copilot.trim()
+                  ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
+                  : 'border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white'
+            }`}
+            title="Configurar comando / prompt do Copiloto IA deste módulo"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {editMode === 'copiloto'
+              ? 'Fechar Copiloto'
+              : module.copilot.trim()
+                ? 'Copiloto IA'
+                : '+ Copiloto IA'}
+          </button>
           <button
             type="button"
             onClick={() => onAddLesson(module.id, '')}
@@ -361,39 +401,122 @@ function SortableModuleCard({
           <button
             type="button"
             onClick={() => {
-              setTitle(module.title);
-              setDescription(module.description || '');
-              setCopilot(module.copilot);
-              setCopilotSubtitle(module.copilot_subtitle || '');
-              setCoverFiles([]);
-              setCopilotVideoFiles([]);
-              setRemoveCover(false);
-              setRemoveCopilotVideo(false);
-              setEditing((v) => !v);
+              syncModuleDrafts();
+              setEditMode((prev) => (prev === 'geral' ? null : 'geral'));
             }}
             className="rounded-lg border border-[var(--line)] px-2.5 py-1 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-muted)]"
           >
-            {editing ? 'Fechar' : 'Editar módulo'}
+            {editMode === 'geral' ? 'Fechar' : 'Editar sessão'}
           </button>
           <button
             type="button"
             onClick={() => onDeleteModule(module)}
             className="rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
-            title="Excluir módulo"
+            title="Excluir sessão / módulo"
           >
             <Trash2 className="h-4 w-4" />
           </button>
         </div>
       </div>
 
-      {editing && (
+      {editMode === 'copiloto' && (
+        <form
+          onSubmit={saveEdit}
+          className="space-y-4 border-b border-[var(--line)] bg-[var(--accent-soft)]/30 p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="flex items-center gap-1.5 text-sm font-bold text-[var(--ink)]">
+                <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                Copiloto IA desta Sessão / Módulo
+              </h4>
+              <p className="text-xs text-[var(--muted)]">
+                Este prompt aparece no card &ldquo;Copiloto IA&rdquo; do player e fica disponível via MCP local (ferramenta <code>obter_copiloto</code>).
+              </p>
+            </div>
+            {copilot.trim() && (
+              <button
+                type="button"
+                onClick={() => setPreviewCopilot(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Pré-visualizar como aluno
+              </button>
+            )}
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold text-[var(--muted)]">
+              Subtítulo / Entregável (exibido no cabeçalho do modal Copiloto IA)
+            </span>
+            <input
+              type="text"
+              value={copilotSubtitle}
+              onChange={(e) => setCopilotSubtitle(e.target.value)}
+              placeholder="Ex: Um servidor MCP conectado ao seu projeto com login e 7 ferramentas..."
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--ink)]"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold text-[var(--muted)]">
+              Comando / Prompt completo em Markdown para a IA
+            </span>
+            <textarea
+              rows={7}
+              value={copilot}
+              onChange={(e) => setCopilot(e.target.value)}
+              placeholder="Cole aqui o prompt estruturado (YAML, contexto, índice das aulas, fases e checklist)..."
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 font-mono text-xs text-[var(--ink)]"
+            />
+          </label>
+
+          <div className="space-y-2">
+            <DropzoneField
+              label="Vídeo explicando como usar este Copiloto (opcional)"
+              hint="Aparece recolhível dentro do modal Copiloto IA do aluno"
+              accept="video/*,.mp4,.webm,.mov"
+              files={copilotVideoFiles}
+              onFilesChange={(f) => {
+                setCopilotVideoFiles(f);
+                if (f.length) setRemoveCopilotVideo(false);
+              }}
+            />
+            {module.has_copilot_video && (
+              <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
+                <input
+                  type="checkbox"
+                  checked={removeCopilotVideo}
+                  onChange={(e) => setRemoveCopilotVideo(e.target.checked)}
+                />
+                Remover vídeo do Copiloto
+              </label>
+            )}
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              Salvar Copiloto IA
+            </button>
+          </div>
+        </form>
+      )}
+
+      {editMode === 'geral' && (
         <form
           onSubmit={saveEdit}
           className="space-y-4 border-b border-[var(--line)] bg-[var(--surface-muted)]/40 p-4"
         >
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="block space-y-1">
-              <span className="text-xs font-semibold text-[var(--muted)]">Nome do módulo</span>
+              <span className="text-xs font-semibold text-[var(--muted)]">
+                Nome da Sessão / Módulo
+              </span>
               <input
                 type="text"
                 required
@@ -404,90 +527,39 @@ function SortableModuleCard({
             </label>
             <label className="block space-y-1">
               <span className="text-xs font-semibold text-[var(--muted)]">
-                Subtítulo do Copiloto IA (opcional)
+                Descrição da Sessão (exibida no card da aba Sessões)
               </span>
               <input
                 type="text"
-                value={copilotSubtitle}
-                onChange={(e) => setCopilotSubtitle(e.target.value)}
-                placeholder="Resumo do entregável do módulo..."
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Resumo do que o aluno aprende nesta sessão..."
                 className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--ink)]"
               />
             </label>
           </div>
 
-          <label className="block space-y-1">
-            <span className="text-xs font-semibold text-[var(--muted)]">
-              Descrição do módulo (exibida no card da grade de módulos)
-            </span>
-            <input
-              type="text"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="Resumo do que o aluno aprende neste módulo..."
-              className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-sm text-[var(--ink)]"
+          <div className="space-y-2">
+            <DropzoneField
+              label="Capa da Sessão / Módulo (16:9, opcional)"
+              hint="Exibida na grade da aba Sessões quando o curso tem 2+ sessões"
+              accept="image/jpeg,image/png,image/webp"
+              files={coverFiles}
+              onFilesChange={(f) => {
+                setCoverFiles(f);
+                if (f.length) setRemoveCover(false);
+              }}
             />
-          </label>
-
-          <label className="block space-y-1">
-            <span className="text-xs font-semibold text-[var(--muted)]">
-              Prompt do Copiloto IA deste módulo (abre no modal Copiar para a IA)
-            </span>
-            <textarea
-              rows={4}
-              value={copilot}
-              onChange={(e) => setCopilot(e.target.value)}
-              placeholder="Instruções e prompt completo do módulo..."
-              className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 font-mono text-xs text-[var(--ink)]"
-            />
-          </label>
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <DropzoneField
-                label="Capa do Módulo (16:9, opcional)"
-                hint="Exibida na grade quando o curso tem 2+ módulos"
-                accept="image/jpeg,image/png,image/webp"
-                files={coverFiles}
-                onFilesChange={(f) => {
-                  setCoverFiles(f);
-                  if (f.length) setRemoveCover(false);
-                }}
-              />
-              {module.has_cover && (
-                <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
-                  <input
-                    type="checkbox"
-                    checked={removeCover}
-                    onChange={(e) => setRemoveCover(e.target.checked)}
-                  />
-                  Remover capa do módulo
-                </label>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <DropzoneField
-                label="Vídeo do Copiloto (opcional)"
-                hint="MP4 ou WebM explicando como usar o Copiloto"
-                accept="video/*,.mp4,.webm,.mov"
-                files={copilotVideoFiles}
-                onFilesChange={(f) => {
-                  setCopilotVideoFiles(f);
-                  if (f.length) setRemoveCopilotVideo(false);
-                }}
-              />
-              {module.has_copilot_video && (
-                <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
-                  <input
-                    type="checkbox"
-                    checked={removeCopilotVideo}
-                    onChange={(e) => setRemoveCopilotVideo(e.target.checked)}
-                  />
-                  Remover vídeo do Copiloto
-                </label>
-              )}
-            </div>
+            {module.has_cover && (
+              <label className="flex items-center gap-2 text-xs text-[var(--muted)]">
+                <input
+                  type="checkbox"
+                  checked={removeCover}
+                  onChange={(e) => setRemoveCover(e.target.checked)}
+                />
+                Remover capa atual
+              </label>
+            )}
           </div>
 
           <div className="flex justify-end gap-2">
@@ -496,11 +568,22 @@ function SortableModuleCard({
               className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              Salvar módulo
+              Salvar alterações
             </button>
           </div>
         </form>
       )}
+
+      <CopilotModal
+        open={previewCopilot}
+        title={title || module.title}
+        subtitle={copilotSubtitle}
+        prompt={copilot}
+        courseId={module.course}
+        moduleId={module.id}
+        videoUrl={module.copilot_video_url}
+        onClose={() => setPreviewCopilot(false)}
+      />
 
       {/* Inner Module Builder Bar */}
       <form

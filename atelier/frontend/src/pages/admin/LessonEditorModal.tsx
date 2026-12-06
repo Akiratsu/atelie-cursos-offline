@@ -355,7 +355,7 @@ export function LessonEditorModal({
 
                 <label className="block space-y-1">
                   <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                    Módulo
+                    Sessão / Módulo
                   </span>
                   <select
                     value={moduleId}
@@ -367,7 +367,7 @@ export function LessonEditorModal({
                         {m.title}
                       </option>
                     ))}
-                    <option value="">+ Criar novo módulo</option>
+                    <option value="">+ Criar nova sessão / módulo</option>
                   </select>
                 </label>
 
@@ -400,24 +400,58 @@ export function LessonEditorModal({
                   </label>
                 )}
 
-                <label className="block space-y-1 sm:col-span-2">
-                  <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                    Seção / Tópico dentro do Módulo (para agrupar aulas no sumário lateral)
-                  </span>
-                  <input
-                    type="text"
-                    list="lesson-topics-list"
-                    value={topic}
-                    onChange={(e) => setTopic(e.target.value)}
-                    placeholder="Ex: Introdução, Entendendo o MCP, Servidor e login... (opcional)"
-                    className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
-                  />
+                <div className="space-y-1.5 sm:col-span-2">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                      Módulo Interno (Seção na barra lateral do player)
+                    </span>
+                    <input
+                      type="text"
+                      list="lesson-topics-list"
+                      value={topic}
+                      onChange={(e) => setTopic(e.target.value)}
+                      placeholder="Ex: Introdução, Entendendo o MCP, Servidor e login... (opcional)"
+                      className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </label>
+                  {(() => {
+                    const selectedModTopics =
+                      modules.find((m) => String(m.id) === moduleId)?.topics || [];
+                    const suggestedTopics = Array.from(
+                      new Set([...selectedModTopics, ...existingTopics]),
+                    );
+                    if (!suggestedTopics.length) return null;
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-[var(--muted)]">Usar existente:</span>
+                        {suggestedTopics.map((t) => (
+                          <button
+                            key={t}
+                            type="button"
+                            onClick={() => setTopic(t)}
+                            className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition ${
+                              topic.trim() === t
+                                ? 'bg-[var(--accent)] text-white'
+                                : 'border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--accent)]'
+                            }`}
+                          >
+                            {t}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
                   <datalist id="lesson-topics-list">
-                    {existingTopics.map((t) => (
+                    {Array.from(
+                      new Set([
+                        ...(modules.find((m) => String(m.id) === moduleId)?.topics || []),
+                        ...existingTopics,
+                      ]),
+                    ).map((t) => (
                       <option key={t} value={t} />
                     ))}
                   </datalist>
-                </label>
+                </div>
               </div>
 
               <label className="block space-y-1">

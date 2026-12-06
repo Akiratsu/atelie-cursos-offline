@@ -136,3 +136,52 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--muted);
 }
+
+/* Media Chrome LMS Player (github.com/muxinc/media-chrome) */
+media-controller.atelie-player {
+  display: block;
+  width: 100%;
+  background: #07070c;
+  --media-primary-color: #ffffff;
+  --media-secondary-color: var(--accent);
+  --media-range-bar-color: var(--accent);
+  --media-range-thumb-background: #ffffff;
+  --media-control-background: transparent;
+  --media-control-hover-background: rgba(255, 255, 255, 0.14);
+  --media-font-family: var(--font-sans);
+}
+
+media-controller.atelie-player video[slot="media"] {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 70vh;
+  background: #000000;
+  object-fit: contain;
+}
+
+media-controller.atelie-player:fullscreen,
+media-controller.atelie-player:-webkit-full-screen,
+media-controller.atelie-player[mediaisfullscreen] {
+  width: 100vw !important;
+  height: 100vh !important;
+  max-height: 100vh !important;
+  border-radius: 0 !important;
+}
+
+media-controller.atelie-player:fullscreen video[slot="media"],
+media-controller.atelie-player:-webkit-full-screen video[slot="media"],
+media-controller.atelie-player[mediaisfullscreen] video[slot="media"] {
+  width: 100vw !important;
+  height: 100vh !important;
+  max-height: 100vh !important;
+  aspect-ratio: auto !important;
+  object-fit: contain;
+}
+
+media-controller.atelie-player video::cue {
+  background: rgba(8, 8, 16, 0.82);
+  color: #ffffff;
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  line-height: 1.4;
+}

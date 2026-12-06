@@ -30,10 +30,16 @@ def migrate_catalog(db):
             "CREATE TABLE IF NOT EXISTS connection_courses(connection INTEGER REFERENCES connections, course INTEGER REFERENCES courses, PRIMARY KEY(connection,course))",
             "CREATE TABLE IF NOT EXISTS connection_reads(connection INTEGER REFERENCES connections, lesson INTEGER REFERENCES lessons, day TEXT, PRIMARY KEY(connection,lesson,day))",
             "CREATE TABLE IF NOT EXISTS media_jobs(id INTEGER PRIMARY KEY, lesson INTEGER REFERENCES lessons, kind TEXT NOT NULL, status TEXT NOT NULL, detail TEXT DEFAULT '')",
+            "CREATE TABLE IF NOT EXISTS platform_resources(id INTEGER PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'link', title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', file_path TEXT NOT NULL DEFAULT '', file_name TEXT NOT NULL DEFAULT '', icon TEXT NOT NULL DEFAULT 'sparkles', show_in_menu INTEGER NOT NULL DEFAULT 1, position INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS platform_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
         ):
             db.execute(statement)
         for table, columns in {
-            "trails": {"cover": "TEXT NOT NULL DEFAULT ''"},
+            "trails": {
+                "cover": "TEXT NOT NULL DEFAULT ''",
+                "description": "TEXT NOT NULL DEFAULT ''",
+                "icon": "TEXT NOT NULL DEFAULT ''",
+            },
             "users": {"active": "INTEGER NOT NULL DEFAULT 1", "auth_epoch": "INTEGER NOT NULL DEFAULT 0"},
             "modules": {
                 "copilot": "TEXT NOT NULL DEFAULT ''",

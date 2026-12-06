@@ -1,11 +1,14 @@
-import { useState } from 'react';
-import { Check, ChevronDown, ChevronUp, Copy, PlayCircle, Sparkles, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Check, ChevronDown, ChevronUp, Copy, Cpu, PlayCircle, Sparkles, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
 
 interface CopilotModalProps {
   open: boolean;
   title: string;
   subtitle?: string;
   prompt: string;
+  courseId?: number;
+  moduleId?: number;
   videoUrl?: string | null;
   onClose: () => void;
 }
@@ -15,18 +18,37 @@ export function CopilotModal({
   title,
   subtitle,
   prompt,
+  courseId,
+  moduleId,
   videoUrl,
   onClose,
 }: CopilotModalProps) {
   const [showVideo, setShowVideo] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<'prompt' | 'mcp' | null>(null);
+
+  useEffect(() => {
+    if (open) setShowVideo(false);
+  }, [open, title, prompt]);
 
   if (!open) return null;
 
   const handleCopy = async () => {
     await navigator.clipboard.writeText(prompt);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+    setCopied('prompt');
+    window.setTimeout(() => setCopied(null), 2000);
+  };
+
+  const handleCopyWithMcp = async () => {
+    const refParts = [
+      courseId ? `curso=${courseId}` : '',
+      moduleId ? `modulo=${moduleId}` : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+    const mcpHeader = `Antes de responder, use o servidor MCP local "atelie" (chame obter_copiloto(${refParts}) ou preparar_projeto para ler as aulas, transcrições, prompts e arquivos anexos deste módulo).\n\n`;
+    await navigator.clipboard.writeText(`${mcpHeader}${prompt}`);
+    setCopied('mcp');
+    window.setTimeout(() => setCopied(null), 2200);
   };
 
   return (
@@ -122,23 +144,58 @@ export function CopilotModal({
             </pre>
           </div>
 
-          <p className="text-center text-xs text-[var(--muted)]">Cole tudo de uma vez na sua IA.</p>
+          <p className="text-center text-xs text-[var(--muted)]">
+            Cole tudo de uma vez na sua IA (Claude Code, Codex CLI, Cursor ou ChatGPT).
+          </p>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/50 px-3.5 py-2.5 text-xs">
+            <span className="flex items-center gap-2 text-[var(--ink)]">
+              <Cpu className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+              <span>
+                MCP Local ativo{moduleId ? ` · Módulo #${moduleId}` : ''}
+                {courseId ? ` · Curso #${courseId}` : ''}
+              </span>
+            </span>
+            <Link
+              to="/perfil"
+              onClick={onClose}
+              className="font-semibold text-[var(--accent)] hover:underline"
+            >
+              Configurar MCP →
+            </Link>
+          </div>
         </div>
 
         {/* Footer CTA */}
-        <div className="border-t border-[var(--line)] px-6 py-4">
+        <div className="grid gap-2 border-t border-[var(--line)] px-6 py-4 sm:grid-cols-[1fr_auto]">
           <button
             type="button"
             onClick={() => void handleCopy()}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#4f63f6] to-[#7c5cff] py-3 text-sm font-bold text-white shadow-lg transition hover:opacity-95"
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-[#4f63f6] to-[#7c5cff] px-4 py-3 text-sm font-bold text-white shadow-lg transition hover:opacity-95"
           >
-            {copied ? (
+            {copied === 'prompt' ? (
               <>
                 <Check className="h-4 w-4" /> Copiado para a IA!
               </>
             ) : (
               <>
                 <Copy className="h-4 w-4" /> Copiar para a IA
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopyWithMcp()}
+            className="inline-flex items-center justify-center gap-2 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-4 py-3 text-xs font-bold text-[var(--accent)] transition hover:bg-[var(--accent)] hover:text-white"
+            title="Copia o comando já instruindo a IA a consultar as aulas e arquivos via MCP local"
+          >
+            {copied === 'mcp' ? (
+              <>
+                <Check className="h-4 w-4" /> Prompt + MCP copiado!
+              </>
+            ) : (
+              <>
+                <Cpu className="h-4 w-4" /> Copiar + MCP
               </>
             )}
           </button>

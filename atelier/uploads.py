@@ -142,3 +142,5 @@ def scan(folder):
     if not videos:
         raise ValueError("Nenhum vídeo compatível nesta pasta.")
     return root, videos
+
+

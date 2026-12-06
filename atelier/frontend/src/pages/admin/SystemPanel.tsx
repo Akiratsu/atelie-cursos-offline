@@ -1,21 +1,53 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Cpu, RefreshCw } from 'lucide-react';
-import { apiFetch } from '../../api/client';
-import type { SystemStatus } from '../../types';
+import { AlertCircle, CheckCircle2, Cpu, RefreshCw, Subtitles } from 'lucide-react';
+import { ApiError, apiFetch } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
+import type { SystemStatus, TranscriptCopyFormat } from '../../types';
 
 export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number) => void }) {
+  const { preferences, refreshSession, notify } = useAuth();
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [copyFormat, setCopyFormat] = useState<TranscriptCopyFormat>(
+    preferences.transcript_copy_format,
+  );
+  const [autoCaptions, setAutoCaptions] = useState(preferences.auto_captions);
+  const [savingPrefs, setSavingPrefs] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const data = await apiFetch<SystemStatus>('/api/admin/system-status');
       setStatus(data);
+      if (data.preferences) {
+        setCopyFormat(data.preferences.transcript_copy_format);
+        setAutoCaptions(data.preferences.auto_captions);
+      }
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const savePrefs = async (nextFormat: TranscriptCopyFormat, nextAutoCaptions: boolean) => {
+    setCopyFormat(nextFormat);
+    setAutoCaptions(nextAutoCaptions);
+    setSavingPrefs(true);
+    try {
+      await apiFetch('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          transcript_copy_format: nextFormat,
+          auto_captions: nextAutoCaptions,
+        }),
+      });
+      await refreshSession();
+      notify('Preferência de transcrição e legendas salva!', 'success');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao salvar preferência.', 'error');
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -66,6 +98,79 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
           <RefreshCw className="h-3.5 w-3.5" />
           Atualizar
         </button>
+      </div>
+
+      <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
+              <Subtitles className="h-4 w-4 text-[var(--accent)]" />
+              Preferências de Legendas (SRT/VTT) &amp; Cópia de Transcrição
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">
+              Aulas com <strong>.srt</strong> ou <strong>.vtt</strong> ganham legendas nativas (botão <strong>CC</strong>) no player de vídeo automaticamente. Transcrições em <strong>.txt</strong> puro ficam disponíveis apenas para leitura, botão Copiar e MCP/IA.
+            </p>
+          </div>
+          {savingPrefs && (
+            <span className="text-xs font-semibold text-[var(--accent)]">Salvando...</span>
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <span className="block text-xs font-semibold uppercase text-[var(--muted)]">
+            Formato padrão no botão &ldquo;Copiar Transcrição&rdquo;
+          </span>
+          <div className="grid gap-2.5 sm:grid-cols-3">
+            {[
+              {
+                id: 'txt' as const,
+                label: 'TXT (Texto limpo)',
+                hint: 'Ideal para colar em IA (Claude/ChatGPT) sem marcações de tempo.',
+              },
+              {
+                id: 'srt' as const,
+                label: 'SRT (SubRip)',
+                hint: 'Mantém índices e tempos (00:00:00,000) compatível com editores.',
+              },
+              {
+                id: 'vtt' as const,
+                label: 'VTT (WebVTT)',
+                hint: 'Formato web padrão (WEBVTT) usado nativamente pelo player.',
+              },
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => void savePrefs(opt.id, autoCaptions)}
+                className={`rounded-xl border p-3 text-left transition ${
+                  copyFormat === opt.id
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                    : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--accent)]/60'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-[var(--ink)]">{opt.label}</span>
+                  {copyFormat === opt.id && (
+                    <span className="rounded bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                      Padrão
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[11px] text-[var(--muted)]">{opt.hint}</p>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <label className="flex items-center gap-2.5 pt-1 text-xs font-medium text-[var(--ink)]">
+          <input
+            type="checkbox"
+            checked={autoCaptions}
+            onChange={(e) => void savePrefs(copyFormat, e.target.checked)}
+            className="h-4 w-4 accent-[var(--accent)]"
+          />
+          Ativar legendas (CC) automaticamente no Player quando a aula possuir SRT ou VTT
+        </label>
       </div>
 
       <div className="grid gap-3 md:grid-cols-3">

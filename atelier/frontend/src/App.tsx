@@ -14,6 +14,7 @@ import {
   SettingsPage,
 } from './pages/student/ExtraPages';
 import { FormationsPage } from './pages/student/FormationsPage';
+import { EbooksPage } from './pages/student/EbooksPage';
 import { LessonPage } from './pages/student/LessonPage';
 import { LibraryPage } from './pages/student/LibraryPage';
 
@@ -103,6 +104,14 @@ export function App() {
             element={
               <RequireAuth>
                 <AgendaPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/ebooks"
+            element={
+              <RequireAuth>
+                <EbooksPage />
               </RequireAuth>
             }
           />

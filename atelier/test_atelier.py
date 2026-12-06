@@ -88,11 +88,26 @@ class OfflineFlow(unittest.TestCase):
             Image.new("RGB", (320, 180), "teal").save(trail_cover)
             t_res = client.post(
                 "/api/admin/trails",
-                data={"formation_id": str(fid), "title": "Fundamentos", "trail_cover_path": f'"{trail_cover}"'},
+                data={
+                    "formation_id": str(fid),
+                    "title": "Fundamentos",
+                    "description": "Caminho completo do zero.",
+                    "icon": "🚀",
+                    "trail_cover_path": f'"{trail_cover}"',
+                },
                 headers=headers,
             )
             self.assertEqual(t_res.status_code, 201)
             tid = t_res.get_json()["id"]
+
+            trilha_portal = client.post(
+                "/api/admin/formations",
+                json={"title": "Trilhas Práticas", "category": "trilha", "description": "Categoria trilha"},
+                headers=headers,
+            )
+            self.assertEqual(trilha_portal.status_code, 201)
+            forms_res = client.get("/api/student/formations").get_json()
+            self.assertTrue(any(f["category"] == "trilha" for f in forms_res["formations"]))
 
             cover = io.BytesIO()
             Image.new("RGB", (64, 36), "brown").save(cover, "PNG")
@@ -238,10 +253,25 @@ class OfflineFlow(unittest.TestCase):
             search_course = client.get("/api/student/search?q=Perspectiva").get_json()
             self.assertEqual(search_course["courses"][0]["resume_lesson_id"], lid)
 
-            # Range video streaming
+            # Range video streaming & SRT->VTT subtitle serving
             with client.get(f"/arquivo/video/{lid}", headers={"Range": "bytes=2-4"}) as resp:
                 self.assertEqual(resp.status_code, 206)
                 self.assertEqual(resp.data, video_bytes[2:5])
+            with client.get(f"/aula/{lid}/legendas.vtt") as vtt_resp:
+                self.assertEqual(vtt_resp.status_code, 200)
+                self.assertIn("text/vtt", vtt_resp.mimetype)
+                self.assertIn("WEBVTT", vtt_resp.get_data(as_text=True))
+
+            # Admin settings for transcript copy format & auto captions
+            set_res = client.patch(
+                "/api/admin/settings",
+                json={"transcript_copy_format": "srt", "auto_captions": False},
+                headers=headers,
+            )
+            self.assertEqual(set_res.status_code, 200)
+            sess_prefs = client.get("/api/auth/session").get_json()["preferences"]
+            self.assertEqual(sess_prefs["transcript_copy_format"], "srt")
+            self.assertFalse(sess_prefs["auto_captions"])
 
             # 4. Student permissions, study isolation, XP deduplication
             u_res = client.post(
@@ -304,6 +334,47 @@ class OfflineFlow(unittest.TestCase):
             prog = student.get("/api/student/progress").get_json()
             self.assertEqual(prog["stats"]["xp"], 30)
 
+            # Undo completion ("undone") removes done & lesson XP, then re-completing restores it
+            undone_res = student.post(
+                f"/api/student/lessons/{lid}/study",
+                json={"action": "undone"},
+                headers=st_headers,
+            ).get_json()
+            self.assertFalse(undone_res["done"])
+            self.assertEqual(undone_res["stats"]["xp"], 10)
+            redone_res = student.post(
+                f"/api/student/lessons/{lid}/study",
+                json={"action": "done"},
+                headers=st_headers,
+            ).get_json()
+            self.assertTrue(redone_res["done"])
+            self.assertEqual(redone_res["stats"]["xp"], 30)
+
+            # Platform menu links & E-books management
+            lnk_res = client.post(
+                "/api/admin/platform-resources",
+                json={"kind": "link", "title": "Grupo VIP", "url": "https://example.com/grupo", "icon": "message"},
+                headers=headers,
+            )
+            self.assertEqual(lnk_res.status_code, 201)
+            ebk_res = client.post(
+                "/api/admin/platform-resources",
+                data={
+                    "kind": "ebook",
+                    "title": "Guia Prático PDF",
+                    "description": "Leitura offline",
+                    "file": (io.BytesIO(b"%PDF-1.4\n%test"), "guia.pdf"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(ebk_res.status_code, 201)
+            ebk_id = ebk_res.get_json()["id"]
+            st_res_list = student.get("/api/student/platform-resources").get_json()["items"]
+            self.assertEqual(len(st_res_list), 2)
+            with student.get(f"/arquivo/plataforma-recurso/{ebk_id}") as pdf_resp:
+                self.assertEqual(pdf_resp.status_code, 200)
+                self.assertIn(b"%PDF-1.4", pdf_resp.data)
+
             # 5. Real MCP stdio connector test (including ler_aula & ler_recurso)
             prof_res = student.post(
                 "/api/student/profile",
@@ -328,6 +399,10 @@ class OfflineFlow(unittest.TestCase):
                     lesson_res = await session.call_tool("ler_aula", {"aula": lid})
                     self.assertFalse(lesson_res.isError)
                     self.assertIn("Prompt Principal", str(lesson_res))
+
+                    cop_res = await session.call_tool("obter_copiloto", {"curso": cid, "modulo": m1_id})
+                    self.assertFalse(cop_res.isError)
+                    self.assertIn("linhas paralelas", str(cop_res))
 
                     res_read = await session.call_tool("ler_recurso", {"recurso_id": 1})
                     self.assertFalse(res_read.isError)

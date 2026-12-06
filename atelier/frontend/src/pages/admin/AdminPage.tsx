@@ -25,6 +25,7 @@ import {
   FolderUp,
   GripVertical,
   Layers,
+  Link2,
   Plus,
   Sparkles,
   Trash2,
@@ -47,6 +48,7 @@ import { CourseModal } from './CourseModal';
 import { CourseWorkspace } from './CourseWorkspace';
 import { FolderImportModal } from './FolderImportModal';
 import { FormationModal } from './FormationModal';
+import { LinksEbooksPanel } from './LinksEbooksPanel';
 import { SystemPanel } from './SystemPanel';
 import { UsersPanel } from './UsersPanel';
 
@@ -91,8 +93,8 @@ function SortableTrailCard({
             className="h-12 w-20 shrink-0 rounded-lg border border-[var(--line)] object-cover"
           />
         ) : (
-          <div className="flex h-12 w-20 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)] text-[var(--muted)]">
-            <Layers className="h-5 w-5" />
+          <div className="flex h-12 w-20 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)] text-lg text-[var(--muted)]">
+            {trail.icon ? <span>{trail.icon}</span> : <Layers className="h-5 w-5" />}
           </div>
         )}
 
@@ -100,7 +102,10 @@ function SortableTrailCard({
           <h3 className="truncate text-sm font-bold text-[var(--ink)] hover:text-[var(--accent)]">
             {trail.title}
           </h3>
-          <p className="text-xs text-[var(--muted)]">
+          {trail.description ? (
+            <p className="truncate text-xs text-[var(--muted)]">{trail.description}</p>
+          ) : null}
+          <p className="text-[11px] text-[var(--muted)]">
             {courseCount} {courseCount === 1 ? 'curso' : 'cursos'} • Posição {trail.position}
           </p>
         </button>
@@ -182,7 +187,7 @@ function SortableCourseCard({
             {course.title}
           </h4>
           <p className="mt-0.5 text-xs text-[var(--muted)]">
-            {course.module_count} módulos • {course.lesson_count} aulas
+            {course.module_count} {course.module_count === 1 ? 'sessão' : 'sessões'} • {course.lesson_count} aulas
             {course.total_duration > 0 ? ` • ${formatDuration(course.total_duration)}` : ''}
           </p>
         </button>
@@ -221,7 +226,9 @@ export function AdminPage() {
       ? 'contas'
       : searchParams.get('secao') === 'sistema'
         ? 'sistema'
-        : 'catalogo';
+        : searchParams.get('secao') === 'recursos'
+          ? 'recursos'
+          : 'catalogo';
 
   const selectedCourseId = Number(searchParams.get('curso')) || null;
   const selectedTrailId = Number(searchParams.get('trilha')) || null;
@@ -239,9 +246,13 @@ export function AdminPage() {
 
   // Trail inline creation / edit
   const [newTrailTitle, setNewTrailTitle] = useState('');
+  const [newTrailDescription, setNewTrailDescription] = useState('');
+  const [newTrailIcon, setNewTrailIcon] = useState('');
   const [newTrailCover, setNewTrailCover] = useState<File[]>([]);
   const [editingTrail, setEditingTrail] = useState<Trail | null>(null);
   const [editTrailTitle, setEditTrailTitle] = useState('');
+  const [editTrailDescription, setEditTrailDescription] = useState('');
+  const [editTrailIcon, setEditTrailIcon] = useState('');
   const [editTrailCover, setEditTrailCover] = useState<File[]>([]);
   const [removeTrailCover, setRemoveTrailCover] = useState(false);
 
@@ -295,9 +306,13 @@ export function AdminPage() {
       const form = new FormData();
       form.set('formation_id', String(activeFormation.id));
       form.set('title', newTrailTitle.trim());
+      form.set('description', newTrailDescription.trim());
+      form.set('icon', newTrailIcon.trim());
       if (newTrailCover[0]) form.set('trail_cover', newTrailCover[0]);
       const res = await uploadWithProgress<{ id: number }>('/api/admin/trails', 'POST', form);
       setNewTrailTitle('');
+      setNewTrailDescription('');
+      setNewTrailIcon('');
       setNewTrailCover([]);
       notify('Trilha criada!', 'success');
       await loadCatalog();
@@ -313,6 +328,8 @@ export function AdminPage() {
     try {
       const form = new FormData();
       form.set('title', editTrailTitle.trim());
+      form.set('description', editTrailDescription.trim());
+      form.set('icon', editTrailIcon.trim());
       if (editTrailCover[0]) form.set('trail_cover', editTrailCover[0]);
       if (removeTrailCover) form.set('remove_cover', '1');
       await uploadWithProgress(`/api/admin/trails/${editingTrail.id}`, 'PATCH', form);
@@ -377,6 +394,7 @@ export function AdminPage() {
   const handleRestoreFormation = async (id: number) => {
     await apiFetch(`/api/admin/formations/${id}/restore`, { method: 'POST' });
     notify('Formação restaurada!', 'success');
+    window.dispatchEvent(new Event('atelie:formations-changed'));
     await loadCatalog();
   };
 
@@ -386,10 +404,12 @@ export function AdminPage() {
       if (confirmDelete.kind === 'formation_archive') {
         await apiFetch(`/api/admin/formations/${confirmDelete.id}/archive`, { method: 'POST' });
         notify('Formação arquivada.', 'success');
+        window.dispatchEvent(new Event('atelie:formations-changed'));
         setView({});
       } else if (confirmDelete.kind === 'formation_delete') {
         await apiFetch(`/api/admin/formations/${confirmDelete.id}`, { method: 'DELETE' });
         notify('Formação excluída permanentemente.', 'success');
+        window.dispatchEvent(new Event('atelie:formations-changed'));
         setView({});
       } else if (confirmDelete.kind === 'trail') {
         await apiFetch(`/api/admin/trails/${confirmDelete.id}`, { method: 'DELETE' });
@@ -471,10 +491,24 @@ export function AdminPage() {
             <Cpu className="h-4 w-4" />
             Sistema &amp; IA
           </button>
+          <button
+            type="button"
+            onClick={() => setView({ secao: 'recursos' })}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              sectionTab === 'recursos'
+                ? 'bg-[var(--accent)] text-white'
+                : 'text-[var(--muted)] hover:text-[var(--ink)]'
+            }`}
+          >
+            <Link2 className="h-4 w-4" />
+            Links &amp; E-books
+          </button>
         </div>
       </div>
 
       {sectionTab === 'contas' && <UsersPanel courses={catalog.courses} />}
+
+      {sectionTab === 'recursos' && <LinksEbooksPanel />}
 
       {sectionTab === 'sistema' && (
         <SystemPanel onJumpCourse={(courseId) => setView({ curso: courseId })} />
@@ -509,7 +543,7 @@ export function AdminPage() {
                 onClick={() => setView({})}
                 className="hover:text-[var(--accent)] hover:underline"
               >
-                Formações
+                Catálogo
               </button>
               {activeFormation && (
                 <>
@@ -549,10 +583,10 @@ export function AdminPage() {
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
                   <div>
                     <h2 className="text-lg font-bold text-[var(--ink)]">
-                      Formações &amp; Especializações
+                      Formações, Especializações &amp; Trilhas
                     </h2>
                     <p className="text-xs text-[var(--muted)]">
-                      Selecione uma formação para organizar suas trilhas, ou crie uma nova.
+                      Selecione uma categoria para organizar seus caminhos e cursos, ou crie uma nova.
                     </p>
                   </div>
                   <button
@@ -564,7 +598,7 @@ export function AdminPage() {
                     className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
                   >
                     <Plus className="h-4 w-4" />
-                    Nova Formação
+                    Nova Formação / Trilha
                   </button>
                 </div>
 
@@ -595,7 +629,9 @@ export function AdminPage() {
                             <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--accent)]">
                               {formation.category === 'especializacao'
                                 ? 'Especialização'
-                                : 'Formação'}
+                                : formation.category === 'trilha'
+                                  ? 'Trilha'
+                                  : 'Formação'}
                             </span>
                             <h3 className="mt-1 text-base font-bold text-[var(--ink)]">
                               {formation.title}
@@ -733,14 +769,23 @@ export function AdminPage() {
                   onSubmit={handleCreateTrail}
                   className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5"
                 >
-                  <h3 className="text-sm font-bold text-[var(--ink)]">Nova Trilha</h3>
-                  <div className="grid gap-3 sm:grid-cols-[1fr_auto]">
+                  <h3 className="text-sm font-bold text-[var(--ink)]">Nova Trilha / Caminho</h3>
+                  <div className="grid gap-3 sm:grid-cols-[90px_1fr_auto]">
+                    <input
+                      type="text"
+                      maxLength={8}
+                      value={newTrailIcon}
+                      onChange={(e) => setNewTrailIcon(e.target.value)}
+                      placeholder="🚀"
+                      title="Ícone / Emoji da trilha"
+                      className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-center text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                    />
                     <input
                       type="text"
                       required
                       value={newTrailTitle}
                       onChange={(e) => setNewTrailTitle(e.target.value)}
-                      placeholder="Nome da trilha (ex: Seja bem-vindo!, Agentes Autônomos...)"
+                      placeholder="Nome da trilha (ex: Quero criar meu SaaS / Micro-SaaS...)"
                       className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
                     />
                     <button
@@ -751,6 +796,13 @@ export function AdminPage() {
                       Criar Trilha
                     </button>
                   </div>
+                  <input
+                    type="text"
+                    value={newTrailDescription}
+                    onChange={(e) => setNewTrailDescription(e.target.value)}
+                    placeholder="Subtítulo / descrição da trilha (exibida no banner do aluno)..."
+                    className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                  />
                   <DropzoneField
                     label="Capa da trilha (opcional · 1080 × 607 px)"
                     accept="image/jpeg,image/png,image/webp"
@@ -785,6 +837,8 @@ export function AdminPage() {
                             onEdit={() => {
                               setEditingTrail(trail);
                               setEditTrailTitle(trail.title);
+                              setEditTrailDescription(trail.description || '');
+                              setEditTrailIcon(trail.icon || '');
                               setEditTrailCover([]);
                               setRemoveTrailCover(false);
                             }}
@@ -842,6 +896,8 @@ export function AdminPage() {
                       onClick={() => {
                         setEditingTrail(activeTrail);
                         setEditTrailTitle(activeTrail.title);
+                        setEditTrailDescription(activeTrail.description || '');
+                        setEditTrailIcon(activeTrail.icon || '');
                         setEditTrailCover([]);
                         setRemoveTrailCover(false);
                       }}
@@ -1010,15 +1066,42 @@ export function AdminPage() {
             className="w-full max-w-lg space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-6 shadow-2xl"
           >
             <h3 className="text-lg font-bold text-[var(--ink)]">Editar Trilha</h3>
+            <div className="grid gap-3 sm:grid-cols-[88px_1fr]">
+              <label className="block space-y-1">
+                <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+                  Ícone
+                </span>
+                <input
+                  type="text"
+                  maxLength={8}
+                  value={editTrailIcon}
+                  onChange={(e) => setEditTrailIcon(e.target.value)}
+                  placeholder="🚀"
+                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-center text-sm text-[var(--ink)]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+                  Nome da trilha
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={editTrailTitle}
+                  onChange={(e) => setEditTrailTitle(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)]"
+                />
+              </label>
+            </div>
             <label className="block space-y-1">
               <span className="text-xs font-semibold uppercase text-[var(--muted)]">
-                Nome da trilha
+                Descrição da trilha
               </span>
               <input
                 type="text"
-                required
-                value={editTrailTitle}
-                onChange={(e) => setEditTrailTitle(e.target.value)}
+                value={editTrailDescription}
+                onChange={(e) => setEditTrailDescription(e.target.value)}
+                placeholder="Ex: Crie seu SaaS web do zero ao deploy usando Inteligência Artificial"
                 className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)]"
               />
             </label>

@@ -1,66 +1,180 @@
-# Ateliê
+# Ateliê — Documentação Técnica e Guia de Uso
 
-Plataforma web privada para estudar usando arquivos do próprio PC.
+Plataforma LMS privada e offline para estudar acervos locais com vídeos, legendas, transcrições, prompts, e-books, copilotos modulares e integração nativa com IA via **MCP (`mcp_server.py`)**.
 
-## Instalar no Windows
+---
 
-1. Abra `Iniciar.cmd` na pasta `Atelie-Sandbox`. Se o ambiente Python ainda não estiver configurado, instale Python 3.13. Na primeira execução, o inicializador instala as dependências.
-2. Abra no Brave o endereço mostrado pelo inicializador. A porta preferida desta cópia é 8765. Se o banco estiver vazio, crie a conta Root na tela de login.
-3. Em **Administração → Catálogo**, monte a formação, a trilha e o curso. Crie os módulos e adicione os vídeos por **Enviar vídeos**.
-4. Em **Administração → Contas e matrículas**, crie uma conta de aluno e matricule-a no curso. Abra uma janela privativa no Brave para testar o login do aluno sem sair da conta Root.
+## Sumário
 
-Em **Contas locais**, abra uma conta de aluno para desativar, reativar, redefinir a senha ou excluir. Em **Módulos**, edite os nomes e as instruções do copiloto. Na aula, **Copiar para a IA** reúne as instruções do curso e do módulo e o prompt daquela aula.
+1. [Instalação e Execução (Windows)](#1-instalação-e-execução-windows)
+2. [Recursos da Plataforma (Aluno & Admin)](#2-recursos-da-plataforma-aluno--admin)
+3. [Copiloto IA + Servidor MCP Local](#3-copiloto-ia--servidor-mcp-local)
+4. [Legendas (`.srt`/`.vtt`), Transcrição (`TXT`/`SRT`/`VTT`) e IA Offline](#4-legendas-srtvtt-transcrição-txtsrtvtt-e-ia-offline)
+5. [Backup, Restauração e Recuperação de Senha](#5-backup-restauração-e-recuperação-de-senha)
+6. [Guia para Desenvolvedores (DEV)](#6-guia-para-desenvolvedores-dev)
 
-Para compatibilidade no Brave, prefira MP4 com vídeo H.264 e áudio AAC ou WebM. A duração pode ser preenchida manualmente ou calculada no envio. A pasta de dados padrão é `dados`, configurável com `ATELIER_DATA`.
+---
 
-### Duas instalações no mesmo PC
+## 1. Instalação e Execução (Windows)
 
-Abra `Iniciar.cmd` em cada cópia. Cada pasta usa seu próprio acervo `dados` por padrão. O iniciador reaproveita o servidor se esse acervo já estiver aberto e procura a próxima porta livre se a porta preferida estiver ocupada por outra aplicação. O endereço é exibido no terminal e aberto no navegador padrão. A primeira porta preferida é 8765. Se quiser personalizar, coloque `set "ATELIER_PORT=8766"` num arquivo `instancia.local.cmd` ao lado do inicializador. Para evitar a abertura automática do navegador, defina `ATELIER_OPEN_BROWSER=0`. Os logins são separados por acervo e porta.
+### Rodando o servidor local
+1. Execute **`Iniciar.cmd`** na pasta `atelier`.
+2. Se ainda não houver `.venv`, o script cria o ambiente virtual usando Python 3.13 (ou `python` do `PATH`) e instala `requirements.txt`.
+3. O servidor sobe em loopback (`127.0.0.1`), cria/migra automaticamente o SQLite em `dados/biblioteca.sqlite` e abre o navegador padrão.
+4. No primeiro acesso, a tela `/login` permite cadastrar o primeiro usuário **`root` (Administrador)**.
 
-## Recuperar a senha de administrador
+### Rodando múltiplas instâncias no mesmo PC
+O gerenciador [`local_server.py`](local_server.py) usa `instancia.lock` e testa `/_atelie/instancia` para evitar subir duas vezes a mesma cópia e escolhe a próxima porta livre automaticamente a partir de `ATELIER_PORT` (padrão `8765`).
 
-Abra `Gerenciar-Admin.bat` na pasta `atelier`. O menu mostra qual acervo foi aberto e fica disponível até você escolher **0**. Use **1** para listar contas, **2** para redefinir uma senha, **3** para criar outro administrador ou **4** para mudar o nome de login. As opções de senha e renomeação mostram uma lista numerada de contas. A senha é digitada duas vezes, sem aparecer no terminal. A redefinição mantém os cursos e os dados de estudo e invalida as sessões e conexões MCP anteriores da conta.
+Para fixar uma porta (por exemplo `8766`) ou desligar abertura automática de aba sem editar arquivos versionados, crie um arquivo `instancia.local.cmd` (ignorado pelo Git) ao lado de `Iniciar.cmd`:
 
-Para uma cópia de teste, abra o menu no mesmo terminal em que você configurou `ATELIER_DATA`, ou passe a pasta explicitamente, por exemplo `.\Gerenciar-Admin.bat --dados .\dados-teste`. O utilitário exige acesso local ao arquivo do banco. Para um ambiente hospedado, defina um processo de recuperação com verificação da identidade do administrador.
+```bat
+@echo off
+set "ATELIER_PORT=8766"
+set "ATELIER_OPEN_BROWSER=0"
+```
 
-## Montar um curso
+---
 
-Em **Administração → Catálogo**, abra uma formação e escolha **Nova trilha**. A capa horizontal usa **1080 × 607 px**. Trilhas com o mesmo nome aparecem com posição e ID. Na trilha, use **Seções da trilha** para agrupar cursos e **Novo curso** para escolher a seção ou cadastrar diretamente na trilha. Em **Editar curso**, você pode mover um curso existente.
+## 2. Recursos da Plataforma (Aluno & Admin)
 
-No curso, use **Novo módulo** para organizar as aulas e **Enviar vídeos** para arrastar arquivos ou pastas. No Brave, também é possível selecionar vários vídeos ou escolher uma pasta. A fila sugere um módulo pelo nome da pasta que contém cada vídeo. Confira os títulos e destinos antes de enviar. **Cancelar restante** deixa o envio atual terminar, e **Repetir falhas** reenvia só os itens que falharam. Mantenha a página aberta enquanto houver itens na fila.
+### Estrutura do Catálogo (4 Níveis + Dupla Camada)
+1. **Categorias no Topo (`TopNav` + `/formacoes`):**
+   - Suporte a **`Formações`**, **`Especializações`** e **`Trilhas`** no seletor do canto superior esquerdo (com miniatura e atalho `Ver todos os cursos`).
+2. **Trilhas Guiadas (`/trilha/:id`):**
+   - Cada trilha possui capa, ícone/emoji e descrição, barra **`Ver caminho`** (`X de Y etapas`), botão **`Ativar trilha` / `Trocar trilha`** e linha do tempo cronológica dos cursos.
+3. **Sessões vs. Abertura Direta (`/curso/:id`):**
+   - **1 Sessão/Módulo** (no modo `auto`): abre **direto no player** com os Módulos Internos na barra lateral.
+   - **2+ Sessões/Módulos** (no modo `auto`): abre a **aba Sessões** com os cards de cada sessão; clicar em qualquer card leva direto ao player daquela sessão isolada.
+   - O modo pode ser forçado por curso em **Configurar Curso** (`auto`, `direct`, `modules`).
+4. **Módulos Internos (`lessons.topic` + `modules.topics_json`):**
+   - No **Admin Studio**, cada sessão permite criar seções internas vazias (ex: `Introdução`, `Entendendo o MCP`), reordenar (`↑`/`↓`), renomear, excluir seção (sem apagar aulas) e mover aulas pelo seletor rápido.
 
-Use **Editar aula** para alterar os dados, anexar materiais ou trocar o vídeo. O envio individual e os caminhos completos no PC continuam disponíveis. **Importar aulas de uma pasta**, em **Novo curso**, referencia os vídeos em seus caminhos de origem.
+### Player LMS & Estudo (`/aula/:id`)
+* **Player `muxinc/media-chrome` ([`VideoPlayer.tsx`](frontend/src/components/VideoPlayer.tsx)):** Tela cheia (`Fullscreen` + duplo clique), Picture-in-Picture, salto ±10s, velocidade (`0.5×`–`2×`), volume e botão **`CC`** para legendas.
+* **Desfazer Conclusão:** Aulas concluídas exibem **`Concluída · Desfazer`** para voltar `done = 0` e remover os 20 XP daquela aula até você rever e concluir novamente.
+* **Menu Lateral (`☰`), Dropdown `Links` e Biblioteca `/ebooks`:** Configuráveis na aba **`Links & E-books`** do Admin para adicionar links externos/internos ao menu e enviar PDFs/materiais para leitura offline em modal ou download.
+* **Temas Dark & Busca:** 6 paletas escuras + modo claro em `/configuracoes` e busca global rápida via **`Ctrl+K`**.
 
-## Testar o percurso do aluno
+---
 
-Na biblioteca, abra a formação e a trilha do curso. Use **Começar curso** ou **Continuar curso** no índice. Se o curso abrir diretamente no player, use o caminho no topo para voltar ao índice. Em telas estreitas, abra **Mostrar lista de aulas** para navegar pelos módulos.
+## 3. Copiloto IA + Servidor MCP Local
 
-Assista a um trecho, pause e recarregue a aula para conferir a retomada. Em **Minhas anotações**, escreva e salve uma nota. Use **Concluir e avançar** para abrir a próxima aula. Volte ao índice e confira a contagem de aulas concluídas e o destino de **Continuar curso**. Os dados de estudo pertencem à conta usada para o teste.
+### Copiloto IA nos Módulos
+* Em **Admin Studio → Curso**, clique em **`+ Copiloto IA`** / **`Copiloto IA`** no cabeçalho de qualquer módulo para cadastrar subtítulo, prompt estruturado em Markdown e vídeo explicativo (com botão **`Pré-visualizar como aluno`**).
+* Quando cadastrado, o card **`COPILOTO IA — Copie e cole na sua IA`** aparece automaticamente na barra direita das aulas daquele módulo, oferecendo **`Copiar para a IA`** e **`Copiar + MCP`**.
 
-## Recompilar a interface
+### Conectar Claude Code, Codex CLI, Cursor ou Antigravity via MCP
+1. Acesse **`/perfil`** na barra superior, dê um nome para a conexão e marque os cursos autorizados.
+2. Copie o comando gerado para **Claude Code (CLI)**, bloco **TOML do Codex CLI (`~/.codex/config.toml`)** ou **JSON do Cursor / Antigravity**.
+3. O servidor stdio [`mcp_server.py`](mcp_server.py) autentica pelo hash SHA-256 do `ATELIER_MCP_TOKEN` sem expor o banco a outros cursos e disponibiliza as ferramentas:
+   * `listar_cursos(pagina=1)` — formações, trilhas, cursos e contagem de módulos/aulas;
+   * `listar_aulas(curso, pagina=1)` — aulas ordenadas com status de transcrição, prompts, recursos e copiloto;
+   * `buscar_conteudo(pergunta, curso=None)` (alias `buscar_trechos`) — busca textual em transcrições, prompts, tarefas e anexos;
+   * `ler_aula(aula, pagina=1)` (alias `consultar_aula`) — descrição, transcrição paginada (12k chars), lista de prompts, tarefas, OCR, links e copiloto;
+   * `ler_recurso(recurso_id)` — lê arquivos de texto anexados (`.txt`, `.md`, `.json`, `.excalidraw`, código-fonte, `.sql`, etc.);
+   * `obter_copiloto(curso, modulo=None)` — retorna o prompt completo do Copiloto IA do módulo/curso + aulas vinculadas;
+   * `preparar_projeto(curso, objetivo, modulo=None)` — agrega Copiloto IA, aulas e trechos relacionados para iniciar projetos no IDE/CLI.
 
-A versão publicada inclui a interface compilada em `static/spa`. Ao alterar o código em `frontend`, rode `npm ci` e `npm run build` nessa pasta.
+---
 
-## IA local
+## 4. Legendas (`.srt`/`.vtt`), Transcrição (`TXT`/`SRT`/`VTT`) e IA Offline
 
-- **Assistente:** instale o Ollama, mantenha o serviço em loopback e baixe `qwen2.5:0.5b` com `ollama pull qwen2.5:0.5b`. Use `ATELIER_OLLAMA_MODEL` se preferir outro modelo local. Após baixar, pode consultar suas aulas sem internet. Configure `OLLAMA_NO_CLOUD=1` antes de iniciar o serviço para desativar recursos remotos.
-- **Transcrição:** baixe `Systran/faster-whisper-tiny` em `dados/modelos/whisper-tiny` ou configure `ATELIER_WHISPER_MODEL` com o caminho de um modelo CTranslate2 compatível. O botão **Gerar transcrição local** fica na edição da aula. Configure `ATELIER_SPEECH_LANG=pt` para forçar português. Sem essa opção, o motor detecta o idioma. Revise a transcrição na edição da aula.
-- **OCR:** instale Tesseract e use **Extrair texto de quadros** na edição da aula. A instalação padrão do Windows é detectada. Para outros caminhos, configure `ATELIER_TESSERACT`. O OCR usa inglês por padrão. Instale dados de português e configure `ATELIER_OCR_LANG=por` se necessário. FFmpeg já vem como dependência do projeto.
-- **MCP:** em **Perfil → Conexões de IA**, selecione os cursos e gere a configuração. Cole o JSON no cliente MCP desktop adequado. Revogue pelo perfil quando quiser retirar o acesso. Para manter o conteúdo no PC, use um cliente com inferência local. A ferramenta fornece contexto de estudo, e a criação do projeto ocorre no cliente.
+* **Legendas Nativas no Vídeo:** Ao enviar `.srt` ou `.vtt` em qualquer idioma (UTF-8, UTF-16 ou CP1252), o endpoint `/aula/<id>/legendas.vtt` normaliza e entrega WebVTT diretamente no `<track kind="subtitles">` do player com controle **`CC`**. Transcrições `.txt` puras (sem timestamps) ficam apenas para leitura, botão Copiar e consultas MCP/IA.
+* **Preferência ao Copiar Transcrição:** Por padrão, o botão **`Copiar transcrição`** no topo da aula entrega **`TXT`** limpo (sem timestamps) para facilitar o uso em IAs, com seletor rápido **`TXT | SRT | VTT`** ao lado. Você pode alterar o padrão global e o comportamento automático de legendas em **Admin Studio → Sistema & IA**.
+* **Whisper Local (`faster-whisper`):** Baixe um modelo CTranslate2 (ex: `Systran/faster-whisper-tiny`) em `dados/modelos/whisper-tiny` ou aponte `ATELIER_WHISPER_MODEL`. Configure `ATELIER_SPEECH_LANG=pt` para forçar idioma.
+* **Tesseract OCR:** Detectado automaticamente em `C:\Program Files\Tesseract-OCR\tesseract.exe` (ou configure `ATELIER_TESSERACT` e `ATELIER_OCR_LANG`).
+* **Ollama (Assistente IA):** Mantenha o serviço local ativo em `http://127.0.0.1:11434` com `qwen2.5:0.5b` (ou outro via `ATELIER_OLLAMA_MODEL`), recomendando `OLLAMA_NO_CLOUD=1`.
 
-## Backup e restauração
+---
 
-Feche o app e execute na pasta `atelier`:
+## 5. Backup, Restauração e Recuperação de Senha
+
+### Backup Portátil (ZIP)
+Feche o servidor antes de exportar ou restaurar:
 
 ```powershell
 .\.venv\Scripts\python.exe backup.py exportar D:\Backups\atelie.zip
 .\.venv\Scripts\python.exe backup.py restaurar D:\Backups\atelie.zip D:\AtelieRestaurado
-$env:ATELIER_DATA = 'D:\AtelieRestaurado'
+$env:ATELIER_DATA = "D:\AtelieRestaurado"
 .\Iniciar.cmd
 ```
 
-Crie a pasta de destino do ZIP antes de exportar. A restauração exige uma pasta de acervo nova. O backup inclui o banco, capas e arquivos referenciados, inclusive vídeos importados de outras pastas. As conexões MCP são recriadas depois da restauração. Guarde o ZIP em local privado.
+O backup empacota o `biblioteca.sqlite`, capas de formações/trilhas/cursos/módulos, vídeos (inclusive importados de pastas externas), anexos, vídeos de copiloto e e-books (`platform_resources`), removendo tokens MCP ativos por segurança.
 
-## Verificação
+### Gerenciar ou Recuperar Conta Root no Terminal
+Execute `Gerenciar-Admin.bat` (ou `.venv\Scripts\python.exe admin_local.py --dados .\dados`) para listar contas, redefinir senha (invalidando sessões e tokens antigos), criar novo administrador ou renomear login.
 
-Use `.\.venv\Scripts\python.exe -m unittest -v test_atelier` para testar a aplicação e um cliente MCP real com um acervo temporário. O servidor vincula a porta a `127.0.0.1`. Para acesso remoto, use as etapas de evolução descritas no PRD.
+---
+
+## 6. Guia para Desenvolvedores (DEV)
+
+### Estrutura do Projeto (`atelier/`)
+```text
+atelier/
+├── app.py              # Entrada Flask, rotas SPA, streaming Range HTTP 206, WebVTT (/legendas.vtt) e arquivos
+├── api.py              # API REST JSON (/api/*) para Autenticação, Aluno e Admin Studio
+├── app_state.py        # Configuração DATA/PORT/MEDIA, conexão SQLite WAL e helpers de contexto
+├── catalog.py          # Migrações automáticas idempotentes do SQLite (formations..platform_settings)
+├── services.py         # Regras de negócio, permissões, fila de jobs media, limpeza de mídia órfã
+├── knowledge.py        # Motor de busca textual e indexação em transcrições, prompts e anexos
+├── media_jobs.py       # Inspeção de vídeo (PyAV), transcrição faster-whisper e OCR Tesseract
+├── uploads.py          # Staging transacional, decodificação de legendas e tratamento Pillow (WEBP)
+├── mcp_server.py       # Servidor MCP stdio (FastMCP) para Claude Code / Codex / Cursor
+├── backup.py           # CLI de exportação e restauração de acervo em ZIP
+├── local_server.py     # Lock de instância única + descoberta automática de porta loopback
+├── admin_local.py      # CLI interativa de recuperação/gestão de contas Root
+├── test_atelier.py     # Suíte de testes de integração (API + SQLite + MCP stdio + Backup)
+├── static/spa/         # Build de produção do frontend servido pelo Flask
+└── frontend/           # Aplicação React 19 + TypeScript + Vite 6 + Tailwind CSS v4
+    ├── package.json    # media-chrome, @dnd-kit/*, lucide-react, react-router-dom
+    └── src/
+        ├── api/        # Cliente fetch com tratamento de CSRF e upload com progresso XHR
+        ├── components/ # TopNav (Switcher + Drawer ☰), VideoPlayer, CopilotModal, SearchDialog, etc.
+        ├── context/    # AuthContext (sessão, CSRF, temas dark, preferências e toasts)
+        ├── pages/      # student/ (Library, Course, Lesson, Formations, Ebooks, Extra) & admin/
+        ├── types/      # Contratos TypeScript da API REST
+        └── utils/      # Parsers SRT/VTT/TXT, conversores e presets de tema
+```
+
+### Variáveis de Ambiente Suportadas
+| Variável | Padrão | Descrição |
+| :--- | :--- | :--- |
+| `ATELIER_DATA` | `./dados` | Diretório onde ficam `biblioteca.sqlite`, `arquivos/` e `modelos/`. |
+| `ATELIER_PORT` | `8765` | Porta preferida em `127.0.0.1` (incrementa até +20 portas se ocupada). |
+| `ATELIER_OPEN_BROWSER` | `0` (`1` no `Iniciar.cmd`) | Abre o navegador automaticamente ao iniciar o servidor. |
+| `ATELIER_WHISPER_MODEL` | `dados/modelos/whisper-tiny` | Caminho para modelo CTranslate2 do `faster-whisper`. |
+| `ATELIER_SPEECH_LANG` | auto-detect | Código ISO do idioma da fala (ex: `pt`, `en`, `ko`). |
+| `ATELIER_TESSERACT` | detecção padrão Windows | Caminho do executável `tesseract`. |
+| `ATELIER_OCR_LANG` | `eng` | Idioma do OCR (`por`, `eng`, etc.). |
+| `ATELIER_OLLAMA_MODEL` | `qwen2.5:0.5b` | Modelo consultado em `127.0.0.1:11434/api/chat`. |
+| `ATELIER_SESSION_MINUTES` | `720` | Duração da sessão HTTP autenticada. |
+| `ATELIER_SESSION_SECRET` | `dados/segredo.txt` | Chave secreta Flask para assinatura de cookie. |
+
+### Endpoints Principais da API REST (`/api`)
+* **Sessão & Auth:** `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logout` (mutações exigem header `X-CSRF-Token`).
+* **Aluno:** `GET /api/student/formations`, `GET /api/student/library`, `GET /api/student/courses/<id>`, `GET /api/student/lessons/<id>`, `POST /api/student/lessons/<id>/study` (`position`, `notes`, `tasks`, `question`, `resolve`, `favorite`, `like`, `dislike`, `done`, `next`, `undone`), `GET /api/student/search`, `GET /api/student/platform-resources`, `GET /api/student/progress`, `GET|POST /api/student/agenda`, `GET|POST /api/student/profile`, `POST /api/student/assistant`.
+* **Admin (`role=root`):** CRUD de `/api/admin/formations`, `/api/admin/trails`, `/api/admin/trail-sections`, `/api/admin/courses`, `/api/admin/modules`, `/api/admin/modules/<id>/topics`, `/api/admin/modules/<id>/rename-topic`, `/api/admin/lessons`, `/api/admin/lessons/<id>/topic`, `/api/admin/courses/<id>/upload-queue` (envio idempotente por UUID), `/api/admin/platform-resources`, `/api/admin/settings`, `/api/admin/users`, `/api/admin/admins`, `/api/admin/enrollments`, `/api/admin/system-status`.
+* **Mídia & Arquivos:** `/arquivo/<kind>/<id>` (com suporte a HTTP Range `206` em vídeos), `/aula/<id>/legendas.vtt` (SRT/VTT → WebVTT) e `/aula/<id>/transcricao.txt`.
+
+### Workflow de Desenvolvimento Frontend & Testes
+
+```powershell
+# 1. Instalar dependências do frontend (em atelier/frontend)
+cd atelier\frontend
+npm ci
+
+# Desenvolvimento com HMR (configure proxy ou rode build para servir pelo Flask)
+npm run dev
+
+# Checagem TypeScript + Build de produção para atelier/static/spa
+npm run build
+```
+
+```powershell
+# 2. Rodar suíte automatizada completa (Backend + API + SQLite FKs + MCP stdio real + Backup/Restore)
+cd atelier
+.\.venv\Scripts\python.exe -m unittest -v test_atelier
+```
+
+> **Segurança:** O servidor escuta estritamente em `127.0.0.1`, protege mutações com token CSRF, separa cookies por porta (`session_cookie(port)`), valida URLs (`http://`, `https://` ou rota interna `/`), aplica hash de senha com `werkzeug.security` e nunca versiona `dados/`, `.venv/`, `node_modules/` ou chaves locais.

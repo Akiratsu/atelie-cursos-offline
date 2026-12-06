@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Bookmark,
+  CheckCircle2,
   ChevronDown,
   Clock,
   FileText,
+  Flame,
   History,
   MapPin,
   Play,
@@ -19,7 +21,7 @@ import type { StudentLibraryResponse } from '../../types';
 import { formatDuration } from '../../utils/format';
 
 export function LibraryPage() {
-  const { user } = useAuth();
+  const { user, stats } = useAuth();
   const { trailId } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -32,6 +34,7 @@ export function LibraryPage() {
   const [searchDraft, setSearchDraft] = useState(queryTerm);
   const [data, setData] = useState<StudentLibraryResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [activeTrailVersion, setActiveTrailVersion] = useState(0);
 
   useEffect(() => {
     setSearchDraft(queryTerm);
@@ -349,8 +352,220 @@ export function LibraryPage() {
         </section>
       )}
 
+      {/* XP / Nível / Streak / Trilha Ativa Progress Strip (ibe.IA layout) */}
+      {!mode && !queryTerm && data.current_formation && (
+        (() => {
+          void activeTrailVersion;
+          const storageKey = `atelie-active-trail-${data.current_formation.id}`;
+          const savedTrailId = Number(localStorage.getItem(storageKey)) || null;
+          const activeTrailObj =
+            data.trails.find((t) => t.id === savedTrailId) || data.trails[0] || null;
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] px-4 py-3 shadow-xs">
+              <div className="flex min-w-[200px] flex-1 items-center gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-xs font-bold text-white">
+                  {user?.name?.slice(0, 1).toUpperCase() || 'A'}
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span className="text-[var(--accent)]">
+                      {stats.xp} XP{' '}
+                      <span className="text-[var(--ink)]">→ Nível {stats.level}</span>
+                    </span>
+                    <span className="text-[var(--muted)]">{stats.level_progress}%</span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-muted)]">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-[var(--accent)] to-[#7c5cff] transition-all"
+                      style={{ width: `${Math.max(4, stats.level_progress)}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs font-bold text-[var(--ink)]">
+                  <Flame className="h-3.5 w-3.5 text-amber-500" />
+                  {stats.streak}
+                </span>
+                {activeTrailObj && (
+                  <Link
+                    to={`/trilha/${activeTrailObj.id}`}
+                    className="inline-flex items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs transition hover:border-[var(--accent)]"
+                  >
+                    <MapPin className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span className="max-w-[180px] truncate font-semibold text-[var(--ink)]">
+                      {activeTrailObj.title}
+                    </span>
+                  </Link>
+                )}
+              </div>
+            </div>
+          );
+        })()
+      )}
+
+      {/* Guided Trail Roadmap View (/trilha/:id — ibe.IA clone) */}
+      {!mode && !queryTerm && trailId && data.trail_page && (() => {
+        const storageKey = `atelie-active-trail-${data.trail_page.formation}`;
+        const savedTrailId = Number(localStorage.getItem(storageKey)) || null;
+        const isTrailActive = savedTrailId === data.trail_page.id;
+        const totalSteps = data.courses.length;
+        const doneSteps = data.courses.filter((c) => c.total > 0 && c.done >= c.total).length;
+        const pct = totalSteps ? Math.round((doneSteps * 100) / totalSteps) : 0;
+
+        return (
+          <div className="space-y-6">
+            {/* Hero Cover Card */}
+            <div className="relative flex min-h-[210px] items-end overflow-hidden rounded-3xl border border-[var(--line)] bg-gradient-to-br from-[#2b265d] via-[#1c1942] to-[#0f0d24] p-6 text-white shadow-lg sm:p-8">
+              {data.trail_page.cover_url && (
+                <img
+                  src={data.trail_page.cover_url}
+                  alt={data.trail_page.title}
+                  className="absolute inset-0 h-full w-full object-cover"
+                />
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-black/15" />
+              <div className="relative z-10 flex items-center gap-4">
+                <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-white/20 bg-black/50 text-2xl backdrop-blur-md">
+                  {data.trail_page.icon || '🚀'}
+                </div>
+                <div>
+                  <span className="text-[11px] font-bold tracking-wider text-white/75 uppercase">
+                    Trilha Guiada
+                  </span>
+                  <h1
+                    className="text-2xl font-bold sm:text-3xl"
+                    style={{ fontFamily: 'var(--font-serif)' }}
+                  >
+                    {data.trail_page.title}
+                  </h1>
+                  {data.trail_page.description && (
+                    <p className="mt-1 max-w-2xl text-sm text-white/85">
+                      {data.trail_page.description}
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* "Ver caminho" Progress Bar & Trilha Ativa toggle */}
+            <div className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="text-base font-bold text-[var(--ink)]">Ver caminho</h2>
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      localStorage.setItem(storageKey, String(data.trail_page!.id));
+                      setActiveTrailVersion((v) => v + 1);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-semibold transition ${
+                      isTrailActive
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--accent)]'
+                    }`}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {isTrailActive ? 'Trilha ativa' : 'Ativar trilha'}
+                  </button>
+                  <Link
+                    to={`/?formacao=${data.trail_page.formation}`}
+                    className="font-semibold text-[var(--muted)] hover:text-[var(--accent)]"
+                  >
+                    Trocar trilha
+                  </Link>
+                </div>
+              </div>
+
+              <div className="relative flex items-center gap-3">
+                <div className="relative h-5 flex-1 overflow-hidden rounded-full bg-[var(--surface-muted)]">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[var(--accent)] to-[#7c5cff] transition-all"
+                    style={{ width: `${Math.max(8, pct)}%` }}
+                  />
+                  <span className="absolute inset-0 flex items-center justify-center text-[11px] font-bold text-white drop-shadow">
+                    {doneSteps} de {totalSteps} {totalSteps === 1 ? 'etapa' : 'etapas'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Vertical Step Timeline */}
+            <div className="relative space-y-4 pl-6 before:absolute before:top-4 before:bottom-4 before:left-2.5 before:w-0.5 before:bg-[var(--line)]">
+              {data.courses.map((course, idx) => {
+                const isCompleted = course.total > 0 && course.done >= course.total;
+                const courseHref =
+                  course.should_show_modules === false && course.resume_lesson_id
+                    ? `/aula/${course.resume_lesson_id}`
+                    : `/curso/${course.id}`;
+                return (
+                  <div key={course.id} className="relative">
+                    <span
+                      className={`absolute top-5 -left-6 flex h-5 w-5 items-center justify-center rounded-full border-2 text-[10px] font-bold ${
+                        isCompleted
+                          ? 'border-[var(--success)] bg-[var(--success)] text-white'
+                          : 'border-[var(--accent)] bg-[var(--surface)] text-[var(--accent)]'
+                      }`}
+                    >
+                      {isCompleted ? '✓' : idx + 1}
+                    </span>
+
+                    <Link
+                      to={courseHref}
+                      className="group flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-4 transition hover:border-[var(--accent)] hover:shadow-md"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-4">
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow-sm transition group-hover:scale-105">
+                          <Play className="ml-0.5 h-5 w-5 fill-current" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[11px] font-bold text-[var(--muted)] uppercase">
+                              Etapa {idx + 1}
+                            </span>
+                            {course.section_title && (
+                              <span className="rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--muted)]">
+                                {course.section_title}
+                              </span>
+                            )}
+                            {course.level && (
+                              <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent)]">
+                                {course.level}
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="truncate text-base font-bold text-[var(--ink)] group-hover:text-[var(--accent)]">
+                            {course.title}
+                          </h3>
+                          {course.description && (
+                            <p className="line-clamp-1 text-xs text-[var(--muted)]">
+                              {course.description}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3 text-xs text-[var(--muted)]">
+                        {course.modules > 1 && <span>{course.modules} sessões</span>}
+                        <span>
+                          {course.done}/{course.total} aulas
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-3.5 py-2 font-bold text-white">
+                          Acessar <ArrowRight className="h-3.5 w-3.5" />
+                        </span>
+                      </div>
+                    </Link>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Main Catalog View */}
-      {!mode && !queryTerm && (
+      {!mode && !queryTerm && !trailId && (
         <>
           {data.resume && !trailId && (
             <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] p-6">
@@ -378,27 +593,62 @@ export function LibraryPage() {
 
           {data.trails.length > 0 && !trailId && (
             <section className="space-y-3">
-              <h2 className="text-sm font-bold uppercase tracking-wider text-[var(--muted)]">
-                Trilhas da Formação
-              </h2>
-              <div className="grid gap-4 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-                {data.trails.map((trail) => (
-                  <Link
-                    key={trail.id}
-                    to={`/trilha/${trail.id}`}
-                    className="group relative flex aspect-video items-end overflow-hidden rounded-2xl border border-[var(--line)] bg-gradient-to-br from-[#2b265d] to-[#131129] p-4 text-white shadow-sm transition hover:border-[var(--accent)]"
-                  >
-                    {trail.cover_url && (
-                      <img
-                        src={trail.cover_url}
-                        alt={trail.title}
-                        className="absolute inset-0 h-full w-full object-cover transition duration-300 group-hover:scale-105"
-                      />
-                    )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
-                    <span className="relative z-10 text-base font-bold">{trail.title}</span>
-                  </Link>
-                ))}
+              <div className="flex items-center justify-between">
+                <h2 className="text-lg font-bold text-[var(--ink)]">Trilhas</h2>
+                <span className="text-xs text-[var(--muted)]">
+                  Caminhos guiados passo a passo
+                </span>
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {data.trails.map((trail) => {
+                  const storageKey = data.current_formation
+                    ? `atelie-active-trail-${data.current_formation.id}`
+                    : '';
+                  const isActive =
+                    storageKey && Number(localStorage.getItem(storageKey)) === trail.id;
+                  return (
+                    <Link
+                      key={trail.id}
+                      to={`/trilha/${trail.id}`}
+                      className="group relative flex aspect-[16/9] flex-col justify-between overflow-hidden rounded-2xl border border-[var(--line)] bg-gradient-to-br from-[#2b265d] to-[#131129] p-4 text-white shadow-sm transition hover:-translate-y-0.5 hover:border-[var(--accent)] hover:shadow-xl"
+                    >
+                      {trail.cover_url && (
+                        <img
+                          src={trail.cover_url}
+                          alt={trail.title}
+                          className="absolute inset-0 h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                        />
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/35 to-black/15" />
+
+                      <div className="relative z-10 flex items-center justify-between gap-2">
+                        <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-black/50 text-base backdrop-blur-xs">
+                          {trail.icon || '🧭'}
+                        </span>
+                        {isActive && (
+                          <span className="rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[10px] font-bold text-white shadow">
+                            Trilha ativa
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="relative z-10 space-y-1">
+                        <span className="text-base font-bold leading-snug">{trail.title}</span>
+                        {trail.description && (
+                          <p className="line-clamp-1 text-xs text-white/80">
+                            {trail.description}
+                          </p>
+                        )}
+                        {typeof trail.steps === 'number' && trail.steps > 0 && (
+                          <p className="text-[11px] text-white/70">
+                            {trail.completed_steps || 0} de {trail.steps}{' '}
+                            {trail.steps === 1 ? 'etapa' : 'etapas'}
+                          </p>
+                        )}
+                      </div>
+                    </Link>
+                  );
+                })}
               </div>
             </section>
           )}

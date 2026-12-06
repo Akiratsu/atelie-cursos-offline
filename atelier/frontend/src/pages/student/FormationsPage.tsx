@@ -32,6 +32,7 @@ export function FormationsPage() {
   const groups = [
     { key: 'formacao', label: 'Formações' },
     { key: 'especializacao', label: 'Especializações' },
+    { key: 'trilha', label: 'Trilhas' },
   ];
 
   return (
@@ -41,10 +42,10 @@ export function FormationsPage() {
           className="text-3xl font-bold text-[var(--ink)]"
           style={{ fontFamily: 'var(--font-serif)' }}
         >
-          Formações e Especializações
+          Formações, Especializações e Trilhas
         </h1>
         <p className="mt-1 text-sm text-[var(--muted)]">
-          Escolha uma formação para explorar suas trilhas e cursos.
+          Escolha uma categoria para explorar os caminhos, cursos e aulas.
         </p>
       </div>
 

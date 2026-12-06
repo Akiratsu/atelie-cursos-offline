@@ -83,6 +83,7 @@ def favicon():
 @app.get("/configuracoes")
 @app.get("/agenda")
 @app.get("/assistente")
+@app.get("/ebooks")
 def spa_pages():
     return _serve_spa()
 
@@ -115,6 +116,61 @@ def lesson(identifier):
 def admin(subpath=None):
     root_only()
     return _serve_spa()
+
+
+_TIMECODE_RE = re.compile(r"^\s*(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{1,3})\s*$")
+
+
+def _norm_vtt_stamp(raw: str) -> str:
+    m = _TIMECODE_RE.match(raw)
+    if not m:
+        return raw.strip().replace(",", ".")
+    hours, mins, secs, frac = m.groups()
+    h = f"{int(hours or 0):02d}"
+    return f"{h}:{mins}:{secs}.{frac.ljust(3, '0')[:3]}"
+
+
+def _transcript_to_webvtt(raw_text: str) -> str:
+    text = (raw_text or "").strip().lstrip("\ufeff")
+    if not text or not re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", text):
+        return ""
+    body = re.sub(r"^WEBVTT[^\n]*\n+", "", text, flags=re.IGNORECASE)
+    cues = []
+    for block in re.split(r"\r?\n\s*\r?\n", body.strip()):
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        timing_idx = next(
+            (idx for idx, line in enumerate(lines) if re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", line)),
+            -1,
+        )
+        if timing_idx == -1:
+            continue
+        timing_line = lines[timing_idx]
+        start_raw, _, rest_raw = timing_line.partition("-->")
+        rest_parts = rest_raw.strip().split(None, 1)
+        end_raw = rest_parts[0] if rest_parts else ""
+        cue_settings = f" {rest_parts[1]}" if len(rest_parts) > 1 else ""
+        payload = "\n".join(lines[timing_idx + 1 :]).strip()
+        if not payload:
+            continue
+        cues.append(f"{_norm_vtt_stamp(start_raw)} --> {_norm_vtt_stamp(end_raw)}{cue_settings}\n{payload}")
+    if not cues:
+        return ""
+    return "WEBVTT\n\n" + "\n\n".join(cues) + "\n"
+
+
+@app.get("/aula/<int:identifier>/legendas.vtt")
+@signed_in
+def lesson_subtitles_vtt(identifier):
+    row = get("lessons", identifier)
+    require_course(row["course"])
+    vtt_text = _transcript_to_webvtt(row["transcript"])
+    if not vtt_text:
+        abort(404)
+    return Response(
+        vtt_text,
+        mimetype="text/vtt; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/aula/<int:identifier>/transcricao.txt")
@@ -238,6 +294,18 @@ def file(kind, identifier):
         ).fetchone():
             abort(404)
         return cover_image(trail["cover"], (1080, 607))
+    elif kind == "plataforma-recurso":
+        res = get("platform_resources", identifier)
+        path = res["file_path"]
+        if not path or not Path(path).is_file():
+            abort(404)
+        as_attach = request.args.get("download") == "1"
+        return send_file(
+            Path(path),
+            as_attachment=as_attach,
+            download_name=res["file_name"] or Path(path).name,
+            conditional=True,
+        )
     else:
         abort(404)
 

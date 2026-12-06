@@ -199,6 +199,7 @@ def cleanup_orphaned_media(connection, candidate_paths):
         ("modules", "copilot_video"),
         ("lessons", "video"),
         ("resources", "path"),
+        ("platform_resources", "file_path"),
     )
     for table, column in checks:
         for (value,) in connection.execute(f"SELECT {column} FROM {table} WHERE {column}<>''"):

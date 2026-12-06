@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { apiFetch, setCsrfToken } from '../api/client';
-import type { AccountStats, SessionInfo, User } from '../types';
+import type { AccountStats, PlatformPreferences, SessionInfo, User } from '../types';
 import { isDarkTheme, THEME_PRESETS, type ThemeId } from '../utils/themes';
 
 export interface ToastItem {
@@ -14,6 +14,7 @@ interface AuthContextValue {
   user: User | null;
   firstRun: boolean;
   stats: AccountStats;
+  preferences: PlatformPreferences;
   theme: ThemeId;
   setTheme: (theme: ThemeId) => void;
   toggleTheme: () => void;
@@ -33,6 +34,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [firstRun, setFirstRun] = useState(false);
   const [stats, setStats] = useState<AccountStats>({ xp: 0, level: 1, level_progress: 0, streak: 0 });
+  const [preferences, setPreferences] = useState<PlatformPreferences>({
+    transcript_copy_format: 'txt',
+    auto_captions: true,
+  });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [theme, setThemeState] = useState<ThemeId>(() => {
     const saved = localStorage.getItem('atelie-theme-preset') as ThemeId | null;
@@ -87,6 +92,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(data.user);
       setFirstRun(data.first_run);
       setStats(data.stats);
+      if (data.preferences) setPreferences(data.preferences);
     } finally {
       setLoading(false);
     }
@@ -125,6 +131,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         firstRun,
         stats,
+        preferences,
         theme,
         setTheme,
         toggleTheme,

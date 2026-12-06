@@ -11,17 +11,25 @@ export interface AccountStats {
   streak: number;
 }
 
+export type TranscriptCopyFormat = 'txt' | 'srt' | 'vtt';
+
+export interface PlatformPreferences {
+  transcript_copy_format: TranscriptCopyFormat;
+  auto_captions: boolean;
+}
+
 export interface SessionInfo {
   user: User | null;
   csrf: string;
   first_run: boolean;
   stats: AccountStats;
+  preferences?: PlatformPreferences;
 }
 
 export interface Formation {
   id: number;
   title: string;
-  category: 'formacao' | 'especializacao';
+  category: 'formacao' | 'especializacao' | 'trilha';
   description: string;
   cover_alt: string;
   archived: boolean;
@@ -36,6 +44,8 @@ export interface Trail {
   formation: number;
   formation_title: string;
   title: string;
+  description?: string;
+  icon?: string;
   position: number;
   archived: boolean;
   has_cover: boolean;
@@ -196,6 +206,7 @@ export interface SystemStatus {
   tesseract_ready: boolean;
   ollama_ready: boolean;
   ollama_model: string;
+  preferences?: PlatformPreferences;
   missing_videos: Array<{ id: number; course: number; title: string; video: string }>;
   recent_jobs: MediaJob[];
 }
@@ -226,9 +237,26 @@ export interface StudentLibraryResponse {
     category: string;
     cover_url: string | null;
   }>;
-  current_formation: { id: number; title: string; description: string } | null;
-  trail_page: { id: number; title: string; formation: number; position: number } | null;
-  trails: Array<{ id: number; title: string; position: number; cover_url: string | null }>;
+  current_formation: { id: number; title: string; category?: string; description: string } | null;
+  trail_page: {
+    id: number;
+    title: string;
+    description?: string;
+    icon?: string;
+    cover_url?: string | null;
+    formation: number;
+    position: number;
+  } | null;
+  trails: Array<{
+    id: number;
+    title: string;
+    description?: string;
+    icon?: string;
+    position: number;
+    cover_url: string | null;
+    steps?: number;
+    completed_steps?: number;
+  }>;
   courses: Array<{
     id: number;
     title: string;
@@ -288,6 +316,8 @@ export interface StudentLessonResponse {
     title: string;
     subtitle: string;
     prompt: string;
+    course_id?: number;
+    module_id?: number;
     video_url: string | null;
   } | null;
   lesson_number: number;
@@ -311,4 +341,22 @@ export interface StudentLessonResponse {
     duration: number;
     done: boolean;
   }>;
+}
+
+export interface PlatformResource {
+  id: number;
+  kind: 'link' | 'ebook';
+  title: string;
+  description: string;
+  url: string;
+  file_name: string;
+  has_file: boolean;
+  file_exists: boolean;
+  size_bytes: number;
+  is_pdf: boolean;
+  file_url: string | null;
+  download_url: string | null;
+  icon: string;
+  show_in_menu: boolean;
+  position: number;
 }
