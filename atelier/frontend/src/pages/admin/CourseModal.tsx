@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Sparkles, X } from 'lucide-react';
 import { ApiError, uploadWithProgress } from '../../api/client';
+import { CoverGeneratorModal } from '../../components/CoverGeneratorModal';
 import { DropzoneField } from '../../components/DropzoneField';
 import { useAuth } from '../../context/AuthContext';
 import type { CourseSummary, Trail, TrailSection } from '../../types';
@@ -47,6 +48,7 @@ export function CourseModal({
   const [removeHorizontal, setRemoveHorizontal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [genTarget, setGenTarget] = useState<'vertical' | 'horizontal' | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -299,6 +301,16 @@ export function CourseModal({
 
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--muted)]">Capa Vertical</span>
+                <button
+                  type="button"
+                  onClick={() => setGenTarget('vertical')}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                >
+                  <Sparkles className="h-3 w-3" /> Gerar com IA
+                </button>
+              </div>
               <DropzoneField
                 label="Capa Vertical (607 × 1080 px)"
                 hint="Cartão do carrossel na biblioteca"
@@ -330,6 +342,16 @@ export function CourseModal({
             </div>
 
             <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--muted)]">Capa Horizontal</span>
+                <button
+                  type="button"
+                  onClick={() => setGenTarget('horizontal')}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                >
+                  <Sparkles className="h-3 w-3" /> Gerar com IA
+                </button>
+              </div>
               <DropzoneField
                 label="Capa Horizontal (1080 × 607 px)"
                 hint="Banner na visão do curso"
@@ -437,6 +459,24 @@ export function CourseModal({
           </div>
         </form>
       </div>
+
+      <CoverGeneratorModal
+        open={genTarget !== null}
+        title={title || 'Novo Curso'}
+        description={description}
+        kind="course"
+        orientation={genTarget === 'vertical' ? 'portrait' : 'landscape'}
+        onClose={() => setGenTarget(null)}
+        onApplyFile={(file) => {
+          if (genTarget === 'vertical') {
+            setCoverFiles([file]);
+            setRemoveCover(false);
+          } else {
+            setHorizontalFiles([file]);
+            setRemoveHorizontal(false);
+          }
+        }}
+      />
     </div>
   );
 }

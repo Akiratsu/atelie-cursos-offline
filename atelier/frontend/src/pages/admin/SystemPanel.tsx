@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Cpu, RefreshCw, Subtitles } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Cpu, RefreshCw, Sparkles, Subtitles, Wand2 } from 'lucide-react';
 import { ApiError, apiFetch } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
-import type { SystemStatus, TranscriptCopyFormat } from '../../types';
+import type {
+  ImageProviderInfo,
+  ImageSettings,
+  ImageStylePreset,
+  SystemStatus,
+  TranscriptCopyFormat,
+} from '../../types';
 
 export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number) => void }) {
   const { preferences, refreshSession, notify } = useAuth();
@@ -14,19 +20,97 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
   const [autoCaptions, setAutoCaptions] = useState(preferences.auto_captions);
   const [savingPrefs, setSavingPrefs] = useState(false);
 
+  // Image Generator API state
+  const [providers, setProviders] = useState<ImageProviderInfo[]>([]);
+  const [styles, setStyles] = useState<ImageStylePreset[]>([]);
+  const [imgSettings, setImgSettings] = useState<ImageSettings>({
+    image_provider: 'pollinations',
+    image_model: 'flux',
+    image_base_url: 'https://image.pollinations.ai',
+    image_style: 'saas_dark',
+    image_api_key_set: false,
+    image_api_key_hint: '',
+  });
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [testingCover, setTestingCover] = useState(false);
+  const [testPreviewUrl, setTestPreviewUrl] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await apiFetch<SystemStatus>('/api/admin/system-status');
+      const [data, settingsData] = await Promise.all([
+        apiFetch<SystemStatus>('/api/admin/system-status'),
+        apiFetch<{
+          image_settings: ImageSettings;
+          image_providers: ImageProviderInfo[];
+          image_styles: ImageStylePreset[];
+        }>('/api/admin/settings'),
+      ]);
       setStatus(data);
       if (data.preferences) {
         setCopyFormat(data.preferences.transcript_copy_format);
         setAutoCaptions(data.preferences.auto_captions);
       }
+      setImgSettings(settingsData.image_settings);
+      setProviders(settingsData.image_providers);
+      setStyles(settingsData.image_styles);
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const saveImageSettings = async (clearKey = false) => {
+    setSavingPrefs(true);
+    try {
+      const payload: Record<string, unknown> = {
+        image_provider: imgSettings.image_provider,
+        image_model: imgSettings.image_model,
+        image_base_url: imgSettings.image_base_url,
+        image_style: imgSettings.image_style,
+      };
+      if (clearKey) payload.clear_image_api_key = true;
+      else if (apiKeyDraft.trim()) payload.image_api_key = apiKeyDraft.trim();
+
+      const res = await apiFetch<{ image_settings: ImageSettings }>('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setImgSettings(res.image_settings);
+      setApiKeyDraft('');
+      notify('Configuração de geração de capas salva!', 'success');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao salvar API de capas.', 'error');
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
+  const testCoverGen = async () => {
+    setTestingCover(true);
+    setTestPreviewUrl(null);
+    try {
+      const res = await apiFetch<{ data_url: string }>('/api/admin/covers/preview', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: 'Agentes Autônomos & MCP',
+          description: 'Teste de geração de capa no Ateliê',
+          kind: 'course',
+          orientation: 'landscape',
+          provider: imgSettings.image_provider,
+          style_id: imgSettings.image_style,
+          model: imgSettings.image_model,
+          base_url: imgSettings.image_base_url,
+          api_key: apiKeyDraft.trim() || undefined,
+        }),
+      });
+      setTestPreviewUrl(res.data_url);
+      notify('Imagem de teste gerada com sucesso!', 'success');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Falha no teste da API de imagem.', 'error');
+    } finally {
+      setTestingCover(false);
+    }
+  };
 
   const savePrefs = async (nextFormat: TranscriptCopyFormat, nextAutoCaptions: boolean) => {
     setCopyFormat(nextFormat);
@@ -171,6 +255,167 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
           />
           Ativar legendas (CC) automaticamente no Player quando a aula possuir SRT ou VTT
         </label>
+      </div>
+
+      {/* AI Cover Generator Config Panel */}
+      <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
+              <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+              Gerador de Capas com IA (Grátis, Offline ou API Própria)
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">
+              Escolha entre motores gratuitos, offline (Pillow / WebUI local) ou sua chave de API paga/free-tier para gerar capas individuais ou em cadeia.
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={testingCover}
+              onClick={() => void testCoverGen()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50"
+            >
+              <Wand2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+              {testingCover ? 'Gerando teste...' : 'Testar geração'}
+            </button>
+            <button
+              type="button"
+              disabled={savingPrefs}
+              onClick={() => void saveImageSettings(false)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              Salvar API de Capas
+            </button>
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {providers.map((p) => {
+            const active = imgSettings.image_provider === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() =>
+                  setImgSettings((prev) => ({
+                    ...prev,
+                    image_provider: p.id,
+                    image_model: p.default_model,
+                    image_base_url: p.default_base_url,
+                  }))
+                }
+                className={`rounded-xl border p-3 text-left transition ${
+                  active
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                    : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--accent)]/60'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[var(--ink)]">{p.label}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                      p.tier === 'offline'
+                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                        : p.tier === 'free'
+                          ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                          : 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                    }`}
+                  >
+                    {p.tier === 'offline' ? 'Offline' : p.tier === 'free' ? 'Grátis' : 'BYOK'}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] leading-snug text-[var(--muted)]">{p.note}</p>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+              Modelo de Imagem
+            </span>
+            <input
+              type="text"
+              value={imgSettings.image_model}
+              onChange={(e) => setImgSettings((s) => ({ ...s, image_model: e.target.value }))}
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+              DNA Visual Padrão
+            </span>
+            <select
+              value={imgSettings.image_style}
+              onChange={(e) => setImgSettings((s) => ({ ...s, image_style: e.target.value }))}
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            >
+              {styles.map((st) => (
+                <option key={st.id} value={st.id}>
+                  {st.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+              Chave API / Token {imgSettings.image_api_key_set && `(${imgSettings.image_api_key_hint})`}
+            </span>
+            <div className="flex gap-1.5">
+              <input
+                type="password"
+                value={apiKeyDraft}
+                onChange={(e) => setApiKeyDraft(e.target.value)}
+                placeholder={
+                  imgSettings.image_api_key_set
+                    ? 'Chave salva — digite apenas para trocar'
+                    : 'Cole sua API Key / HF Token (opcional p/ grátis)'
+                }
+                className="min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+              />
+              {imgSettings.image_api_key_set && (
+                <button
+                  type="button"
+                  onClick={() => void saveImageSettings(true)}
+                  className="rounded-xl border border-red-500/30 px-2.5 text-[11px] font-semibold text-[var(--danger)]"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+          </label>
+        </div>
+
+        {imgSettings.image_provider === 'openai_compatible' && (
+          <label className="block space-y-1">
+            <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+              Base URL (OpenRouter / Together / A1111 `/sdapi/v1/txt2img`)
+            </span>
+            <input
+              type="text"
+              value={imgSettings.image_base_url}
+              onChange={(e) => setImgSettings((s) => ({ ...s, image_base_url: e.target.value }))}
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            />
+          </label>
+        )}
+
+        {testPreviewUrl && (
+          <div className="flex items-center gap-4 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
+            <img
+              src={testPreviewUrl}
+              alt="Teste capa"
+              className="aspect-video h-24 rounded-lg object-cover"
+            />
+            <span className="text-xs text-[var(--muted)]">
+              Prévia gerada com <strong>{imgSettings.image_provider}</strong> ({imgSettings.image_model}). Se gostou, você já pode gerar nos Cursos, Trilhas, Formações e Sessões!
+            </span>
+          </div>
+        )}
       </div>
 
       <div className="grid gap-3 md:grid-cols-3">

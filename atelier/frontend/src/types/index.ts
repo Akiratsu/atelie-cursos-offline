@@ -360,3 +360,38 @@ export interface PlatformResource {
   show_in_menu: boolean;
   position: number;
 }
+
+export interface ImageProviderInfo {
+  id: string;
+  label: string;
+  tier: 'offline' | 'free' | 'byok';
+  needs_key: boolean;
+  default_model: string;
+  default_base_url: string;
+  note: string;
+}
+
+export interface ImageStylePreset {
+  id: string;
+  label: string;
+  prompt: string;
+}
+
+export interface ImageSettings {
+  image_provider: string;
+  image_model: string;
+  image_base_url: string;
+  image_style: string;
+  image_api_key_set: boolean;
+  image_api_key_hint: string;
+}
+
+export interface CoverPlanItem {
+  kind: 'formation' | 'trail' | 'course' | 'module';
+  target_id: number;
+  field: 'cover' | 'mobile_cover' | 'horizontal_cover';
+  orientation: 'portrait' | 'landscape';
+  title: string;
+  label: string;
+  has_cover: boolean;
+}

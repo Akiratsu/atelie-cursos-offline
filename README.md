@@ -25,6 +25,7 @@ Plataforma web **100% local e offline** para organizar e estudar acervos complet
 
 ### Admin Studio (`/admin`)
 * **Catálogo & Estúdio:** árvore hierárquica lateral, ordenação drag-and-drop (`@dnd-kit`), upload em lote com pareamento automático de `.vtt`/`.srt`/`.txt`, importador de pastas locais do PC e construtor visual de **Sessões**, **Módulos Internos** e **Copiloto IA** (com pré-visualização).
+* **Gerador de Capas com IA (Individual & em Cadeia):** crie capas para **Formações, Trilhas, Cursos (vertical/horizontal) e Sessões/Módulos** com pré-visualização antes de salvar ou aplicação em cadeia preservando capas existentes — escolha entre **Pollinations.ai** (gratuito), **Pillow Offline** (zero internet), **Google Gemini** (`gemini-nano-banana-2.1`), **Hugging Face** (`FLUX.1`), **OpenAI Images** (`gpt-image-1`) ou endpoints **Compatíveis / WebUI local**.
 * **Links & E-books (`?secao=recursos`):** painel próprio para criar/reordenar links do menu lateral e subir PDFs/e-books offline.
 * **Contas & Matrículas (`?secao=contas`):** edição do Admin Root, criação de outros Admins, cadastro de alunos e liberação granular por curso.
 * **Sistema & IA (`?secao=sistema`):** diagnóstico de Whisper, Tesseract OCR, Ollama e integridade de vídeos, além da preferência global de cópia de transcrição (`TXT` / `SRT` / `VTT`) e legendas automáticas.

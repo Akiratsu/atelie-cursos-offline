@@ -1,5 +1,6 @@
 """JSON REST API for the Ateliê TypeScript Studio & Student Platform."""
 
+import base64
 import hashlib
 import json
 import os
@@ -20,6 +21,13 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from app_state import DATA, PORT, ROOT, db, get
 from catalog import append_group, named_group
+from cover_generator import (
+    PROVIDERS as IMAGE_PROVIDERS,
+    STYLE_PRESETS as IMAGE_STYLE_PRESETS,
+    build_cover_prompt,
+    generate_cover_bytes,
+    save_generated_cover_webp,
+)
 from knowledge import search
 from media_jobs import inspect_video
 from services import (
@@ -586,6 +594,62 @@ def admin_system_status():
     )
 
 
+def _get_image_settings(include_secret=False):
+    rows = {
+        r["key"]: r["value"]
+        for r in db().execute("SELECT key, value FROM platform_settings").fetchall()
+    }
+    provider = rows.get("image_provider", "pollinations")
+    if provider not in IMAGE_PROVIDERS:
+        provider = "pollinations"
+    style = rows.get("image_style", "saas_dark")
+    if style not in IMAGE_STYLE_PRESETS:
+        style = "saas_dark"
+    raw_key = rows.get("image_api_key") or os.environ.get("ATELIER_IMAGE_API_KEY", "")
+    hint = f"•••{raw_key[-4:]}" if len(raw_key) >= 4 else ("Configurada" if raw_key else "")
+    payload = {
+        "image_provider": provider,
+        "image_model": rows.get("image_model") or IMAGE_PROVIDERS[provider]["default_model"],
+        "image_base_url": rows.get("image_base_url") or IMAGE_PROVIDERS[provider]["default_base_url"],
+        "image_style": style,
+        "image_api_key_set": bool(raw_key),
+        "image_api_key_hint": hint,
+    }
+    if include_secret:
+        payload["image_api_key"] = raw_key
+    return payload
+
+
+def _set_setting(connection, key, value):
+    connection.execute(
+        "INSERT INTO platform_settings(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, str(value)),
+    )
+
+
+def _resolve_cover_target(kind, target_id, field):
+    if kind == "formation":
+        row = get("formations", target_id)
+        col = "mobile_cover" if field == "mobile_cover" else "cover"
+        ori = "portrait" if col == "mobile_cover" else "landscape"
+        url = f"/arquivo/formacao-mobile/{target_id}" if col == "mobile_cover" else f"/arquivo/formacao/{target_id}"
+        return "formations", row, col, ori, url
+    if kind == "trail":
+        row = get("trails", target_id)
+        return "trails", row, "cover", "landscape", f"/arquivo/trilha/{target_id}"
+    if kind == "course":
+        row = get("courses", target_id)
+        col = "horizontal_cover" if field == "horizontal_cover" else "cover"
+        ori = "landscape" if col == "horizontal_cover" else "portrait"
+        url = f"/arquivo/capa-horizontal/{target_id}" if col == "horizontal_cover" else f"/arquivo/capa/{target_id}"
+        return "courses", row, col, ori, url
+    if kind == "module":
+        row = get("modules", target_id)
+        return "modules", row, "cover", "landscape", f"/arquivo/modulo-capa/{target_id}"
+    raise ValueError("Tipo de destino inválido para capa.")
+
+
 @api_bp.route("/admin/settings", methods=["GET", "PATCH"])
 @api_root_only
 def api_admin_settings():
@@ -596,19 +660,188 @@ def api_admin_settings():
                 fmt = _field(data, "transcript_copy_format").lower()
                 if fmt not in {"txt", "srt", "vtt"}:
                     return jsonify(error="Escolha um formato válido: txt, srt ou vtt."), 400
-                connection.execute(
-                    "INSERT INTO platform_settings(key, value) VALUES('transcript_copy_format', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (fmt,),
-                )
+                _set_setting(connection, "transcript_copy_format", fmt)
             if "auto_captions" in data:
                 val = "1" if str(data.get("auto_captions")).lower() in {"1", "true", "on"} else "0"
-                connection.execute(
-                    "INSERT INTO platform_settings(key, value) VALUES('auto_captions', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (val,),
-                )
-    return jsonify(ok=True, preferences=_get_platform_preferences())
+                _set_setting(connection, "auto_captions", val)
+            if "image_provider" in data:
+                prov = _field(data, "image_provider")
+                if prov not in IMAGE_PROVIDERS:
+                    return jsonify(error="Provedor de imagem inválido."), 400
+                _set_setting(connection, "image_provider", prov)
+            if "image_model" in data:
+                _set_setting(connection, "image_model", _field(data, "image_model")[:160])
+            if "image_base_url" in data:
+                _set_setting(connection, "image_base_url", _field(data, "image_base_url")[:300])
+            if "image_style" in data:
+                st = _field(data, "image_style")
+                if st in IMAGE_STYLE_PRESETS:
+                    _set_setting(connection, "image_style", st)
+            if data.get("clear_image_api_key"):
+                connection.execute("DELETE FROM platform_settings WHERE key='image_api_key'")
+            elif _field(data, "image_api_key"):
+                _set_setting(connection, "image_api_key", _field(data, "image_api_key"))
+    return jsonify(
+        ok=True,
+        preferences=_get_platform_preferences(),
+        image_settings=_get_image_settings(include_secret=False),
+        image_providers=list(IMAGE_PROVIDERS.values()),
+        image_styles=list(IMAGE_STYLE_PRESETS.values()),
+    )
+
+
+@api_bp.post("/admin/covers/preview")
+@api_root_only
+def api_preview_generated_cover():
+    data = _payload()
+    title = _field(data, "title") or "Curso Ateliê"
+    description = _field(data, "description")
+    kind = _field(data, "kind", "course")
+    orientation = "portrait" if _field(data, "orientation") == "portrait" else "landscape"
+    saved = _get_image_settings(include_secret=True)
+    provider = _field(data, "provider") or saved["image_provider"]
+    style_id = _field(data, "style_id") or saved["image_style"]
+    custom_style = _field(data, "custom_style")
+    prompt = _field(data, "prompt") or build_cover_prompt(title, description, kind, style_id, custom_style)
+    api_key = _field(data, "api_key") or (saved["image_api_key"] if provider == saved["image_provider"] else "")
+    model = _field(data, "model") or (saved["image_model"] if provider == saved["image_provider"] else IMAGE_PROVIDERS.get(provider, {}).get("default_model", ""))
+    base_url = _field(data, "base_url") or (saved["image_base_url"] if provider == saved["image_provider"] else IMAGE_PROVIDERS.get(provider, {}).get("default_base_url", ""))
+    try:
+        raw_bytes = generate_cover_bytes(
+            provider=provider,
+            prompt=prompt,
+            title=title,
+            orientation=orientation,
+            style_id=style_id,
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+        )
+        encoded = base64.b64encode(raw_bytes).decode("ascii")
+        return jsonify(ok=True, prompt=prompt, data_url=f"data:image/webp;base64,{encoded}" if provider == "local_pillow" else f"data:image/png;base64,{encoded}")
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/covers/generate-target")
+@api_root_only
+def api_generate_target_cover():
+    data = _payload()
+    kind = _field(data, "kind")
+    target_id = _int_or_none(data.get("target_id"))
+    field = _field(data, "field", "cover")
+    if not target_id:
+        return jsonify(error="Informe o destino da capa."), 400
+    try:
+        table, row, column, orientation, cover_url = _resolve_cover_target(kind, target_id, field)
+        preview_data_url = _field(data, "preview_data_url")
+        if preview_data_url.startswith("data:image/") and "," in preview_data_url:
+            raw_bytes = base64.b64decode(preview_data_url.split(",", 1)[1])
+            used_prompt = _field(data, "prompt")
+        else:
+            saved = _get_image_settings(include_secret=True)
+            provider = _field(data, "provider") or saved["image_provider"]
+            style_id = _field(data, "style_id") or saved["image_style"]
+            custom_style = _field(data, "custom_style")
+            title = row["title"]
+            description = row["description"] if "description" in row.keys() else ""
+            used_prompt = _field(data, "prompt") or build_cover_prompt(
+                title, description, kind, style_id, custom_style
+            )
+            api_key = _field(data, "api_key") or (
+                saved["image_api_key"] if provider == saved["image_provider"] else ""
+            )
+            model = _field(data, "model") or (
+                saved["image_model"]
+                if provider == saved["image_provider"]
+                else IMAGE_PROVIDERS.get(provider, {}).get("default_model", "")
+            )
+            base_url = _field(data, "base_url") or (
+                saved["image_base_url"]
+                if provider == saved["image_provider"]
+                else IMAGE_PROVIDERS.get(provider, {}).get("default_base_url", "")
+            )
+            raw_bytes = generate_cover_bytes(
+                provider=provider,
+                prompt=used_prompt,
+                title=title,
+                orientation=orientation,
+                style_id=style_id,
+                api_key=api_key,
+                model=model,
+                base_url=base_url,
+            )
+        saved_path = save_generated_cover_webp(raw_bytes, orientation)
+        old_path = row[column]
+        with db() as connection:
+            connection.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (saved_path, target_id))
+            cleanup_orphaned_media(connection, [old_path])
+        return jsonify(ok=True, cover_url=cover_url, prompt=used_prompt)
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.get("/admin/covers/plan")
+@api_root_only
+def api_cover_batch_plan():
+    scope = request.args.get("scope", "course")
+    target_id = request.args.get("id", type=int)
+    only_missing = request.args.get("only_missing", "1") != "0"
+    include_modules = request.args.get("include_modules", "1") != "0"
+    include_parents = request.args.get("include_parents", "1") != "0"
+    if not target_id:
+        return jsonify(error="Informe o ID do escopo."), 400
+
+    plan = []
+
+    def _add(kind, row_id, field, orientation, title, label, has_cover):
+        if only_missing and has_cover:
+            return
+        plan.append(
+            {
+                "kind": kind,
+                "target_id": row_id,
+                "field": field,
+                "orientation": orientation,
+                "title": title,
+                "label": label,
+                "has_cover": bool(has_cover),
+            }
+        )
+
+    def _append_course(course_row):
+        _add("course", course_row["id"], "cover", "portrait", course_row["title"], f"Curso (Vertical): {course_row['title']}", course_row["cover"])
+        _add("course", course_row["id"], "horizontal_cover", "landscape", course_row["title"], f"Curso (Banner): {course_row['title']}", course_row["horizontal_cover"])
+        if include_modules:
+            mods = db().execute(
+                "SELECT * FROM modules WHERE course=? ORDER BY position, id", (course_row["id"],)
+            ).fetchall()
+            for mod in mods:
+                _add("module", mod["id"], "cover", "landscape", f"{course_row['title']} — {mod['title']}", f"Sessão: {mod['title']}", mod["cover"])
+
+    if scope == "formation":
+        formation = get("formations", target_id)
+        if include_parents:
+            _add("formation", formation["id"], "cover", "landscape", formation["title"], f"Formação (16:9): {formation['title']}", formation["cover"])
+        trails = db().execute("SELECT * FROM trails WHERE formation=? ORDER BY position, id", (target_id,)).fetchall()
+        for tr in trails:
+            if include_parents:
+                _add("trail", tr["id"], "cover", "landscape", tr["title"], f"Trilha: {tr['title']}", tr["cover"])
+            for c in db().execute("SELECT * FROM courses WHERE trail_id=? ORDER BY position, id", (tr["id"],)).fetchall():
+                _append_course(c)
+    elif scope == "trail":
+        trail = get("trails", target_id)
+        if include_parents:
+            _add("trail", trail["id"], "cover", "landscape", trail["title"], f"Trilha: {trail['title']}", trail["cover"])
+        for c in db().execute("SELECT * FROM courses WHERE trail_id=? ORDER BY position, id", (target_id,)).fetchall():
+            _append_course(c)
+    elif scope == "course":
+        course_row = get("courses", target_id)
+        _append_course(course_row)
+    else:
+        return jsonify(error="Escopo inválido."), 400
+
+    return jsonify(items=plan, total=len(plan))
 
 
 # ---------------------------------------------------------------------------

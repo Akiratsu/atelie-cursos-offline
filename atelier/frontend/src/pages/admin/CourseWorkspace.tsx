@@ -41,6 +41,7 @@ import {
 import { ApiError, apiFetch, uploadWithProgress } from '../../api/client';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { CopilotModal } from '../../components/CopilotModal';
+import { BatchCoverModal, CoverGeneratorModal } from '../../components/CoverGeneratorModal';
 import { DropzoneField } from '../../components/DropzoneField';
 import { useAuth } from '../../context/AuthContext';
 import type {
@@ -264,6 +265,7 @@ function SortableModuleCard({
 
   const [editMode, setEditMode] = useState<'geral' | 'copiloto' | null>(null);
   const [previewCopilot, setPreviewCopilot] = useState(false);
+  const [modCoverGenOpen, setModCoverGenOpen] = useState(false);
   const [title, setTitle] = useState(module.title);
   const [description, setDescription] = useState(module.description || '');
   const [copilot, setCopilot] = useState(module.copilot);
@@ -540,6 +542,18 @@ function SortableModuleCard({
           </div>
 
           <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[var(--muted)]">
+                Capa da Sessão / Módulo
+              </span>
+              <button
+                type="button"
+                onClick={() => setModCoverGenOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+              >
+                <Sparkles className="h-3 w-3" /> Gerar com IA
+              </button>
+            </div>
             <DropzoneField
               label="Capa da Sessão / Módulo (16:9, opcional)"
               hint="Exibida na grade da aba Sessões quando o curso tem 2+ sessões"
@@ -583,6 +597,19 @@ function SortableModuleCard({
         moduleId={module.id}
         videoUrl={module.copilot_video_url}
         onClose={() => setPreviewCopilot(false)}
+      />
+
+      <CoverGeneratorModal
+        open={modCoverGenOpen}
+        title={title || module.title}
+        description={description}
+        kind="module"
+        orientation="landscape"
+        onClose={() => setModCoverGenOpen(false)}
+        onApplyFile={(file) => {
+          setCoverFiles([file]);
+          setRemoveCover(false);
+        }}
       />
 
       {/* Inner Module Builder Bar */}
@@ -867,6 +894,7 @@ export function CourseWorkspace({
     title: string;
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [batchCoversOpen, setBatchCoversOpen] = useState(false);
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
 
@@ -1141,6 +1169,15 @@ export function CourseWorkspace({
 
             <button
               type="button"
+              onClick={() => setBatchCoversOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+            >
+              <Sparkles className="h-4 w-4" />
+              Capas com IA
+            </button>
+
+            <button
+              type="button"
               onClick={onEditCourse}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)]"
             >
@@ -1358,6 +1395,18 @@ export function CourseWorkspace({
         busy={deleting}
         onConfirm={() => void handleConfirmDelete()}
         onCancel={() => setConfirmTarget(null)}
+      />
+
+      <BatchCoverModal
+        open={batchCoversOpen}
+        scope="course"
+        targetId={courseId}
+        targetTitle={detail.course.title}
+        onClose={() => setBatchCoversOpen(false)}
+        onFinished={() => {
+          void loadCourse();
+          onCatalogChanged();
+        }}
       />
     </div>
   );

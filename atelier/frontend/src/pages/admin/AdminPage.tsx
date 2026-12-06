@@ -34,6 +34,7 @@ import {
 import { useSearchParams } from 'react-router-dom';
 import { ApiError, apiFetch, uploadWithProgress } from '../../api/client';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
+import { BatchCoverModal, CoverGeneratorModal } from '../../components/CoverGeneratorModal';
 import { DropzoneField } from '../../components/DropzoneField';
 import { useAuth } from '../../context/AuthContext';
 import type {
@@ -255,6 +256,12 @@ export function AdminPage() {
   const [editTrailIcon, setEditTrailIcon] = useState('');
   const [editTrailCover, setEditTrailCover] = useState<File[]>([]);
   const [removeTrailCover, setRemoveTrailCover] = useState(false);
+  const [trailGenOpen, setTrailGenOpen] = useState(false);
+  const [batchCoverScope, setBatchCoverScope] = useState<{
+    scope: 'formation' | 'trail';
+    id: number;
+    title: string;
+  } | null>(null);
 
   // Trail sections
   const [newSectionTitle, setNewSectionTitle] = useState('');
@@ -735,7 +742,21 @@ export function AdminPage() {
                       </p>
                     </div>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchCoverScope({
+                          scope: 'formation',
+                          id: activeFormation.id,
+                          title: activeFormation.title,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Gerar Capas em Cadeia
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -890,6 +911,20 @@ export function AdminPage() {
                     >
                       <FolderUp className="h-4 w-4 text-[var(--accent)]" />
                       Importar Pasta do PC
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchCoverScope({
+                          scope: 'trail',
+                          id: activeTrail.id,
+                          title: activeTrail.title,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Capas em Cadeia
                     </button>
                     <button
                       type="button"
@@ -1105,8 +1140,21 @@ export function AdminPage() {
                 className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)]"
               />
             </label>
-            <DropzoneField
-              label="Capa da trilha (1080 × 607 px)"
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+                  Capa da Trilha
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTrailGenOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                >
+                  <Sparkles className="h-3 w-3" /> Gerar com IA
+                </button>
+              </div>
+              <DropzoneField
+                label="Capa da trilha (1080 × 607 px)"
               accept="image/jpeg,image/png,image/webp"
               files={editTrailCover}
               onFilesChange={(f) => {
@@ -1119,11 +1167,12 @@ export function AdminPage() {
                 <input
                   type="checkbox"
                   checked={removeTrailCover}
-                  onChange={(e) => setRemoveTrailCover(e.target.checked)}
-                />
-                Remover capa atual
-              </label>
+                onChange={(e) => setRemoveTrailCover(e.target.checked)}
+              />
+              Remover capa atual
+            </label>
             )}
+            </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -1195,6 +1244,33 @@ export function AdminPage() {
         onConfirm={() => void handleConfirmedDelete()}
         onCancel={() => setConfirmDelete(null)}
       />
+
+      <CoverGeneratorModal
+        open={trailGenOpen && editingTrail !== null}
+        title={editTrailTitle || editingTrail?.title || 'Trilha'}
+        description={editTrailDescription}
+        kind="trail"
+        orientation="landscape"
+        onClose={() => setTrailGenOpen(false)}
+        onApplyFile={(file) => {
+          setEditTrailCover([file]);
+          setRemoveTrailCover(false);
+        }}
+      />
+
+      {batchCoverScope && (
+        <BatchCoverModal
+          open
+          scope={batchCoverScope.scope}
+          targetId={batchCoverScope.id}
+          targetTitle={batchCoverScope.title}
+          onClose={() => setBatchCoverScope(null)}
+          onFinished={() => {
+            void loadCatalog();
+            window.dispatchEvent(new Event('atelie:formations-changed'));
+          }}
+        />
+      )}
     </div>
   );
 }

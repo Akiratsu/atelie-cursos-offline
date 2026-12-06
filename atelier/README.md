@@ -56,6 +56,14 @@ set "ATELIER_OPEN_BROWSER=0"
 * **Menu Lateral (`☰`), Dropdown `Links` e Biblioteca `/ebooks`:** Configuráveis na aba **`Links & E-books`** do Admin para adicionar links externos/internos ao menu e enviar PDFs/materiais para leitura offline em modal ou download.
 * **Temas Dark & Busca:** 6 paletas escuras + modo claro em `/configuracoes` e busca global rápida via **`Ctrl+K`**.
 
+### Gerador de Capas com IA (Individual & em Cadeia)
+* **Provedores Plugáveis (em Admin → Sistema & IA):**
+  * **Gratuito / Sem chave:** **`Pollinations.ai`** (`flux`) e **`Gerador Offline (Pillow)`** (100% local, sem internet ou créditos).
+  * **BYOK (Traga sua chave / créditos):** **Google Gemini** (`gemini-nano-banana-2.1` via Interactions API), **Hugging Face Inference** (`FLUX.1-schnell`), **OpenAI Images** (`gpt-image-1` / `dall-e-3`) e **API Compatível / SD WebUI** (Automatic1111, Forge, OpenRouter).
+* **Geração Individual com Pré-visualização:** nos editores de **Formação** (desktop/mobile), **Trilha**, **Curso** (vertical e horizontal) e **Sessão/Módulo**, o botão **`Gerar com IA`** permite escolher estilo (`SaaS Dark`, `Editorial Minimal`, `Cyber AI`, `Criativo Vibrante`), ajustar ou regenerar o prompt e aplicar a capa já convertida em `.webp`.
+* **Geração em Cadeia:** botões **`Gerar Capas em Cadeia`** e **`Capas com IA`** no topo da Formação, Trilha ou Curso geram em fila todas as capas faltantes (com opção de incluir ou não módulos/sessões, pular capas existentes e interromper a fila após o item atual).
+* **Segurança:** a chave `image_api_key` fica armazenada apenas no SQLite local, é mascarada nas respostas da API REST e removida automaticamente nos backups portáteis (`.zip`).
+
 ---
 
 ## 3. Copiloto IA + Servidor MCP Local
@@ -100,7 +108,7 @@ $env:ATELIER_DATA = "D:\AtelieRestaurado"
 .\Iniciar.cmd
 ```
 
-O backup empacota o `biblioteca.sqlite`, capas de formações/trilhas/cursos/módulos, vídeos (inclusive importados de pastas externas), anexos, vídeos de copiloto e e-books (`platform_resources`), removendo tokens MCP ativos por segurança.
+O backup empacota o `biblioteca.sqlite`, capas de formações/trilhas/cursos/módulos, vídeos (inclusive importados de pastas externas), anexos, vídeos de copiloto e e-books (`platform_resources`), removendo tokens MCP ativos e chaves `image_api_key` por segurança.
 
 ### Gerenciar ou Recuperar Conta Root no Terminal
 Execute `Gerenciar-Admin.bat` (ou `.venv\Scripts\python.exe admin_local.py --dados .\dados`) para listar contas, redefinir senha (invalidando sessões e tokens antigos), criar novo administrador ou renomear login.
@@ -120,6 +128,7 @@ atelier/
 ├── knowledge.py        # Motor de busca textual e indexação em transcrições, prompts e anexos
 ├── media_jobs.py       # Inspeção de vídeo (PyAV), transcrição faster-whisper e OCR Tesseract
 ├── uploads.py          # Staging transacional, decodificação de legendas e tratamento Pillow (WEBP)
+├── cover_generator.py  # Gerador de capas com IA (Pillow offline, Pollinations, Gemini, HF, OpenAI, Compatível)
 ├── mcp_server.py       # Servidor MCP stdio (FastMCP) para Claude Code / Codex / Cursor
 ├── backup.py           # CLI de exportação e restauração de acervo em ZIP
 ├── local_server.py     # Lock de instância única + descoberta automática de porta loopback
@@ -154,7 +163,7 @@ atelier/
 ### Endpoints Principais da API REST (`/api`)
 * **Sessão & Auth:** `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logout` (mutações exigem header `X-CSRF-Token`).
 * **Aluno:** `GET /api/student/formations`, `GET /api/student/library`, `GET /api/student/courses/<id>`, `GET /api/student/lessons/<id>`, `POST /api/student/lessons/<id>/study` (`position`, `notes`, `tasks`, `question`, `resolve`, `favorite`, `like`, `dislike`, `done`, `next`, `undone`), `GET /api/student/search`, `GET /api/student/platform-resources`, `GET /api/student/progress`, `GET|POST /api/student/agenda`, `GET|POST /api/student/profile`, `POST /api/student/assistant`.
-* **Admin (`role=root`):** CRUD de `/api/admin/formations`, `/api/admin/trails`, `/api/admin/trail-sections`, `/api/admin/courses`, `/api/admin/modules`, `/api/admin/modules/<id>/topics`, `/api/admin/modules/<id>/rename-topic`, `/api/admin/lessons`, `/api/admin/lessons/<id>/topic`, `/api/admin/courses/<id>/upload-queue` (envio idempotente por UUID), `/api/admin/platform-resources`, `/api/admin/settings`, `/api/admin/users`, `/api/admin/admins`, `/api/admin/enrollments`, `/api/admin/system-status`.
+* **Admin (`role=root`):** CRUD de `/api/admin/formations`, `/api/admin/trails`, `/api/admin/trail-sections`, `/api/admin/courses`, `/api/admin/modules`, `/api/admin/modules/<id>/topics`, `/api/admin/modules/<id>/rename-topic`, `/api/admin/lessons`, `/api/admin/lessons/<id>/topic`, `/api/admin/courses/<id>/upload-queue` (envio idempotente por UUID), `/api/admin/platform-resources`, `/api/admin/settings`, `/api/admin/covers/preview`, `/api/admin/covers/generate-target`, `/api/admin/covers/plan`, `/api/admin/users`, `/api/admin/admins`, `/api/admin/enrollments`, `/api/admin/system-status`.
 * **Mídia & Arquivos:** `/arquivo/<kind>/<id>` (com suporte a HTTP Range `206` em vídeos), `/aula/<id>/legendas.vtt` (SRT/VTT → WebVTT) e `/aula/<id>/transcricao.txt`.
 
 ### Workflow de Desenvolvimento Frontend & Testes

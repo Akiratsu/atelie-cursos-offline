@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Sparkles, X } from 'lucide-react';
 import { ApiError, uploadWithProgress } from '../../api/client';
+import { CoverGeneratorModal } from '../../components/CoverGeneratorModal';
 import { DropzoneField } from '../../components/DropzoneField';
 import { useAuth } from '../../context/AuthContext';
 import type { Formation } from '../../types';
@@ -24,6 +25,7 @@ export function FormationModal({ open, formation, onClose, onSaved }: FormationM
   const [removeMobile, setRemoveMobile] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [genTarget, setGenTarget] = useState<'desktop' | 'mobile' | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -147,6 +149,16 @@ export function FormationModal({ open, formation, onClose, onSaved }: FormationM
 
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--muted)]">Capa Desktop</span>
+                <button
+                  type="button"
+                  onClick={() => setGenTarget('desktop')}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                >
+                  <Sparkles className="h-3 w-3" /> Gerar com IA
+                </button>
+              </div>
               <DropzoneField
                 label="Capa Desktop (1080 × 607 px)"
                 hint="JPEG, PNG ou WebP"
@@ -177,6 +189,16 @@ export function FormationModal({ open, formation, onClose, onSaved }: FormationM
             </div>
 
             <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--muted)]">Capa Celular</span>
+                <button
+                  type="button"
+                  onClick={() => setGenTarget('mobile')}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                >
+                  <Sparkles className="h-3 w-3" /> Gerar com IA
+                </button>
+              </div>
               <DropzoneField
                 label="Capa Celular (607 × 1080 px, opcional)"
                 hint="Recorte automático se omitida"
@@ -230,6 +252,24 @@ export function FormationModal({ open, formation, onClose, onSaved }: FormationM
           </div>
         </form>
       </div>
+
+      <CoverGeneratorModal
+        open={genTarget !== null}
+        title={title || 'Nova Formação'}
+        description={description}
+        kind="formation"
+        orientation={genTarget === 'mobile' ? 'portrait' : 'landscape'}
+        onClose={() => setGenTarget(null)}
+        onApplyFile={(file) => {
+          if (genTarget === 'mobile') {
+            setMobileFiles([file]);
+            setRemoveMobile(false);
+          } else {
+            setCoverFiles([file]);
+            setRemoveCover(false);
+          }
+        }}
+      />
     </div>
   );
 }

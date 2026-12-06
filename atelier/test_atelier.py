@@ -157,6 +157,7 @@ class OfflineFlow(unittest.TestCase):
                 headers=headers,
             )
             self.assertEqual(m2_res.status_code, 201)
+            m2_id = m2_res.get_json()["id"]
             c_view2 = client.get(f"/api/student/courses/{cid}").get_json()
             self.assertTrue(c_view2["course"]["should_show_modules"])
             self.assertEqual(len(c_view2["modules"]), 2)
@@ -419,6 +420,72 @@ class OfflineFlow(unittest.TestCase):
 
             asyncio.run(verify_connector())
 
+            # 5b. AI Cover Generator (settings masking, preview, plan, generate-target)
+            img_cfg = client.patch(
+                "/api/admin/settings",
+                json={
+                    "image_provider": "local_pillow",
+                    "image_style": "cyber_ai",
+                    "image_api_key": "secret-demo-key",
+                },
+                headers=headers,
+            )
+            self.assertEqual(img_cfg.status_code, 200)
+            cfg_res = client.get("/api/admin/settings", headers=headers)
+            self.assertEqual(cfg_res.status_code, 200)
+            cfg_json = cfg_res.get_json()["image_settings"]
+            self.assertEqual(cfg_json["image_provider"], "local_pillow")
+            self.assertEqual(cfg_json["image_style"], "cyber_ai")
+            self.assertTrue(cfg_json["image_api_key_set"])
+            self.assertNotIn("secret-demo-key", cfg_res.get_data(as_text=True))
+
+            prev_res = client.post(
+                "/api/admin/covers/preview",
+                json={
+                    "title": "Curso IA",
+                    "kind": "course",
+                    "orientation": "portrait",
+                    "provider": "local_pillow",
+                },
+                headers=headers,
+            )
+            self.assertEqual(prev_res.status_code, 200)
+            self.assertTrue(prev_res.get_json()["data_url"].startswith("data:image/webp;base64,"))
+
+            plan_miss = client.get(
+                f"/api/admin/covers/plan?scope=course&id={cid}&only_missing=1",
+                headers=headers,
+            )
+            self.assertEqual(plan_miss.status_code, 200)
+            miss_mods = [it["target_id"] for it in plan_miss.get_json()["items"] if it["kind"] == "module"]
+            self.assertIn(m2_id, miss_mods)
+            self.assertNotIn(m1_id, miss_mods)
+
+            plan_all = client.get(
+                f"/api/admin/covers/plan?scope=course&id={cid}&only_missing=0",
+                headers=headers,
+            )
+            all_mods = [it["target_id"] for it in plan_all.get_json()["items"] if it["kind"] == "module"]
+            self.assertIn(m1_id, all_mods)
+            self.assertIn(m2_id, all_mods)
+
+            gen_mod = client.post(
+                "/api/admin/covers/generate-target",
+                json={
+                    "kind": "module",
+                    "target_id": m2_id,
+                    "field": "cover",
+                    "provider": "local_pillow",
+                },
+                headers=headers,
+            )
+            self.assertEqual(gen_mod.status_code, 200)
+            with client.get(f"/arquivo/modulo-capa/{m2_id}") as gen_img_resp:
+                self.assertEqual(gen_img_resp.status_code, 200)
+                self.assertEqual(gen_img_resp.content_type, "image/webp")
+                with Image.open(io.BytesIO(gen_img_resp.data)) as parsed_img:
+                    self.assertEqual(parsed_img.size, (1080, 607))
+
             # 6. Backup & Restore
             archive = root / "backup.zip"
             backup(data, archive)
@@ -430,6 +497,10 @@ class OfflineFlow(unittest.TestCase):
                 )
                 self.assertEqual(restored_video.read_bytes(), video_bytes)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0], 0)
+                self.assertEqual(
+                    db.execute("SELECT COUNT(*) FROM platform_settings WHERE key='image_api_key'").fetchone()[0],
+                    0,
+                )
 
             # 7. Root self-account update & idempotent upload queue
             upd_root = client.patch(
