@@ -182,7 +182,7 @@ export function CourseModal({
               >
                 {activeTrails.map((t) => (
                   <option key={t.id} value={t.id}>
-                    {t.formation_title} / {t.title}
+                    {t.kind === 'trilha' ? `🧭 Trilha Guiada: ${t.title}` : `${t.formation_title} / ${t.title}`}
                   </option>
                 ))}
               </select>

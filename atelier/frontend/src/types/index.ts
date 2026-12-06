@@ -26,10 +26,18 @@ export interface SessionInfo {
   preferences?: PlatformPreferences;
 }
 
+export interface PortalCategory {
+  id: number;
+  slug: string;
+  label: string;
+  position: number;
+  is_system: boolean;
+}
+
 export interface Formation {
   id: number;
   title: string;
-  category: 'formacao' | 'especializacao' | 'trilha';
+  category: string;
   description: string;
   cover_alt: string;
   archived: boolean;
@@ -43,6 +51,9 @@ export interface Trail {
   id: number;
   formation: number;
   formation_title: string;
+  formation_ids?: number[];
+  kind?: 'catalog' | 'trilha';
+  lock_progression?: boolean;
   title: string;
   description?: string;
   icon?: string;
@@ -51,6 +62,24 @@ export interface Trail {
   has_cover: boolean;
   cover_url: string | null;
   topics?: string[];
+}
+
+export interface TrailCourseLink {
+  trail_id: number;
+  course_id: number;
+  section_id: number | null;
+  position: number;
+}
+
+export interface GuidedTrailSummary {
+  id: number;
+  title: string;
+  description?: string;
+  icon?: string;
+  cover_url: string | null;
+  formation_ids?: number[];
+  steps?: number;
+  completed_steps?: number;
 }
 
 export interface TrailSection {
@@ -194,9 +223,11 @@ export interface CourseDetailResponse {
 }
 
 export interface AdminCatalogResponse {
+  categories?: PortalCategory[];
   formations: Formation[];
   trails: Trail[];
   trail_sections: TrailSection[];
+  trail_courses?: TrailCourseLink[];
   courses: CourseSummary[];
 }
 
@@ -233,6 +264,7 @@ export interface ScannedFolderItem {
 }
 
 export interface StudentLibraryResponse {
+  categories?: PortalCategory[];
   formations: Array<{
     id: number;
     title: string;
@@ -247,7 +279,11 @@ export interface StudentLibraryResponse {
     icon?: string;
     cover_url?: string | null;
     formation: number;
+    linked_formations?: Array<{ id: number; title: string }>;
+    kind?: string;
+    lock_progression?: boolean;
     position: number;
+    sections?: TrailSection[];
   } | null;
   trails: Array<{
     id: number;
@@ -271,6 +307,7 @@ export interface StudentLibraryResponse {
     modules: number;
     duration: number;
     done: number;
+    locked?: boolean;
     direct: boolean;
     display_mode?: 'auto' | 'direct' | 'modules';
     should_show_modules?: boolean;

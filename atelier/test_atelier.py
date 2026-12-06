@@ -623,6 +623,131 @@ class OfflineFlow(unittest.TestCase):
             int_admin = client.get(f"/api/admin/courses/{int_cid}", headers=headers).get_json()
             self.assertEqual(int_admin["modules"][0]["topics"], ["01 Intro", "02 Avancado / 03 Topico"])
 
+            # 9. Custom portal_categories, N:N Guided Trilhas (kind='trilha'), trail_courses & sequential locks
+            cat_res = client.post(
+                "/api/admin/categories",
+                json={"label": "Masterclasses IA"},
+                headers=headers,
+            )
+            self.assertEqual(cat_res.status_code, 201)
+            cat_id = cat_res.get_json()["id"]
+            self.assertEqual(cat_res.get_json()["slug"], "masterclasses_ia")
+            cats = client.get("/api/admin/categories", headers=headers).get_json()["items"]
+            sys_cat = next(c for c in cats if c["is_system"])
+            self.assertEqual(client.delete(f"/api/admin/categories/{sys_cat['id']}", headers=headers).status_code, 400)
+
+            mc_form = client.post(
+                "/api/admin/formations",
+                json={"title": "Masterclasses Semanais", "category": "masterclasses_ia"},
+                headers=headers,
+            )
+            self.assertEqual(mc_form.status_code, 201)
+            mc_fid = mc_form.get_json()["id"]
+
+            vibe_form = client.post(
+                "/api/admin/formations",
+                json={"title": "Formação Vibe Coding", "category": "formacao"},
+                headers=headers,
+            )
+            self.assertEqual(vibe_form.status_code, 201)
+            vibe_fid = vibe_form.get_json()["id"]
+
+            gt_res = client.post(
+                "/api/admin/trails",
+                json={
+                    "title": "Quero criar meu SaaS / Micro-SaaS",
+                    "description": "Caminho guiado do zero ao deploy",
+                    "icon": "🚀",
+                    "kind": "trilha",
+                    "lock_progression": True,
+                    "formation_ids": [fid, vibe_fid],
+                },
+                headers=headers,
+            )
+            self.assertEqual(gt_res.status_code, 201)
+            gt_id = gt_res.get_json()["id"]
+
+            sec1_res = client.post(
+                "/api/admin/trail-sections",
+                json={"trail_id": gt_id, "title": "Comece por aqui"},
+                headers=headers,
+            )
+            self.assertEqual(sec1_res.status_code, 201)
+            sec1_id = sec1_res.get_json()["id"]
+
+            sec2_res = client.post(
+                "/api/admin/trail-sections",
+                json={"trail_id": gt_id, "title": "Agentes Conversacionais em 5min"},
+                headers=headers,
+            )
+            self.assertEqual(sec2_res.status_code, 201)
+            sec2_id = sec2_res.get_json()["id"]
+
+            # Link existing course `cid` as Step 1 and create dedicated Step 2 inside Guided Trilha
+            link_res = client.post(
+                f"/api/admin/trails/{gt_id}/courses",
+                json={"action": "add", "course_id": cid, "section_id": sec1_id},
+                headers=headers,
+            )
+            self.assertEqual(link_res.status_code, 201)
+
+            step2_res = client.post(
+                "/api/admin/courses",
+                json={"title": "Agente de Suporte", "trail_id": gt_id, "trail_section_id": sec2_id},
+                headers=headers,
+            )
+            self.assertEqual(step2_res.status_code, 201)
+            step2_cid = step2_res.get_json()["id"]
+
+            # Student formations portal lists categories & shared Guided Trilha
+            st_forms = client.get("/api/student/formations").get_json()
+            self.assertTrue(any(c["slug"] == "masterclasses_ia" for c in st_forms["categories"]))
+            gt_summary = next(t for t in st_forms["guided_trails"] if t["id"] == gt_id)
+            self.assertEqual(gt_summary["formation_ids"], [fid, vibe_fid])
+            self.assertEqual(gt_summary["steps"], 2)
+
+            # Structural separation check: Formation home lists Guided Trilha ONLY under `trails`, NOT its dedicated course inside `courses`
+            lib_f1 = client.get(f"/api/student/library?formation_id={fid}").get_json()
+            self.assertEqual([t["id"] for t in lib_f1["trails"]], [gt_id])
+            self.assertIn(cid, [c["id"] for c in lib_f1["courses"]])
+            self.assertNotIn(step2_cid, [c["id"] for c in lib_f1["courses"]])
+
+            lib_vibe = client.get(f"/api/student/library?formation_id={vibe_fid}").get_json()
+            self.assertEqual([t["id"] for t in lib_vibe["trails"]], [gt_id])
+
+            # Sequential lock check on /trilha/:id
+            gt_lib = client.get(f"/api/student/library?trail_id={gt_id}").get_json()
+            self.assertEqual([c["id"] for c in gt_lib["courses"]], [cid, step2_cid])
+            self.assertEqual(gt_lib["trail_page"]["linked_formations"][0]["id"], fid)
+            self.assertFalse(gt_lib["courses"][0]["locked"])
+            self.assertTrue(gt_lib["courses"][1]["locked"])
+
+            # Mark all lessons of step 1 (`cid`) done -> step 2 unlocks
+            cid_detail = client.get(f"/api/student/courses/{cid}").get_json()
+            for lesson in cid_detail["lessons"]:
+                done_res = client.post(
+                    f"/api/student/lessons/{lesson['id']}/study",
+                    json={"action": "done"},
+                    headers=headers,
+                )
+                self.assertEqual(done_res.status_code, 200)
+            gt_lib_unlocked = client.get(f"/api/student/library?trail_id={gt_id}").get_json()
+            self.assertFalse(gt_lib_unlocked["courses"][1]["locked"])
+
+            # Unlink cid before deleting custom items; delete custom category resets mc_form to 'formacao'
+            self.assertEqual(
+                client.post(
+                    f"/api/admin/trails/{gt_id}/courses",
+                    json={"action": "remove", "course_id": cid},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(client.delete(f"/api/admin/categories/{cat_id}", headers=headers).status_code, 200)
+            self.assertEqual(client.delete(f"/api/admin/trails/{gt_id}", headers=headers).status_code, 200)
+            self.assertEqual(client.delete(f"/api/admin/formations/{mc_fid}", headers=headers).status_code, 200)
+            self.assertEqual(client.delete(f"/api/admin/formations/{vibe_fid}", headers=headers).status_code, 200)
+
             # Clean delete cascade & FK check
             self.assertEqual(client.delete(f"/api/admin/courses/{int_cid}", headers=headers).status_code, 200)
             self.assertEqual(client.delete(f"/api/admin/courses/{bulk_cid}", headers=headers).status_code, 200)

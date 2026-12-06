@@ -17,8 +17,11 @@ def migrate_catalog(db):
         db.execute("BEGIN IMMEDIATE")
         for statement in (
             "CREATE TABLE IF NOT EXISTS formations(id INTEGER PRIMARY KEY, title TEXT UNIQUE NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS portal_categories(id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, label TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0, is_system INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS trails(id INTEGER PRIMARY KEY, formation INTEGER NOT NULL REFERENCES formations, title TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS formation_trails(formation_id INTEGER NOT NULL REFERENCES formations, trail_id INTEGER NOT NULL REFERENCES trails, position INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(formation_id, trail_id))",
             "CREATE TABLE IF NOT EXISTS trail_sections(id INTEGER PRIMARY KEY, trail_id INTEGER NOT NULL REFERENCES trails, title TEXT NOT NULL, position INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS trail_courses(trail_id INTEGER NOT NULL REFERENCES trails, course_id INTEGER NOT NULL REFERENCES courses, section_id INTEGER REFERENCES trail_sections, position INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(trail_id, course_id))",
             "CREATE TABLE IF NOT EXISTS lesson_uploads(course INTEGER NOT NULL REFERENCES courses, token TEXT NOT NULL, lesson INTEGER NOT NULL REFERENCES lessons, PRIMARY KEY(course,token))",
             "CREATE TABLE IF NOT EXISTS modules(id INTEGER PRIMARY KEY, course INTEGER NOT NULL REFERENCES courses, title TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0, UNIQUE(course,title))",
             "CREATE TABLE IF NOT EXISTS enrollments(user INTEGER REFERENCES users, course INTEGER REFERENCES courses, PRIMARY KEY(user,course))",
@@ -39,6 +42,8 @@ def migrate_catalog(db):
                 "cover": "TEXT NOT NULL DEFAULT ''",
                 "description": "TEXT NOT NULL DEFAULT ''",
                 "icon": "TEXT NOT NULL DEFAULT ''",
+                "kind": "TEXT NOT NULL DEFAULT 'catalog'",
+                "lock_progression": "INTEGER NOT NULL DEFAULT 1",
             },
             "users": {"active": "INTEGER NOT NULL DEFAULT 1", "auth_epoch": "INTEGER NOT NULL DEFAULT 0"},
             "modules": {
@@ -82,6 +87,24 @@ def migrate_catalog(db):
             db.execute("ALTER TABLE trails_new RENAME TO trails")
         db.execute("INSERT OR IGNORE INTO formations(title) VALUES('Minha biblioteca')")
         formation = db.execute("SELECT id FROM formations WHERE title='Minha biblioteca'").fetchone()[0]
+        for slug, label, pos in (
+            ("formacao", "Formações", 1),
+            ("especializacao", "Especializações", 2),
+            ("trilha", "Trilhas", 3),
+        ):
+            db.execute(
+                "INSERT OR IGNORE INTO portal_categories(slug, label, position, is_system) VALUES(?, ?, ?, 1)",
+                (slug, label, pos),
+            )
+        db.execute(
+            """INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position)
+               SELECT formation, id, position FROM trails"""
+        )
+        db.execute(
+            """INSERT OR IGNORE INTO trail_courses(trail_id, course_id, section_id, position)
+               SELECT trail_id, id, trail_section_id, position FROM courses
+               WHERE trail_id IN (SELECT id FROM trails WHERE kind='trilha')"""
+        )
         # Existing installations granted all students access to the old catalog.
         db.execute("""INSERT OR IGNORE INTO enrollments SELECT u.id,c.id FROM users u CROSS JOIN courses c
                       WHERE u.role='aluno' AND c.trail_id IS NULL""")

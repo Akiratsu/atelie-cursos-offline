@@ -251,6 +251,7 @@ def delete_course_records(connection, course_id):
             candidates.extend([mod["cover"], mod["copilot_video"]])
     for table in ("modules", "enrollments", "lesson_uploads", "connection_courses"):
         connection.execute(f"DELETE FROM {table} WHERE course=?", (course_id,))
+    connection.execute("DELETE FROM trail_courses WHERE course_id=?", (course_id,))
     connection.execute("DELETE FROM courses WHERE id=?", (course_id,))
     return candidates
 
@@ -262,6 +263,8 @@ def delete_trail_records(connection, trail_id):
     candidates = [trail["cover"]]
     for (course_id,) in connection.execute("SELECT id FROM courses WHERE trail_id=?", (trail_id,)).fetchall():
         candidates.extend(delete_course_records(connection, course_id))
+    connection.execute("DELETE FROM trail_courses WHERE trail_id=?", (trail_id,))
+    connection.execute("DELETE FROM formation_trails WHERE trail_id=?", (trail_id,))
     connection.execute("DELETE FROM trail_sections WHERE trail_id=?", (trail_id,))
     connection.execute("DELETE FROM trails WHERE id=?", (trail_id,))
     return candidates

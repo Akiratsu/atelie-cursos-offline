@@ -5,6 +5,7 @@ import {
   ChevronRight,
   FolderTree,
   Layers,
+  MapPin,
   Plus,
   Search,
   Sparkles,
@@ -21,6 +22,7 @@ interface CatalogSidebarProps {
   onSelectTrail: (id: number) => void;
   onSelectCourse: (id: number) => void;
   onNewFormation: () => void;
+  onNewGuidedTrail?: () => void;
 }
 
 export function CatalogSidebar({
@@ -33,11 +35,22 @@ export function CatalogSidebar({
   onSelectTrail,
   onSelectCourse,
   onNewFormation,
+  onNewGuidedTrail,
 }: CatalogSidebarProps) {
   const [search, setSearch] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
   const activeFormations = catalog.formations.filter((f) => !f.archived);
+  const guidedTrails = catalog.trails.filter((t) => t.kind === 'trilha' && !t.archived);
+  const trailCoursesMap = new Map<number, number[]>();
+  for (const link of catalog.trail_courses || []) {
+    const arr = trailCoursesMap.get(link.trail_id) || [];
+    arr.push(link.course_id);
+    trailCoursesMap.set(link.trail_id, arr);
+  }
+  const categoryLabelMap = new Map(
+    (catalog.categories || []).map((c) => [c.slug, c.label]),
+  );
   const term = search.trim().toLowerCase();
 
   const toggle = (key: string) => {
@@ -87,11 +100,13 @@ export function CatalogSidebar({
         )}
 
         {activeFormations.map((formation) => {
-          const trails = catalog.trails.filter((t) => t.formation === formation.id);
+          const catalogGroups = catalog.trails.filter(
+            (t) => t.formation === formation.id && t.kind !== 'trilha',
+          );
           const fOpen = term ? true : !collapsed[`f-${formation.id}`];
           const fMatch = !term || formation.title.toLowerCase().includes(term);
 
-          const matchingTrails = trails.filter((trail) => {
+          const matchingTrails = catalogGroups.filter((trail) => {
             if (!term || fMatch) return true;
             if (trail.title.toLowerCase().includes(term)) return true;
             return catalog.courses.some(
@@ -100,6 +115,13 @@ export function CatalogSidebar({
           });
 
           if (term && !fMatch && matchingTrails.length === 0) return null;
+          const catShort =
+            categoryLabelMap.get(formation.category)?.slice(0, 6) ||
+            (formation.category === 'especializacao'
+              ? 'Espec.'
+              : formation.category === 'trilha'
+                ? 'Trilha'
+                : 'Form.');
 
           return (
             <div key={formation.id} className="space-y-0.5">
@@ -127,11 +149,7 @@ export function CatalogSidebar({
                   <span className="truncate">{formation.title}</span>
                 </button>
                 <span className="shrink-0 rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[9px] font-bold text-[var(--muted)] uppercase">
-                  {formation.category === 'especializacao'
-                    ? 'Espec.'
-                    : formation.category === 'trilha'
-                      ? 'Trilha'
-                      : 'Form.'}
+                  {catShort}
                 </span>
               </div>
 
@@ -213,6 +231,61 @@ export function CatalogSidebar({
             </div>
           );
         })}
+        {/* Separate Section: Guided Trilhas (N:N across Formações) */}
+        <div className="mt-3 border-t border-[var(--line)] pt-3">
+          <div className="mb-1.5 flex items-center justify-between px-1">
+            <span className="inline-flex items-center gap-1.5 text-[10px] font-bold tracking-wider text-[var(--muted)] uppercase">
+              <MapPin className="h-3 w-3 text-[var(--accent)]" />
+              Trilhas Guiadas
+            </span>
+            {onNewGuidedTrail && (
+              <button
+                type="button"
+                onClick={onNewGuidedTrail}
+                className="inline-flex items-center gap-0.5 rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+              >
+                <Plus className="h-2.5 w-2.5" />
+                Trilha
+              </button>
+            )}
+          </div>
+
+          {guidedTrails.length === 0 ? (
+            <p className="px-2 py-2 text-[11px] text-[var(--muted)]">
+              Nenhuma trilha guiada ainda.
+            </p>
+          ) : (
+            <div className="space-y-0.5">
+              {guidedTrails
+                .filter((t) => !term || t.title.toLowerCase().includes(term))
+                .map((trail) => {
+                  const linkedCount =
+                    trailCoursesMap.get(trail.id)?.length ||
+                    catalog.courses.filter((c) => c.trail_id === trail.id).length;
+                  return (
+                    <button
+                      key={`guided-${trail.id}`}
+                      type="button"
+                      onClick={() => onSelectTrail(trail.id)}
+                      className={`flex w-full items-center justify-between gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-xs transition ${
+                        selectedTrailId === trail.id
+                          ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                          : 'text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 text-sm">{trail.icon || '🧭'}</span>
+                        <span className="truncate">{trail.title}</span>
+                      </span>
+                      <span className="shrink-0 text-[10px] text-[var(--muted)]">
+                        {linkedCount}
+                      </span>
+                    </button>
+                  );
+                })}
+            </div>
+          )}
+        </div>
       </div>
     </aside>
   );

@@ -39,10 +39,11 @@ set "ATELIER_OPEN_BROWSER=0"
 ## 2. Recursos da Plataforma (Aluno & Admin)
 
 ### Estrutura do Catálogo (4 Níveis + Dupla Camada)
-1. **Categorias no Topo (`TopNav` + `/formacoes`):**
-   - Suporte a **`Formações`**, **`Especializações`** e **`Trilhas`** no seletor do canto superior esquerdo (com miniatura e atalho `Ver todos os cursos`).
-2. **Trilhas Guiadas (`/trilha/:id`):**
-   - Cada trilha possui capa, ícone/emoji e descrição, barra **`Ver caminho`** (`X de Y etapas`), botão **`Ativar trilha` / `Trocar trilha`** e linha do tempo cronológica dos cursos.
+1. **Categorias Personalizadas no Topo (`TopNav` + `/formacoes` + `portal_categories`):**
+   - Além de **`Formações`**, **`Especializações`** e **`Trilhas`**, o **Admin Studio** permite criar e remover categorias personalizadas para o seletor do canto superior esquerdo e para `/formacoes`.
+2. **Trilhas Guiadas N:N (`/trilha/:id`):**
+   - Categoria independente (`kind='trilha'`) separada dos grupos internos de cursos das formações, podendo ser vinculada a **0, 1 ou várias formações** (`formation_trails`) e reutilizar **cursos existentes ou novos** (`trail_courses`).
+   - Possui banner hero, barra **`Ver caminho`** (`X de Y etapas`), botão **`Ativar trilha`**, linha do tempo vertical por seção com etapas circulares horizontais (**`▶ COMEÇAR`** / **`✓ CONCLUÍDO`** / **`🔒`** com bloqueio sequencial configurável).
 3. **Sessões vs. Abertura Direta (`/curso/:id`):**
    - **1 Sessão/Módulo** (no modo `auto`): abre **direto no player** com os Módulos Internos na barra lateral.
    - **2+ Sessões/Módulos** (no modo `auto`): abre a **aba Sessões** com os cards de cada sessão; clicar em qualquer card leva direto ao player daquela sessão isolada.
@@ -51,7 +52,7 @@ set "ATELIER_OPEN_BROWSER=0"
    - No **Admin Studio**, cada sessão permite criar seções internas vazias (ex: `Introdução`, `Entendendo o MCP`), reordenar (`↑`/`↓`), renomear, excluir seção (sem apagar aulas) e mover aulas pelo seletor rápido.
 
 ### Player LMS & Estudo (`/aula/:id`)
-* **Player `muxinc/media-chrome` ([`VideoPlayer.tsx`](frontend/src/components/VideoPlayer.tsx)):** Tela cheia (`Fullscreen` + duplo clique), Picture-in-Picture, salto ±10s, velocidade (`0.5×`–`2×`), volume e botão **`CC`** para legendas.
+* **Player `muxinc/media-chrome` ([`VideoPlayer.tsx`](frontend/src/components/VideoPlayer.tsx)):** Tela cheia (`Fullscreen` + duplo clique), Picture-in-Picture, salto ±10s, velocidade (`0.5×`–`2×`), volume, botão **`CC`** e menu **Estilo das Legendas (Estilo YouTube)** para mover verticalmente (`↑ Subir` / `↓ Descer`), escolher fonte, tamanho, cor e fundo.
 * **Desfazer Conclusão:** Aulas concluídas exibem **`Concluída · Desfazer`** para voltar `done = 0` e remover os 20 XP daquela aula até você rever e concluir novamente.
 * **Menu Lateral (`☰`), Dropdown `Links` e Biblioteca `/ebooks`:** Configuráveis na aba **`Links & E-books`** do Admin para adicionar links externos/internos ao menu e enviar PDFs/materiais para leitura offline em modal ou download.
 * **Temas Dark & Busca:** 6 paletas escuras + modo claro em `/configuracoes` e busca global rápida via **`Ctrl+K`**.
@@ -88,7 +89,7 @@ set "ATELIER_OPEN_BROWSER=0"
 
 ## 4. Legendas (`.srt`/`.vtt`), Transcrição (`TXT`/`SRT`/`VTT`) e IA Offline
 
-* **Legendas Nativas no Vídeo:** Ao enviar `.srt` ou `.vtt` em qualquer idioma (UTF-8, UTF-16 ou CP1252), o endpoint `/aula/<id>/legendas.vtt` normaliza e entrega WebVTT diretamente no `<track kind="subtitles">` do player com controle **`CC`**. Transcrições `.txt` puras (sem timestamps) ficam apenas para leitura, botão Copiar e consultas MCP/IA.
+* **Legendas Nativas + Estilo ao Vivo:** Ao enviar `.srt` ou `.vtt` em qualquer idioma (UTF-8, UTF-16 ou CP1252), o endpoint `/aula/<id>/legendas.vtt` normaliza e entrega WebVTT ao player com overlay estilizado sincronizado, permitindo redimensionar, trocar cores/fundo e subir/descer a legenda livremente na tela (`localStorage`). Transcrições `.txt` puras (sem timestamps) ficam apenas para leitura, botão Copiar e consultas MCP/IA.
 * **Preferência ao Copiar Transcrição:** Por padrão, o botão **`Copiar transcrição`** no topo da aula entrega **`TXT`** limpo (sem timestamps) para facilitar o uso em IAs, com seletor rápido **`TXT | SRT | VTT`** ao lado. Você pode alterar o padrão global e o comportamento automático de legendas em **Admin Studio → Sistema & IA**.
 * **Whisper Local (`faster-whisper`):** Baixe um modelo CTranslate2 (ex: `Systran/faster-whisper-tiny`) em `dados/modelos/whisper-tiny` ou aponte `ATELIER_WHISPER_MODEL`. Configure `ATELIER_SPEECH_LANG=pt` para forçar idioma.
 * **Tesseract OCR:** Detectado automaticamente em `C:\Program Files\Tesseract-OCR\tesseract.exe` (ou configure `ATELIER_TESSERACT` e `ATELIER_OCR_LANG`).

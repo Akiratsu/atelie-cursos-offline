@@ -2,12 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Bookmark,
+  Check,
   CheckCircle2,
   ChevronDown,
   Clock,
   FileText,
   Flame,
   History,
+  Lock,
   MapPin,
   Play,
   Search,
@@ -35,6 +37,7 @@ export function LibraryPage() {
   const [data, setData] = useState<StudentLibraryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTrailVersion, setActiveTrailVersion] = useState(0);
+  const [lockedHint, setLockedHint] = useState<string | null>(null);
 
   useEffect(() => {
     setSearchDraft(queryTerm);
@@ -255,7 +258,7 @@ export function LibraryPage() {
 
           {trailId && data.trail_page && (
             <Link
-              to={`/?formacao=${data.trail_page.formation}`}
+              to={`/?formacao=${data.trail_page.linked_formations?.[0]?.id || data.trail_page.formation}`}
               className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
             >
               ← Voltar à formação
@@ -407,17 +410,55 @@ export function LibraryPage() {
 
       {/* Guided Trail Roadmap View (/trilha/:id — ibe.IA clone) */}
       {!mode && !queryTerm && trailId && data.trail_page && (() => {
-        const storageKey = `atelie-active-trail-${data.trail_page.formation}`;
+        const primaryFormationId =
+          data.trail_page.linked_formations?.[0]?.id || data.trail_page.formation;
+        const storageKey = `atelie-active-trail-${primaryFormationId}`;
         const savedTrailId = Number(localStorage.getItem(storageKey)) || null;
         const isTrailActive = savedTrailId === data.trail_page.id;
         const totalSteps = data.courses.length;
         const doneSteps = data.courses.filter((c) => c.total > 0 && c.done >= c.total).length;
         const pct = totalSteps ? Math.round((doneSteps * 100) / totalSteps) : 0;
 
+        // Build ordered timeline sections using declared sections + any unsectioned courses
+        const declaredSections = data.trail_page.sections || [];
+        const timelineSections: Array<{
+          key: string;
+          title: string;
+          courses: StudentLibraryResponse['courses'];
+        }> = [];
+        const directCourses = data.courses.filter((c) => !c.trail_section_id);
+        if (directCourses.length > 0) {
+          timelineSections.push({
+            key: 'direct',
+            title: declaredSections.length > 0 ? 'Comece por aqui' : 'Etapas da Trilha',
+            courses: directCourses,
+          });
+        }
+        for (const sec of declaredSections) {
+          const secCourses = data.courses.filter((c) => c.trail_section_id === sec.id);
+          if (secCourses.length > 0) {
+            timelineSections.push({
+              key: `sec-${sec.id}`,
+              title: sec.title,
+              courses: secCourses,
+            });
+          }
+        }
+        // Fallback if some course references a section not in sections list
+        const coveredIds = new Set(timelineSections.flatMap((s) => s.courses.map((c) => c.id)));
+        const leftover = data.courses.filter((c) => !coveredIds.has(c.id));
+        if (leftover.length > 0) {
+          timelineSections.push({
+            key: 'extra',
+            title: 'Mais etapas',
+            courses: leftover,
+          });
+        }
+
         return (
           <div className="space-y-6">
             {/* Hero Cover Card */}
-            <div className="relative flex min-h-[210px] items-end overflow-hidden rounded-3xl border border-[var(--line)] bg-gradient-to-br from-[#2b265d] via-[#1c1942] to-[#0f0d24] p-6 text-white shadow-lg sm:p-8">
+            <div className="relative flex min-h-[190px] items-end overflow-hidden rounded-3xl border border-[var(--line)] bg-gradient-to-br from-[#2b265d] via-[#1c1942] to-[#0f0d24] p-6 text-white shadow-lg sm:p-8">
               {data.trail_page.cover_url && (
                 <img
                   src={data.trail_page.cover_url}
@@ -426,25 +467,38 @@ export function LibraryPage() {
                 />
               )}
               <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-black/15" />
-              <div className="relative z-10 flex items-center gap-4">
-                <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-white/20 bg-black/50 text-2xl backdrop-blur-md">
-                  {data.trail_page.icon || '🚀'}
-                </div>
-                <div>
-                  <span className="text-[11px] font-bold tracking-wider text-white/75 uppercase">
-                    Trilha Guiada
-                  </span>
-                  <h1
-                    className="text-2xl font-bold sm:text-3xl"
-                    style={{ fontFamily: 'var(--font-serif)' }}
-                  >
-                    {data.trail_page.title}
-                  </h1>
-                  {data.trail_page.description && (
-                    <p className="mt-1 max-w-2xl text-sm text-white/85">
-                      {data.trail_page.description}
-                    </p>
-                  )}
+              <div className="relative z-10 flex w-full flex-wrap items-end justify-between gap-4">
+                <div className="flex items-center gap-4">
+                  <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-white/20 bg-black/50 text-2xl backdrop-blur-md">
+                    {data.trail_page.icon || '🧭'}
+                  </div>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-white uppercase">
+                        Trilha Guiada
+                      </span>
+                      {(data.trail_page.linked_formations || []).map((lf) => (
+                        <Link
+                          key={lf.id}
+                          to={`/?formacao=${lf.id}`}
+                          className="rounded-full border border-white/25 bg-black/40 px-2.5 py-0.5 text-[10px] font-semibold text-white/90 backdrop-blur-xs hover:bg-white/20"
+                        >
+                          {lf.title}
+                        </Link>
+                      ))}
+                    </div>
+                    <h1
+                      className="mt-1 text-2xl font-bold sm:text-3xl"
+                      style={{ fontFamily: 'var(--font-serif)' }}
+                    >
+                      {data.trail_page.title}
+                    </h1>
+                    {data.trail_page.description && (
+                      <p className="mt-1 max-w-2xl text-sm text-white/85">
+                        {data.trail_page.description}
+                      </p>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
@@ -470,10 +524,10 @@ export function LibraryPage() {
                     {isTrailActive ? 'Trilha ativa' : 'Ativar trilha'}
                   </button>
                   <Link
-                    to={`/?formacao=${data.trail_page.formation}`}
+                    to="/formacoes?categoria=trilha"
                     className="font-semibold text-[var(--muted)] hover:text-[var(--accent)]"
                   >
-                    Trocar trilha
+                    Todas as trilhas
                   </Link>
                 </div>
               </div>
@@ -481,8 +535,8 @@ export function LibraryPage() {
               <div className="relative flex items-center gap-3">
                 <div className="relative h-5 flex-1 overflow-hidden rounded-full bg-[var(--surface-muted)]">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-[var(--accent)] to-[#7c5cff] transition-all"
-                    style={{ width: `${Math.max(8, pct)}%` }}
+                    className="h-full rounded-full bg-gradient-to-r from-[#5a86ff] to-[#4c6ef5] transition-all"
+                    style={{ width: `${Math.max(totalSteps > 0 ? 8 : 0, pct)}%` }}
                   />
                   <span className="absolute inset-0 flex items-center justify-center text-[11px] font-bold text-white drop-shadow">
                     {doneSteps} de {totalSteps} {totalSteps === 1 ? 'etapa' : 'etapas'}
@@ -491,75 +545,154 @@ export function LibraryPage() {
               </div>
             </div>
 
-            {/* Vertical Step Timeline */}
-            <div className="relative space-y-4 pl-6 before:absolute before:top-4 before:bottom-4 before:left-2.5 before:w-0.5 before:bg-[var(--line)]">
-              {data.courses.map((course, idx) => {
-                const isCompleted = course.total > 0 && course.done >= course.total;
-                const courseHref =
-                  course.should_show_modules === false && course.resume_lesson_id
-                    ? `/aula/${course.resume_lesson_id}`
-                    : `/curso/${course.id}`;
-                return (
-                  <div key={course.id} className="relative">
-                    <span
-                      className={`absolute top-5 -left-6 flex h-5 w-5 items-center justify-center rounded-full border-2 text-[10px] font-bold ${
-                        isCompleted
-                          ? 'border-[var(--success)] bg-[var(--success)] text-white'
-                          : 'border-[var(--accent)] bg-[var(--surface)] text-[var(--accent)]'
-                      }`}
-                    >
-                      {isCompleted ? '✓' : idx + 1}
-                    </span>
+            {lockedHint && (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-[var(--ink)]">
+                <span className="inline-flex items-center gap-2">
+                  <Lock className="h-3.5 w-3.5 text-amber-500" />
+                  {lockedHint}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLockedHint(null)}
+                  className="text-[11px] font-bold text-[var(--muted)] hover:text-[var(--ink)]"
+                >
+                  Fechar
+                </button>
+              </div>
+            )}
 
-                    <Link
-                      to={courseHref}
-                      className="group flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-4 transition hover:border-[var(--accent)] hover:shadow-md"
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-4">
-                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow-sm transition group-hover:scale-105">
-                          <Play className="ml-0.5 h-5 w-5 fill-current" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[11px] font-bold text-[var(--muted)] uppercase">
-                              Etapa {idx + 1}
-                            </span>
-                            {course.section_title && (
-                              <span className="rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--muted)]">
-                                {course.section_title}
-                              </span>
-                            )}
-                            {course.level && (
-                              <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent)]">
-                                {course.level}
-                              </span>
-                            )}
-                          </div>
-                          <h3 className="truncate text-base font-bold text-[var(--ink)] group-hover:text-[var(--accent)]">
-                            {course.title}
-                          </h3>
-                          {course.description && (
-                            <p className="line-clamp-1 text-xs text-[var(--muted)]">
-                              {course.description}
-                            </p>
-                          )}
-                        </div>
-                      </div>
+            {/* Interactive Map Timeline Canvas (ibe.IA reference clone) */}
+            {timelineSections.length === 0 ? (
+              <div className="rounded-3xl border border-dashed border-[var(--line)] bg-[var(--surface)] p-10 text-center">
+                <p className="text-sm font-semibold text-[var(--ink)]">
+                  Nenhum curso vinculado a esta trilha ainda.
+                </p>
+                <p className="mt-1 text-xs text-[var(--muted)]">
+                  No Admin Studio, adicione seções e vincule cursos existentes ou crie novos cursos nesta trilha.
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-3xl border border-[var(--line)] bg-gradient-to-br from-[#5a86ff]/[0.07] via-[var(--surface)] to-[#9370db]/[0.08] px-4 py-7 shadow-sm sm:px-8 sm:py-9">
+                <div className="relative space-y-10 pl-7 before:absolute before:top-3 before:bottom-6 before:left-2 before:w-0.5 before:bg-[var(--line)] sm:pl-9 sm:before:left-2.5">
+                  {timelineSections.map((section) => {
+                    const sectionAllDone = section.courses.every(
+                      (c) => c.total > 0 && c.done >= c.total,
+                    );
+                    const sectionStarted = section.courses.some((c) => !c.locked);
+                    return (
+                      <section key={section.key} className="relative">
+                        {/* Timeline dot on vertical rail */}
+                        <span
+                          className={`absolute top-2.5 -left-[25px] flex h-3.5 w-3.5 items-center justify-center rounded-full border-2 border-[var(--surface)] shadow-xs sm:-left-[33px] sm:h-4 sm:w-4 ${
+                            sectionAllDone
+                              ? 'bg-emerald-500'
+                              : sectionStarted
+                                ? 'bg-[#5a86ff]'
+                                : 'bg-[var(--muted)]/40'
+                          }`}
+                        />
 
-                      <div className="flex items-center gap-3 text-xs text-[var(--muted)]">
-                        {course.modules > 1 && <span>{course.modules} sessões</span>}
-                        <span>
-                          {course.done}/{course.total} aulas
-                        </span>
-                        <span className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-3.5 py-2 font-bold text-white">
-                          Acessar <ArrowRight className="h-3.5 w-3.5" />
-                        </span>
-                      </div>
-                    </Link>
-                  </div>
-                );
-              })}
-            </div>
+                        {/* Section Header Pill */}
+                        <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)]/85 px-4 py-2.5 text-sm font-bold text-[var(--ink)] shadow-xs backdrop-blur-xs sm:text-base">
+                          {section.title}
+                        </div>
+
+                        {/* Horizontal Chained Step Nodes */}
+                        <div className="mt-6 flex flex-wrap items-start gap-y-7">
+                          {section.courses.map((course, idx) => {
+                            const isCompleted = course.total > 0 && course.done >= course.total;
+                            const isLocked = Boolean(course.locked);
+                            const isStarted = course.done > 0 && !isCompleted;
+                            const courseHref =
+                              course.should_show_modules === false && course.resume_lesson_id
+                                ? `/aula/${course.resume_lesson_id}`
+                                : `/curso/${course.id}`;
+
+                            return (
+                              <React.Fragment key={course.id}>
+                                {idx > 0 && (
+                                  <div
+                                    className={`mx-1.5 mt-7 h-2 w-7 shrink-0 rounded-full sm:mx-3 sm:w-12 ${
+                                      isLocked
+                                        ? 'bg-[var(--muted)]/30'
+                                        : 'bg-gradient-to-r from-[#6ea1ff] to-[#4c6ef5]'
+                                    }`}
+                                    aria-hidden="true"
+                                  />
+                                )}
+
+                                {isLocked ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setLockedHint(
+                                        `Conclua a etapa anterior para desbloquear "${course.title}".`,
+                                      )
+                                    }
+                                    className="group flex w-[124px] flex-col items-center text-center sm:w-[146px]"
+                                    title="Etapa bloqueada — conclua a etapa anterior"
+                                  >
+                                    <span className="flex h-16 w-16 items-center justify-center rounded-full border border-[var(--line)] bg-[var(--surface-muted)] text-[var(--muted)] shadow-inner ring-4 ring-[var(--surface)] transition group-hover:scale-105">
+                                      <Lock className="h-6 w-6" strokeWidth={1.8} />
+                                    </span>
+                                    <span className="mt-2.5 line-clamp-3 text-xs leading-snug font-medium text-[var(--muted)]">
+                                      {course.title}
+                                    </span>
+                                  </button>
+                                ) : (
+                                  <Link
+                                    to={courseHref}
+                                    className="group flex w-[124px] flex-col items-center text-center sm:w-[146px]"
+                                  >
+                                    {isCompleted ? (
+                                      <span className="flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-b from-emerald-400 to-emerald-600 text-white shadow-[0_8px_22px_rgba(16,185,129,0.35)] ring-4 ring-emerald-500/20 transition group-hover:scale-105">
+                                        <Check className="h-7 w-7" strokeWidth={2.5} />
+                                      </span>
+                                    ) : (
+                                      <span className="flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-b from-[#6ea1ff] to-[#4c6ef5] text-white shadow-[0_8px_22px_rgba(76,110,245,0.42)] ring-4 ring-[#6ea1ff]/25 transition group-hover:scale-105">
+                                        <Play className="ml-0.5 h-6 w-6" strokeWidth={2} />
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`mt-2.5 line-clamp-3 text-xs leading-snug font-bold ${
+                                        isCompleted
+                                          ? 'text-emerald-600 dark:text-emerald-400'
+                                          : 'text-[#4c6ef5] dark:text-[#84abff]'
+                                      }`}
+                                    >
+                                      {course.title}
+                                    </span>
+                                    <span
+                                      className={`mt-1 text-[10px] font-bold tracking-wider uppercase ${
+                                        isCompleted
+                                          ? 'text-emerald-600 dark:text-emerald-400'
+                                          : 'text-[#4c6ef5] dark:text-[#84abff]'
+                                      }`}
+                                    >
+                                      {isCompleted
+                                        ? 'CONCLUÍDO'
+                                        : isStarted
+                                          ? 'CONTINUAR'
+                                          : 'COMEÇAR'}
+                                    </span>
+                                    {course.total > 0 && (
+                                      <span className="mt-0.5 text-[10px] text-[var(--muted)]">
+                                        {course.done}/{course.total}{' '}
+                                        {course.total === 1 ? 'aula' : 'aulas'}
+                                      </span>
+                                    )}
+                                  </Link>
+                                )}
+                              </React.Fragment>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         );
       })()}
@@ -682,14 +815,6 @@ export function LibraryPage() {
                     >
                       {group.trailTitle}
                     </h2>
-                    {!trailId && (
-                      <Link
-                        to={`/trilha/${group.trailId}`}
-                        className="text-xs font-semibold text-[var(--accent)] hover:underline"
-                      >
-                        Ver todos →
-                      </Link>
-                    )}
                   </div>
 
                   {group.sections.map((section) =>

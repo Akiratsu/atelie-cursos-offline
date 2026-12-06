@@ -1,22 +1,34 @@
 import React, { useEffect, useState } from 'react';
-import { Sparkles, X } from 'lucide-react';
-import { ApiError, uploadWithProgress } from '../../api/client';
+import { Plus, Sparkles, X } from 'lucide-react';
+import { ApiError, apiFetch, uploadWithProgress } from '../../api/client';
 import { CoverGeneratorModal } from '../../components/CoverGeneratorModal';
 import { DropzoneField } from '../../components/DropzoneField';
 import { useAuth } from '../../context/AuthContext';
-import type { Formation } from '../../types';
+import type { Formation, PortalCategory } from '../../types';
 
 interface FormationModalProps {
   open: boolean;
   formation: Formation | null;
+  categories?: PortalCategory[];
+  onCategoriesChanged?: () => void;
   onClose: () => void;
   onSaved: (formationId: number) => void;
 }
 
-export function FormationModal({ open, formation, onClose, onSaved }: FormationModalProps) {
+export function FormationModal({
+  open,
+  formation,
+  categories = [],
+  onCategoriesChanged,
+  onClose,
+  onSaved,
+}: FormationModalProps) {
   const { notify } = useAuth();
   const [title, setTitle] = useState('');
-  const [category, setCategory] = useState<'formacao' | 'especializacao' | 'trilha'>('formacao');
+  const [category, setCategory] = useState<string>('formacao');
+  const [newCategoryLabel, setNewCategoryLabel] = useState('');
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [showNewCat, setShowNewCat] = useState(false);
   const [description, setDescription] = useState('');
   const [coverAlt, setCoverAlt] = useState('');
   const [coverFiles, setCoverFiles] = useState<File[]>([]);
@@ -37,8 +49,41 @@ export function FormationModal({ open, formation, onClose, onSaved }: FormationM
     setMobileFiles([]);
     setRemoveCover(false);
     setRemoveMobile(false);
+    setShowNewCat(false);
+    setNewCategoryLabel('');
     setError('');
   }, [open, formation]);
+
+  const handleQuickCreateCategory = async () => {
+    const label = newCategoryLabel.trim();
+    if (!label) return;
+    setAddingCategory(true);
+    try {
+      const created = await apiFetch<PortalCategory>('/api/admin/categories', {
+        method: 'POST',
+        body: JSON.stringify({ label }),
+      });
+      setCategory(created.slug);
+      setNewCategoryLabel('');
+      setShowNewCat(false);
+      notify(`Categoria "${created.label}" criada!`, 'success');
+      window.dispatchEvent(new Event('atelie:formations-changed'));
+      onCategoriesChanged?.();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Erro ao criar categoria.');
+    } finally {
+      setAddingCategory(false);
+    }
+  };
+
+  const categoryOptions: PortalCategory[] =
+    categories.length > 0
+      ? categories
+      : [
+          { id: 1, slug: 'formacao', label: 'Formações', position: 1, is_system: true },
+          { id: 2, slug: 'especializacao', label: 'Especializações', position: 2, is_system: true },
+          { id: 3, slug: 'trilha', label: 'Trilhas', position: 3, is_system: true },
+        ];
 
   if (!open) return null;
 
@@ -116,22 +161,53 @@ export function FormationModal({ open, formation, onClose, onSaved }: FormationM
               />
             </label>
 
-            <label className="block space-y-1">
-              <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                Categoria do conteúdo
-              </span>
+            <div className="block space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                  Categoria do conteúdo
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowNewCat((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--accent)] hover:underline"
+                >
+                  <Plus className="h-3 w-3" />
+                  Nova categoria
+                </button>
+              </div>
               <select
                 value={category}
-                onChange={(e) =>
-                  setCategory(e.target.value as 'formacao' | 'especializacao' | 'trilha')
-                }
+                onChange={(e) => setCategory(e.target.value)}
                 className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
               >
-                <option value="formacao">Formação</option>
-                <option value="especializacao">Especialização</option>
-                <option value="trilha">Trilha</option>
+                {categoryOptions
+                  .filter((c) => c.slug !== 'trilha' || category === 'trilha')
+                  .map((c) => (
+                    <option key={c.slug} value={c.slug}>
+                      {c.label}
+                    </option>
+                  ))}
               </select>
-            </label>
+              {showNewCat && (
+                <div className="mt-1.5 flex gap-1.5">
+                  <input
+                    type="text"
+                    value={newCategoryLabel}
+                    onChange={(e) => setNewCategoryLabel(e.target.value)}
+                    placeholder="Ex: Bootcamps, Prompts..."
+                    className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={addingCategory || !newCategoryLabel.trim()}
+                    onClick={() => void handleQuickCreateCategory()}
+                    className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                  >
+                    Criar
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           <label className="block space-y-1">

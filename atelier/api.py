@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import unicodedata
 from functools import wraps
 from pathlib import Path
 from urllib.error import URLError
@@ -238,6 +239,119 @@ def _ensure_module_topic(connection, module_id, topic):
         )
 
 
+def _portal_categories(connection=None):
+    conn = connection or db()
+    rows = conn.execute(
+        "SELECT id, slug, label, position, is_system FROM portal_categories ORDER BY position, id"
+    ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "slug": r["slug"],
+            "label": r["label"],
+            "position": r["position"],
+            "is_system": bool(r["is_system"]),
+        }
+        for r in rows
+    ]
+
+
+def _slugify_category(label: str) -> str:
+    norm = unicodedata.normalize("NFKD", str(label or "")).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9]+", "_", norm.casefold()).strip("_")
+    return slug[:60]
+
+
+def _parse_int_list(raw):
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("["):
+            try:
+                loaded = json.loads(text)
+                items = loaded if isinstance(loaded, list) else []
+            except ValueError:
+                items = []
+        else:
+            items = [p.strip() for p in text.split(",") if p.strip()]
+    else:
+        return []
+    seen = set()
+    out = []
+    for entry in items:
+        num = _int_or_none(entry)
+        if num and num not in seen:
+            seen.add(num)
+            out.append(num)
+    return out
+
+
+def _formation_trails_map(connection=None):
+    conn = connection or db()
+    by_trail = {}
+    for row in conn.execute(
+        "SELECT formation_id, trail_id FROM formation_trails ORDER BY position, formation_id"
+    ).fetchall():
+        by_trail.setdefault(row["trail_id"], []).append(row["formation_id"])
+    return by_trail
+
+
+def _default_active_formation_id(connection=None):
+    conn = connection or db()
+    row = conn.execute(
+        """SELECT id FROM formations WHERE archived=0
+           ORDER BY CASE WHEN title='Minha biblioteca' THEN 1 ELSE 0 END, id LIMIT 1"""
+    ).fetchone()
+    return row["id"] if row else None
+
+
+def _trail_has_active_formation(trail_row, connection=None):
+    conn = connection or db()
+    if not get("formations", trail_row["formation"])["archived"]:
+        return True
+    linked = conn.execute(
+        """SELECT 1 FROM formation_trails ft JOIN formations f ON f.id=ft.formation_id
+           WHERE ft.trail_id=? AND f.archived=0 LIMIT 1""",
+        (trail_row["id"],),
+    ).fetchone()
+    return linked is not None
+
+
+def _trail_step_links(trail_id, connection=None):
+    """Return ordered (course_id, section_id, position) rows for a guided trail, combining trail_courses and direct courses."""
+    conn = connection or db()
+    steps = []
+    seen_courses = set()
+    for r in conn.execute(
+        """SELECT tc.course_id, tc.section_id, tc.position
+           FROM trail_courses tc
+           LEFT JOIN trail_sections ts ON ts.id=tc.section_id
+           WHERE tc.trail_id=?
+           ORDER BY CASE WHEN ts.id IS NULL THEN 0 ELSE 1 END, ts.position, ts.id, tc.position, tc.course_id""",
+        (trail_id,),
+    ).fetchall():
+        cid = r["course_id"]
+        if cid not in seen_courses:
+            seen_courses.add(cid)
+            steps.append((cid, r["section_id"], r["position"]))
+    for r in conn.execute(
+        """SELECT c.id AS course_id, c.trail_section_id AS section_id, c.position
+           FROM courses c
+           LEFT JOIN trail_sections ts ON ts.id=c.trail_section_id
+           WHERE c.trail_id=?
+           ORDER BY CASE WHEN ts.id IS NULL THEN 0 ELSE 1 END, ts.position, ts.id, c.position, c.id""",
+        (trail_id,),
+    ).fetchall():
+        cid = r["course_id"]
+        if cid not in seen_courses:
+            seen_courses.add(cid)
+            steps.append((cid, r["section_id"], r["position"]))
+    return steps
+
+
 def _course_detail_payload(course_id):
     course_row = get("courses", course_id)
     modules = db().execute(
@@ -437,14 +551,22 @@ def post_logout():
 @api_bp.get("/admin/catalog")
 @api_root_only
 def admin_catalog():
+    categories = _portal_categories()
     formations = db().execute("SELECT * FROM formations ORDER BY id").fetchall()
     trails = db().execute(
         """SELECT t.*, f.archived, f.title AS formation_title
            FROM trails t JOIN formations f ON f.id=t.formation
            ORDER BY t.position, t.id"""
     ).fetchall()
+    linked_map = _formation_trails_map()
     trail_sections = db().execute(
         "SELECT * FROM trail_sections ORDER BY position, id"
+    ).fetchall()
+    trail_course_rows = db().execute(
+        """SELECT tc.trail_id, tc.course_id, tc.section_id, tc.position
+           FROM trail_courses tc
+           LEFT JOIN trail_sections ts ON ts.id=tc.section_id
+           ORDER BY tc.trail_id, CASE WHEN ts.id IS NULL THEN 0 ELSE 1 END, ts.position, ts.id, tc.position, tc.course_id"""
     ).fetchall()
     courses = db().execute(
         """SELECT c.*,
@@ -461,6 +583,7 @@ def admin_catalog():
            ORDER BY c.position, c.id"""
     ).fetchall()
     return jsonify(
+        categories=categories,
         formations=[
             {
                 "id": f["id"],
@@ -485,15 +608,27 @@ def admin_catalog():
                 "id": t["id"],
                 "formation": t["formation"],
                 "formation_title": t["formation_title"],
+                "formation_ids": linked_map.get(t["id"], []),
+                "kind": (t["kind"] if "kind" in t.keys() else "catalog") or "catalog",
+                "lock_progression": bool(t["lock_progression"]) if "lock_progression" in t.keys() else True,
                 "title": t["title"],
                 "description": (t["description"] if "description" in t.keys() else "") or "",
                 "icon": (t["icon"] if "icon" in t.keys() else "") or "",
                 "position": t["position"],
                 "archived": bool(t["archived"]),
                 "has_cover": bool(t["cover"]),
-                "cover_url": f"/arquivo/trilha/{t['id']}" if (not t["archived"] and t["cover"]) else None,
+                "cover_url": f"/arquivo/trilha/{t['id']}" if t["cover"] else None,
             }
             for t in trails
+        ],
+        trail_courses=[
+            {
+                "trail_id": r["trail_id"],
+                "course_id": r["course_id"],
+                "section_id": r["section_id"],
+                "position": r["position"],
+            }
+            for r in trail_course_rows
         ],
         trail_sections=[
             {
@@ -850,8 +985,64 @@ def api_cover_batch_plan():
 
 
 # ---------------------------------------------------------------------------
-# Admin: Formations
+# Admin: Portal Categories & Formations
 # ---------------------------------------------------------------------------
+
+
+@api_bp.get("/admin/categories")
+@api_root_only
+def api_list_categories():
+    return jsonify(items=_portal_categories())
+
+
+@api_bp.post("/admin/categories")
+@api_root_only
+def api_create_category():
+    data = _payload()
+    label = _field(data, "label")[:60]
+    if not label:
+        return jsonify(error="Informe o nome da categoria."), 400
+    slug = _slugify_category(_field(data, "slug") or label)
+    if not slug:
+        return jsonify(error="Nome inválido para categoria."), 400
+    try:
+        with db() as connection:
+            cursor = connection.execute(
+                """INSERT INTO portal_categories(slug, label, position, is_system)
+                   SELECT ?, ?, COALESCE(MAX(position), 0)+1, 0 FROM portal_categories""",
+                (slug, label),
+            )
+            cat_id = cursor.lastrowid
+        return jsonify(ok=True, id=cat_id, slug=slug, label=label), 201
+    except sqlite3.IntegrityError:
+        return jsonify(error="Já existe uma categoria com esse identificador."), 400
+
+
+@api_bp.patch("/admin/categories/<int:cat_id>")
+@api_root_only
+def api_update_category(cat_id):
+    get("portal_categories", cat_id)
+    data = _payload()
+    label = _field(data, "label")[:60]
+    if not label:
+        return jsonify(error="Informe o nome da categoria."), 400
+    with db() as connection:
+        connection.execute("UPDATE portal_categories SET label=? WHERE id=?", (label, cat_id))
+    return jsonify(ok=True, id=cat_id, label=label)
+
+
+@api_bp.delete("/admin/categories/<int:cat_id>")
+@api_root_only
+def api_delete_category(cat_id):
+    row = get("portal_categories", cat_id)
+    if row["is_system"]:
+        return jsonify(error="Categorias padrão do sistema não podem ser excluídas."), 400
+    with db() as connection:
+        connection.execute(
+            "UPDATE formations SET category='formacao' WHERE category=?", (row["slug"],)
+        )
+        connection.execute("DELETE FROM portal_categories WHERE id=?", (cat_id,))
+    return jsonify(ok=True)
 
 
 @api_bp.post("/admin/formations")
@@ -862,7 +1053,8 @@ def api_create_formation():
     if not title:
         return jsonify(error="Informe o nome da formação."), 400
     category = _field(data, "category", "formacao")
-    if category not in {"formacao", "especializacao", "trilha"}:
+    valid_slugs = {c["slug"] for c in _portal_categories()}
+    if category not in valid_slugs:
         category = "formacao"
     description = _field(data, "description")
     cover_alt = _field(data, "cover_alt")
@@ -889,7 +1081,8 @@ def api_update_formation(formation_id):
     data = _payload()
     title = _field(data, "title") or row["title"]
     category = _field(data, "category") or row["category"]
-    if category not in {"formacao", "especializacao", "trilha"}:
+    valid_slugs = {c["slug"] for c in _portal_categories()}
+    if category not in valid_slugs:
         category = "formacao"
     description = _field(data, "description") if "description" in data else row["description"]
     cover_alt = _field(data, "cover_alt") if "cover_alt" in data else row["cover_alt"]
@@ -932,10 +1125,28 @@ def api_delete_formation(formation_id):
     candidates = [row["cover"], row["mobile_cover"]]
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
-        for (trail_id,) in connection.execute(
-            "SELECT id FROM trails WHERE formation=?", (formation_id,)
+        connection.execute("DELETE FROM formation_trails WHERE formation_id=?", (formation_id,))
+        for trail_row in connection.execute(
+            "SELECT * FROM trails WHERE formation=?", (formation_id,)
         ).fetchall():
-            candidates.extend(delete_trail_records(connection, trail_id))
+            other = connection.execute(
+                "SELECT formation_id FROM formation_trails WHERE trail_id=? ORDER BY position LIMIT 1",
+                (trail_row["id"],),
+            ).fetchone()
+            t_kind = trail_row["kind"] if "kind" in trail_row.keys() else "catalog"
+            if other:
+                connection.execute("UPDATE trails SET formation=? WHERE id=?", (other["formation_id"], trail_row["id"]))
+            elif t_kind == "trilha":
+                fallback_id = connection.execute(
+                    "SELECT id FROM formations WHERE id<>? AND archived=0 ORDER BY id LIMIT 1",
+                    (formation_id,),
+                ).fetchone()
+                if fallback_id:
+                    connection.execute("UPDATE trails SET formation=? WHERE id=?", (fallback_id["id"], trail_row["id"]))
+                else:
+                    candidates.extend(delete_trail_records(connection, trail_row["id"]))
+            else:
+                candidates.extend(delete_trail_records(connection, trail_row["id"]))
         connection.execute("DELETE FROM formations WHERE id=?", (formation_id,))
         cleanup_orphaned_media(connection, candidates)
     return jsonify(ok=True)
@@ -950,12 +1161,28 @@ def api_delete_formation(formation_id):
 @api_root_only
 def api_create_trail():
     data = _payload()
+    kind = "trilha" if _field(data, "kind") == "trilha" else "catalog"
+    lock_progression = 1 if str(data.get("lock_progression", "1")).lower() in {"1", "true", "on"} else 0
+    formation_ids = _parse_int_list(data.get("formation_ids"))
     formation_id = _int_or_none(data.get("formation_id") or data.get("formation"))
-    if not formation_id:
-        return jsonify(error="Selecione uma formação."), 400
-    formation = get("formations", formation_id)
-    if formation["archived"]:
-        return jsonify(error="Restaure a formação antes de criar uma trilha."), 400
+    if formation_id and formation_id not in formation_ids:
+        formation_ids.insert(0, formation_id)
+
+    if kind == "catalog":
+        if not formation_id:
+            return jsonify(error="Selecione uma formação."), 400
+        formation = get("formations", formation_id)
+        if formation["archived"]:
+            return jsonify(error="Restaure a formação antes de criar uma seção/trilha."), 400
+        owner_formation_id = formation_id
+    else:
+        for fid in formation_ids:
+            if get("formations", fid)["archived"]:
+                return jsonify(error="Desmarque formações arquivadas antes de vincular a trilha."), 400
+        owner_formation_id = formation_ids[0] if formation_ids else _default_active_formation_id()
+        if not owner_formation_id:
+            return jsonify(error="Crie ao menos uma formação ativa antes de criar uma trilha."), 400
+
     title = _field(data, "title")
     if not title:
         return jsonify(error="Informe o nome da trilha."), 400
@@ -963,12 +1190,18 @@ def api_create_trail():
     icon = _field(data, "icon")[:16]
     try:
         with staged_uploads(), db() as connection:
-            trail_id = append_group(connection, "trails", "formation", formation_id, title)
+            trail_id = append_group(connection, "trails", "formation", owner_formation_id, title)
             cover = save_upload("trail_cover", IMAGE_EXTENSIONS)
             connection.execute(
-                "UPDATE trails SET cover=?, description=?, icon=? WHERE id=?",
-                (cover, description, icon, trail_id),
+                "UPDATE trails SET cover=?, description=?, icon=?, kind=?, lock_progression=? WHERE id=?",
+                (cover, description, icon, kind, lock_progression, trail_id),
             )
+            link_ids = formation_ids if kind == "trilha" else [owner_formation_id]
+            for pos, fid in enumerate(link_ids, 1):
+                connection.execute(
+                    "INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position) VALUES(?, ?, ?)",
+                    (fid, trail_id, pos),
+                )
         return jsonify(ok=True, id=trail_id), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -982,23 +1215,116 @@ def api_update_trail(trail_id):
     title = _field(data, "title") or row["title"]
     description = _field(data, "description") if "description" in data else (row["description"] if "description" in row.keys() else "")
     icon = (_field(data, "icon")[:16]) if "icon" in data else (row["icon"] if "icon" in row.keys() else "")
+    current_kind = (row["kind"] if "kind" in row.keys() else "catalog") or "catalog"
+    kind = _field(data, "kind") or current_kind
+    if kind not in {"catalog", "trilha"}:
+        kind = current_kind
+    lock_progression = (
+        1
+        if str(data.get("lock_progression")).lower() in {"1", "true", "on"}
+        else 0
+    ) if "lock_progression" in data else (int(row["lock_progression"]) if "lock_progression" in row.keys() else 1)
+
+    has_formation_ids = "formation_ids" in data
+    formation_ids = _parse_int_list(data.get("formation_ids")) if has_formation_ids else None
     formation_id = _int_or_none(data.get("formation_id")) or row["formation"]
-    if formation_id != row["formation"]:
-        if get("formations", formation_id)["archived"]:
-            return jsonify(error="Escolha uma formação ativa."), 400
+    if has_formation_ids:
+        for fid in formation_ids:
+            if get("formations", fid)["archived"]:
+                return jsonify(error="Escolha apenas formações ativas."), 400
+        if formation_ids:
+            formation_id = formation_ids[0]
+    elif formation_id != row["formation"] and get("formations", formation_id)["archived"]:
+        return jsonify(error="Escolha uma formação ativa."), 400
+
     remove_cover = str(data.get("remove_cover", "")).lower() in {"1", "true", "on"}
     try:
         with staged_uploads(), db() as connection:
             cover = save_upload("trail_cover", IMAGE_EXTENSIONS)
             new_cover = "" if remove_cover else (cover or row["cover"])
             connection.execute(
-                "UPDATE trails SET title=?, formation=?, cover=?, description=?, icon=? WHERE id=?",
-                (title, formation_id, new_cover, description, icon, trail_id),
+                "UPDATE trails SET title=?, formation=?, cover=?, description=?, icon=?, kind=?, lock_progression=? WHERE id=?",
+                (title, formation_id, new_cover, description, icon, kind, lock_progression, trail_id),
             )
+            if has_formation_ids:
+                connection.execute("DELETE FROM formation_trails WHERE trail_id=?", (trail_id,))
+                for pos, fid in enumerate(formation_ids, 1):
+                    connection.execute(
+                        "INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position) VALUES(?, ?, ?)",
+                        (fid, trail_id, pos),
+                    )
+            elif kind == "catalog":
+                connection.execute(
+                    "INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position) VALUES(?, ?, 1)",
+                    (formation_id, trail_id),
+                )
+            if kind == "trilha":
+                connection.execute(
+                    """INSERT OR IGNORE INTO trail_courses(trail_id, course_id, section_id, position)
+                       SELECT trail_id, id, trail_section_id, position FROM courses WHERE trail_id=?""",
+                    (trail_id,),
+                )
             cleanup_orphaned_media(connection, [row["cover"]])
         return jsonify(ok=True, id=trail_id)
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/trails/<int:trail_id>/courses")
+@api_root_only
+def api_manage_trail_courses(trail_id):
+    get("trails", trail_id)
+    data = _payload()
+    action = _field(data, "action") or "add"
+    with db() as connection:
+        if action == "reorder":
+            ordered_ids = _parse_int_list(data.get("ordered_ids"))
+            section_id = _int_or_none(data.get("section_id"))
+            has_section = "section_id" in data
+            for idx, cid in enumerate(ordered_ids, 1):
+                if has_section:
+                    connection.execute(
+                        """INSERT INTO trail_courses(trail_id, course_id, section_id, position)
+                           VALUES(?, ?, ?, ?)
+                           ON CONFLICT(trail_id, course_id) DO UPDATE SET section_id=excluded.section_id, position=excluded.position""",
+                        (trail_id, cid, section_id, idx),
+                    )
+                    connection.execute(
+                        "UPDATE courses SET position=?, trail_section_id=? WHERE id=? AND trail_id=?",
+                        (idx, section_id, cid, trail_id),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE trail_courses SET position=? WHERE trail_id=? AND course_id=?",
+                        (idx, trail_id, cid),
+                    )
+                    connection.execute(
+                        "UPDATE courses SET position=? WHERE id=? AND trail_id=?",
+                        (idx, cid, trail_id),
+                    )
+            return jsonify(ok=True)
+
+        course_id = _int_or_none(data.get("course_id"))
+        if not course_id:
+            return jsonify(error="Informe o curso."), 400
+        get("courses", course_id)
+        if action == "remove":
+            connection.execute(
+                "DELETE FROM trail_courses WHERE trail_id=? AND course_id=?",
+                (trail_id, course_id),
+            )
+            return jsonify(ok=True)
+
+        section_id = _int_or_none(data.get("section_id"))
+        if section_id is not None and get("trail_sections", section_id)["trail_id"] != trail_id:
+            return jsonify(error="Seção não pertence à trilha selecionada."), 400
+        connection.execute(
+            """INSERT INTO trail_courses(trail_id, course_id, section_id, position)
+               SELECT ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM trail_courses WHERE trail_id=?
+               ON CONFLICT(trail_id, course_id) DO UPDATE SET section_id=excluded.section_id""",
+            (trail_id, course_id, section_id, trail_id),
+        )
+        return jsonify(ok=True), 201
 
 
 @api_bp.post("/admin/trails/reorder")
@@ -1097,7 +1423,7 @@ def api_create_course():
     if not trail_id:
         return jsonify(error="Selecione uma trilha."), 400
     trail_row = get("trails", trail_id)
-    if get("formations", trail_row["formation"])["archived"]:
+    if not _trail_has_active_formation(trail_row):
         return jsonify(error="Escolha uma trilha de uma formação ativa."), 400
     section_id = _int_or_none(data.get("trail_section_id"))
     if section_id is not None and get("trail_sections", section_id)["trail_id"] != trail_id:
@@ -1147,6 +1473,12 @@ def api_create_course():
                 ),
             )
             course_id = cursor.lastrowid
+            if (trail_row["kind"] if "kind" in trail_row.keys() else "catalog") == "trilha":
+                connection.execute(
+                    """INSERT OR IGNORE INTO trail_courses(trail_id, course_id, section_id, position)
+                       SELECT ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM trail_courses WHERE trail_id=?""",
+                    (trail_id, course_id, section_id, trail_id),
+                )
         return jsonify(ok=True, id=course_id), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -1160,7 +1492,7 @@ def api_update_course(course_id):
     title = _field(data, "title") or row["title"]
     trail_id = _int_or_none(data.get("trail_id")) or row["trail_id"]
     trail_row = get("trails", trail_id)
-    if get("formations", trail_row["formation"])["archived"]:
+    if not _trail_has_active_formation(trail_row):
         return jsonify(error="Escolha uma trilha de uma formação ativa."), 400
     if "trail_section_id" in data:
         section_id = _int_or_none(data.get("trail_section_id"))
@@ -1220,6 +1552,13 @@ def api_update_course(course_id):
                     course_id,
                 ),
             )
+            if (trail_row["kind"] if "kind" in trail_row.keys() else "catalog") == "trilha":
+                connection.execute(
+                    """INSERT INTO trail_courses(trail_id, course_id, section_id, position)
+                       SELECT ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM trail_courses WHERE trail_id=?
+                       ON CONFLICT(trail_id, course_id) DO UPDATE SET section_id=excluded.section_id""",
+                    (trail_id, course_id, section_id, trail_id),
+                )
             cleanup_orphaned_media(connection, [row["cover"], row["horizontal_cover"], row["copilot_video"]])
         return jsonify(ok=True, id=course_id)
     except (OSError, ValueError) as exc:
@@ -1240,6 +1579,11 @@ def api_reorder_courses():
                 connection.execute(
                     "UPDATE courses SET position=?, trail_id=?, trail_section_id=? WHERE id=?",
                     (idx, trail_id, section_id, int(cid)),
+                )
+                connection.execute(
+                    """UPDATE trail_courses SET position=?, section_id=?
+                       WHERE trail_id=? AND course_id=?""",
+                    (idx, section_id, trail_id, int(cid)),
                 )
             else:
                 connection.execute("UPDATE courses SET position=? WHERE id=?", (idx, int(cid)))
@@ -1379,7 +1723,7 @@ def api_import_folder():
                 if not title or not trail_id:
                     return jsonify(error="Informe o título do curso e a trilha."), 400
                 trail_row = get("trails", trail_id)
-                if get("formations", trail_row["formation"])["archived"]:
+                if not _trail_has_active_formation(trail_row):
                     return jsonify(error="Escolha uma trilha de uma formação ativa."), 400
                 section_id = _int_or_none(data.get("trail_section_id"))
                 course_id = connection.execute(
@@ -1394,6 +1738,12 @@ def api_import_folder():
                         trail_id,
                     ),
                 ).lastrowid
+                if (trail_row["kind"] if "kind" in trail_row.keys() else "catalog") == "trilha":
+                    connection.execute(
+                        """INSERT OR IGNORE INTO trail_courses(trail_id, course_id, section_id, position)
+                           SELECT ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM trail_courses WHERE trail_id=?""",
+                        (trail_id, course_id, section_id, trail_id),
+                    )
 
             imported = 0
             touched_modules = set()
@@ -2208,11 +2558,56 @@ def api_set_enrollment():
 @api_bp.get("/student/formations")
 @api_signed_in
 def api_student_formations():
+    categories = _portal_categories()
     formations = available_formations()
     selected_id = session.get("formation")
     if not any(f["id"] == selected_id for f in formations):
         selected_id = formations[0]["id"] if formations else None
+
+    linked_map = _formation_trails_map()
+    guided_rows = db().execute(
+        "SELECT * FROM trails WHERE kind='trilha' ORDER BY position, id"
+    ).fetchall()
+    all_courses = db().execute(
+        """SELECT c.id, COUNT(l.id) AS total, COALESCE(SUM(s.done), 0) AS done
+           FROM courses c
+           LEFT JOIN lessons l ON l.course=c.id
+           LEFT JOIN study s ON s.lesson=l.id AND s.user=?
+           GROUP BY c.id""",
+        (g.user["id"],),
+    ).fetchall()
+    course_stats = {r["id"]: r for r in all_courses}
+
+    guided_trails = []
+    for t in guided_rows:
+        step_ids = [cid for cid, _, _ in _trail_step_links(t["id"])]
+        visible_steps = [cid for cid in step_ids if allowed(g.user, cid)]
+        if g.user["role"] != "root" and not visible_steps:
+            continue
+        f_ids = linked_map.get(t["id"], [])
+        if f_ids and not any(not get("formations", fid)["archived"] for fid in f_ids):
+            continue
+        guided_trails.append(
+            {
+                "id": t["id"],
+                "title": t["title"],
+                "description": (t["description"] if "description" in t.keys() else "") or "",
+                "icon": (t["icon"] if "icon" in t.keys() else "") or "",
+                "cover_url": f"/arquivo/trilha/{t['id']}" if t["cover"] else None,
+                "formation_ids": f_ids,
+                "steps": len(visible_steps),
+                "completed_steps": sum(
+                    1
+                    for cid in visible_steps
+                    if course_stats.get(cid)
+                    and course_stats[cid]["total"] > 0
+                    and course_stats[cid]["done"] >= course_stats[cid]["total"]
+                ),
+            }
+        )
+
     return jsonify(
+        categories=categories,
         current_formation_id=selected_id,
         formations=[
             {
@@ -2225,12 +2620,14 @@ def api_student_formations():
             }
             for f in formations
         ],
+        guided_trails=guided_trails,
     )
 
 
 @api_bp.get("/student/library")
 @api_signed_in
 def api_student_library():
+    categories = _portal_categories()
     mode = request.args.get("ver", "")
     term = request.args.get("q", "").strip()
     trail_id = request.args.get("trail_id", type=int)
@@ -2264,8 +2661,9 @@ def api_student_library():
         and (mode != "anotacoes" or row["note"])
     ]
 
-    courses = db().execute(
+    all_course_rows = db().execute(
         """SELECT c.*, t.title AS trail_title, t.cover AS trail_cover, t.formation,
+                  COALESCE(t.kind, 'catalog') AS trail_kind,
                   ts.title AS section_title, COUNT(l.id) AS total,
                   (SELECT COUNT(*) FROM modules m WHERE m.course=c.id) AS modules,
                   SUM(l.duration) AS duration,
@@ -2277,9 +2675,20 @@ def api_student_library():
            GROUP BY c.id ORDER BY t.position, t.id, ts.position, ts.id, c.position, c.id""",
         (g.user["id"],),
     ).fetchall()
+    course_by_id = {row["id"]: row for row in all_course_rows}
 
     formations = available_formations()
-    selected = trail_row["formation"] if trail_row else (formation_param or session.get("formation"))
+    linked_map = _formation_trails_map()
+    if trail_row:
+        trail_f_ids = linked_map.get(trail_row["id"], [])
+        candidate = formation_param if formation_param in trail_f_ids else (
+            session.get("formation") if session.get("formation") in trail_f_ids else (
+                trail_f_ids[0] if trail_f_ids else trail_row["formation"]
+            )
+        )
+        selected = candidate
+    else:
+        selected = formation_param or session.get("formation")
     current_formation = next(
         (f for f in formations if f["id"] == selected), formations[0] if formations else None
     )
@@ -2287,23 +2696,68 @@ def api_student_library():
     if selected_id:
         session["formation"] = selected_id
 
-    all_formation_courses = [row for row in courses if row["formation"] == selected_id and allowed(g.user, row["id"])]
-    courses = all_formation_courses
-    if trail_row:
-        if not current_formation or current_formation["id"] != trail_row["formation"]:
-            return jsonify(error="Trilha não encontrada."), 404
-        courses = [row for row in all_formation_courses if row["trail_id"] == trail_id]
-        if g.user["role"] != "root" and not courses:
-            return jsonify(error="Trilha indisponível."), 404
+    formation_catalog_courses = [
+        row
+        for row in all_course_rows
+        if row["formation"] == selected_id
+        and row["trail_kind"] != "trilha"
+        and allowed(g.user, row["id"])
+    ]
 
-    listed_trails = (
-        db().execute("SELECT * FROM trails WHERE formation=? ORDER BY position, id", (selected_id,)).fetchall()
+    trail_sections_rows = []
+    if trail_row:
+        trail_sections_rows = db().execute(
+            "SELECT id, title, position FROM trail_sections WHERE trail_id=? ORDER BY position, id",
+            (trail_id,),
+        ).fetchall()
+        section_titles = {s["id"]: s["title"] for s in trail_sections_rows}
+        step_links = _trail_step_links(trail_id)
+        step_entries = []
+        for cid, sec_id, pos in step_links:
+            crow = course_by_id.get(cid)
+            if crow and allowed(g.user, cid):
+                step_entries.append((crow, sec_id, pos))
+        if g.user["role"] != "root" and not step_entries:
+            return jsonify(error="Trilha indisponível."), 404
+        lock_prog = bool(trail_row["lock_progression"]) if "lock_progression" in trail_row.keys() else True
+        courses = []
+        prev_completed = True
+        for idx, (crow, sec_id, _pos) in enumerate(step_entries):
+            c_dict = dict(crow)
+            c_dict["trail_section_id"] = sec_id
+            c_dict["section_title"] = section_titles.get(sec_id) if sec_id else None
+            is_done = (c_dict["total"] or 0) > 0 and (c_dict["done"] or 0) >= c_dict["total"]
+            locked = bool(lock_prog and idx > 0 and not prev_completed and (c_dict["done"] or 0) == 0)
+            c_dict["locked"] = locked
+            prev_completed = is_done
+            courses.append(c_dict)
+    else:
+        courses = [{**dict(row), "locked": False} for row in formation_catalog_courses]
+
+    # Guided trails linked to the current formation (N:N via formation_trails)
+    guided_for_formation = (
+        db().execute(
+            """SELECT t.*
+               FROM trails t
+               JOIN formation_trails ft ON ft.trail_id=t.id
+               WHERE ft.formation_id=? AND COALESCE(t.kind, 'catalog')='trilha'
+               ORDER BY ft.position, t.position, t.id""",
+            (selected_id,),
+        ).fetchall()
         if selected_id
         else []
     )
-    if g.user["role"] != "root":
-        visible_trails = {row["trail_id"] for row in all_formation_courses}
-        listed_trails = [row for row in listed_trails if row["id"] in visible_trails]
+    listed_trails = []
+    for t in guided_for_formation:
+        t_steps = [cid for cid, _, _ in _trail_step_links(t["id"]) if cid in course_by_id and allowed(g.user, cid)]
+        if g.user["role"] != "root" and not t_steps:
+            continue
+        t_done = sum(
+            1
+            for cid in t_steps
+            if course_by_id[cid]["total"] > 0 and course_by_id[cid]["done"] >= course_by_id[cid]["total"]
+        )
+        listed_trails.append((t, len(t_steps), t_done))
 
     ordered_course_lessons = {}
     for lr in db().execute(
@@ -2324,7 +2778,19 @@ def api_student_library():
         picked = max(started, key=lambda it: it["touched"]) if started else next(iter(pending or c_items), None)
         return picked["id"] if picked else None
 
+    formation_title_map = {f["id"]: f["title"] for f in formations}
+    trail_linked_formations = (
+        [
+            {"id": fid, "title": formation_title_map[fid]}
+            for fid in linked_map.get(trail_row["id"], [])
+            if fid in formation_title_map
+        ]
+        if trail_row
+        else []
+    )
+
     return jsonify(
+        categories=categories,
         formations=[
             {
                 "id": f["id"],
@@ -2348,8 +2814,15 @@ def api_student_library():
             "description": (trail_row["description"] if "description" in trail_row.keys() else "") or "",
             "icon": (trail_row["icon"] if "icon" in trail_row.keys() else "") or "",
             "cover_url": f"/arquivo/trilha/{trail_row['id']}" if trail_row["cover"] else None,
-            "formation": trail_row["formation"],
+            "formation": selected_id or trail_row["formation"],
+            "linked_formations": trail_linked_formations,
+            "kind": (trail_row["kind"] if "kind" in trail_row.keys() else "trilha") or "trilha",
+            "lock_progression": bool(trail_row["lock_progression"]) if "lock_progression" in trail_row.keys() else True,
             "position": trail_row["position"],
+            "sections": [
+                {"id": s["id"], "title": s["title"], "position": s["position"]}
+                for s in trail_sections_rows
+            ],
         }
         if trail_row
         else None,
@@ -2361,12 +2834,10 @@ def api_student_library():
                 "icon": (t["icon"] if "icon" in t.keys() else "") or "",
                 "position": t["position"],
                 "cover_url": f"/arquivo/trilha/{t['id']}" if t["cover"] else None,
-                "steps": sum(1 for c in all_formation_courses if c["trail_id"] == t["id"]),
-                "completed_steps": sum(
-                    1 for c in all_formation_courses if c["trail_id"] == t["id"] and c["total"] > 0 and c["done"] >= c["total"]
-                ),
+                "steps": steps_total,
+                "completed_steps": steps_done,
             }
-            for t in listed_trails
+            for t, steps_total, steps_done in listed_trails
         ],
         courses=[
             {
@@ -2381,6 +2852,7 @@ def api_student_library():
                 "modules": c["modules"],
                 "duration": float(c["duration"] or 0),
                 "done": c["done"],
+                "locked": bool(c.get("locked", False)),
                 "direct": bool(c["direct"]),
                 "display_mode": c["display_mode"] or "auto",
                 "should_show_modules": (c["display_mode"] or "auto") == "modules"

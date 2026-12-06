@@ -33,14 +33,14 @@ import {
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
-import type { PlatformResource } from '../types';
+import type { GuidedTrailSummary, PlatformResource, PortalCategory } from '../types';
 import { isDarkTheme } from '../utils/themes';
 import { SearchDialog } from './SearchDialog';
 
 interface TopNavFormation {
   id: number;
   title: string;
-  category: 'formacao' | 'especializacao' | 'trilha' | string;
+  category: string;
   cover_url: string | null;
 }
 
@@ -73,6 +73,8 @@ export function TopNav() {
   const [linksMenuOpen, setLinksMenuOpen] = useState(false);
   const [portalMenuOpen, setPortalMenuOpen] = useState(false);
   const [formations, setFormations] = useState<TopNavFormation[]>([]);
+  const [categories, setCategories] = useState<PortalCategory[]>([]);
+  const [guidedTrails, setGuidedTrails] = useState<GuidedTrailSummary[]>([]);
   const [platformItems, setPlatformItems] = useState<PlatformResource[]>([]);
   const [activeFormationId, setActiveFormationId] = useState<number | null>(null);
   const portalMenuRef = useRef<HTMLDivElement>(null);
@@ -96,10 +98,14 @@ export function TopNav() {
       try {
         const res = await apiFetch<{
           current_formation_id: number | null;
+          categories?: PortalCategory[];
           formations: TopNavFormation[];
+          guided_trails?: GuidedTrailSummary[];
         }>('/api/student/formations');
         if (cancelled) return;
         setFormations(res.formations);
+        setCategories(res.categories || []);
+        setGuidedTrails(res.guided_trails || []);
         const paramId = Number(searchParams.get('formacao')) || null;
         setActiveFormationId(paramId || res.current_formation_id || res.formations[0]?.id || null);
       } catch {
@@ -153,13 +159,21 @@ export function TopNav() {
 
   const isAdmin = location.pathname.startsWith('/admin');
   const darkActive = isDarkTheme(theme);
+  const routeTrailMatch = location.pathname.match(/^\/trilha\/(\d+)/);
+  const routeTrailId = routeTrailMatch ? Number(routeTrailMatch[1]) : null;
+  const activeGuidedTrail = routeTrailId
+    ? guidedTrails.find((t) => t.id === routeTrailId) || null
+    : null;
   const currentPortal =
     formations.find((f) => f.id === activeFormationId) || formations[0] || null;
-  const portalGroups = [
-    { key: 'formacao', label: 'FORMAÇÕES' },
-    { key: 'especializacao', label: 'ESPECIALIZAÇÕES' },
-    { key: 'trilha', label: 'TRILHAS' },
-  ] as const;
+  const portalGroups =
+    categories.length > 0
+      ? categories
+      : [
+          { id: 1, slug: 'formacao', label: 'Formações', position: 1, is_system: true },
+          { id: 2, slug: 'especializacao', label: 'Especializações', position: 2, is_system: true },
+          { id: 3, slug: 'trilha', label: 'Trilhas', position: 3, is_system: true },
+        ];
 
   const menuCustomItems = platformItems.filter((item) => item.show_in_menu);
   const ebooksCount = platformItems.filter((item) => item.kind === 'ebook').length;
@@ -214,7 +228,7 @@ export function TopNav() {
             </Link>
 
             {/* Top-left Formações / Especializações / Trilhas Switcher (ibe.IA clone) */}
-            {formations.length > 0 && (
+            {(formations.length > 0 || guidedTrails.length > 0) && (
               <div ref={portalMenuRef} className="relative">
                 <button
                   type="button"
@@ -222,19 +236,19 @@ export function TopNav() {
                   className="inline-flex max-w-[230px] items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/80 px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] sm:max-w-[270px]"
                   title="Alternar entre Formações, Especializações e Trilhas"
                 >
-                  {currentPortal?.cover_url ? (
+                  {(activeGuidedTrail?.cover_url || (!activeGuidedTrail && currentPortal?.cover_url)) ? (
                     <img
-                      src={currentPortal.cover_url}
-                      alt={currentPortal.title}
+                      src={activeGuidedTrail?.cover_url || currentPortal?.cover_url || ''}
+                      alt={activeGuidedTrail?.title || currentPortal?.title || ''}
                       className="h-6 w-10 shrink-0 rounded object-cover"
                     />
                   ) : (
                     <span className="flex h-6 w-8 shrink-0 items-center justify-center rounded bg-[var(--accent-soft)] text-[11px] font-bold text-[var(--accent)]">
-                      ◩
+                      {activeGuidedTrail?.icon || '◩'}
                     </span>
                   )}
                   <span className="line-clamp-2 flex-1 leading-tight">
-                    {currentPortal?.title || 'Selecionar catálogo'}
+                    {activeGuidedTrail?.title || currentPortal?.title || 'Selecionar catálogo'}
                   </span>
                   <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
                 </button>
@@ -243,13 +257,107 @@ export function TopNav() {
                   <div className="absolute top-full left-0 z-50 mt-2 w-72 overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] shadow-2xl">
                     <div className="max-h-80 overflow-y-auto py-2">
                       {portalGroups.map((grp, grpIdx) => {
+                        if (grp.slug === 'trilha') {
+                          const legacyTrailFormations = formations.filter(
+                            (f) => f.category === 'trilha',
+                          );
+                          if (!guidedTrails.length && !legacyTrailFormations.length) return null;
+                          return (
+                            <div
+                              key={grp.slug}
+                              className={
+                                grpIdx > 0 ? 'mt-1.5 border-t border-[var(--line)] pt-2' : ''
+                              }
+                            >
+                              <p className="px-3.5 pb-1.5 text-[10px] font-bold tracking-wider text-[var(--muted)] uppercase">
+                                {grp.label}
+                              </p>
+                              <div className="space-y-0.5 px-2">
+                                {guidedTrails.map((trail) => {
+                                  const isActive = routeTrailId === trail.id;
+                                  return (
+                                    <button
+                                      key={`trail-${trail.id}`}
+                                      type="button"
+                                      onClick={() => {
+                                        setPortalMenuOpen(false);
+                                        navigate(`/trilha/${trail.id}`);
+                                      }}
+                                      className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs transition ${
+                                        isActive
+                                          ? 'bg-[var(--accent-soft)] font-bold text-[var(--ink)]'
+                                          : 'font-medium text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+                                      }`}
+                                    >
+                                      <span className="flex w-4 shrink-0 justify-center text-[var(--accent)]">
+                                        {isActive && <Check className="h-3.5 w-3.5" />}
+                                      </span>
+                                      {trail.cover_url ? (
+                                        <img
+                                          src={trail.cover_url}
+                                          alt={trail.title}
+                                          className="h-7 w-12 shrink-0 rounded-md border border-[var(--line)] object-cover"
+                                        />
+                                      ) : (
+                                        <span className="flex h-7 w-12 shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-sm text-[var(--accent)]">
+                                          {trail.icon || '🧭'}
+                                        </span>
+                                      )}
+                                      <span className="line-clamp-2 flex-1 leading-snug">
+                                        {trail.title}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                                {legacyTrailFormations.map((item) => {
+                                  const isActive = !routeTrailId && currentPortal?.id === item.id;
+                                  return (
+                                    <button
+                                      key={`form-${item.id}`}
+                                      type="button"
+                                      onClick={() => {
+                                        setActiveFormationId(item.id);
+                                        setPortalMenuOpen(false);
+                                        navigate(`/?formacao=${item.id}`);
+                                      }}
+                                      className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs transition ${
+                                        isActive
+                                          ? 'bg-[var(--accent-soft)] font-bold text-[var(--ink)]'
+                                          : 'font-medium text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+                                      }`}
+                                    >
+                                      <span className="flex w-4 shrink-0 justify-center text-[var(--accent)]">
+                                        {isActive && <Check className="h-3.5 w-3.5" />}
+                                      </span>
+                                      {item.cover_url ? (
+                                        <img
+                                          src={item.cover_url}
+                                          alt={item.title}
+                                          className="h-7 w-12 shrink-0 rounded-md border border-[var(--line)] object-cover"
+                                        />
+                                      ) : (
+                                        <span className="flex h-7 w-12 shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent)]">
+                                          ◩
+                                        </span>
+                                      )}
+                                      <span className="line-clamp-2 flex-1 leading-snug">
+                                        {item.title}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        }
+
                         const items = formations.filter(
-                          (f) => (f.category || 'formacao') === grp.key,
+                          (f) => (f.category || 'formacao') === grp.slug,
                         );
                         if (!items.length) return null;
                         return (
                           <div
-                            key={grp.key}
+                            key={grp.slug}
                             className={
                               grpIdx > 0 ? 'mt-1.5 border-t border-[var(--line)] pt-2' : ''
                             }
@@ -259,7 +367,7 @@ export function TopNav() {
                             </p>
                             <div className="space-y-0.5 px-2">
                               {items.map((item) => {
-                                const isActive = currentPortal?.id === item.id;
+                                const isActive = !routeTrailId && currentPortal?.id === item.id;
                                 return (
                                   <button
                                     key={item.id}
