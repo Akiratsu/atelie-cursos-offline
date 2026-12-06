@@ -609,7 +609,22 @@ class OfflineFlow(unittest.TestCase):
                 self.assertEqual(vtt_bulk.status_code, 200)
                 self.assertIn(b"Legenda natural aula 2", vtt_bulk.data)
 
+            # Same folder with nested_mode='internal' => single session ('Aulas'), subfolders as internal topics, direct player!
+            int_res = client.post(
+                "/api/admin/courses/import-folder",
+                json={"folder": str(bulk_dir), "trail_id": tid, "nested_mode": "internal", "session_title": "Aulas"},
+                headers=headers,
+            )
+            self.assertEqual(int_res.status_code, 201)
+            int_cid = int_res.get_json()["course_id"]
+            int_view = client.get(f"/api/student/courses/{int_cid}").get_json()
+            self.assertFalse(int_view["course"]["should_show_modules"])
+            self.assertEqual([m["title"] for m in int_view["modules"]], ["Aulas"])
+            int_admin = client.get(f"/api/admin/courses/{int_cid}", headers=headers).get_json()
+            self.assertEqual(int_admin["modules"][0]["topics"], ["01 Intro", "02 Avancado / 03 Topico"])
+
             # Clean delete cascade & FK check
+            self.assertEqual(client.delete(f"/api/admin/courses/{int_cid}", headers=headers).status_code, 200)
             self.assertEqual(client.delete(f"/api/admin/courses/{bulk_cid}", headers=headers).status_code, 200)
             self.assertEqual(client.delete(f"/api/admin/courses/{cid}", headers=headers).status_code, 200)
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:

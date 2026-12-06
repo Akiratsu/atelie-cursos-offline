@@ -1257,16 +1257,24 @@ def api_delete_course(course_id):
     return jsonify(ok=True)
 
 
-def _build_scanned_folder_items(folder: str, nested_mode: str = "split"):
+def _build_scanned_folder_items(
+    folder: str,
+    nested_mode: str = "split",
+    session_title: str = "Aulas",
+):
     root, videos = scan(folder)
-    mode = "join" if nested_mode == "join" else "split"
+    mode = nested_mode if nested_mode in {"internal", "split", "join"} else "split"
+    container_name = str(session_title or "Aulas").strip()[:255] or "Aulas"
     items = []
     for path in videos:
         parent = path.parent.relative_to(root)
         parts = parent.parts
         topic_name = ""
-        if not parts:
-            module_name = "Aulas"
+        if mode == "internal":
+            module_name = container_name
+            topic_name = " / ".join(parts) if parts else ""
+        elif not parts:
+            module_name = container_name
         elif len(parts) == 1 or mode == "join":
             module_name = " / ".join(parts)
         else:
@@ -1334,8 +1342,11 @@ def api_scan_folder():
     data = _payload()
     folder = _field(data, "folder")
     nested_mode = _field(data, "nested_mode") or "split"
+    session_title = _field(data, "session_title") or "Aulas"
     try:
-        root, items = _build_scanned_folder_items(folder, nested_mode=nested_mode)
+        root, items = _build_scanned_folder_items(
+            folder, nested_mode=nested_mode, session_title=session_title
+        )
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
     return jsonify(root=str(root), items=items)
@@ -1348,12 +1359,15 @@ def api_import_folder():
     course_id = _int_or_none(data.get("course_id"))
     folder_input = _field(data, "folder")
     nested_mode = _field(data, "nested_mode") or "split"
+    session_title = _field(data, "session_title") or "Aulas"
     copy_files = bool(data.get("copy_files"))
     items = data.get("items") or []
     try:
         root_hint = None
         if not items and folder_input:
-            root_hint, items = _build_scanned_folder_items(folder_input, nested_mode=nested_mode)
+            root_hint, items = _build_scanned_folder_items(
+                folder_input, nested_mode=nested_mode, session_title=session_title
+            )
         if not items:
             return jsonify(error="Nenhum vídeo selecionado para importar."), 400
         with staged_uploads(), db() as connection:

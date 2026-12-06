@@ -38,7 +38,8 @@ export function FolderImportModal({
   const [folder, setFolder] = useState('');
   const [courseTitle, setCourseTitle] = useState('');
   const [trailId, setTrailId] = useState<number>(0);
-  const [nestedMode, setNestedMode] = useState<'split' | 'join'>('split');
+  const [nestedMode, setNestedMode] = useState<'internal' | 'split' | 'join'>('internal');
+  const [sessionTitle, setSessionTitle] = useState('Aulas');
   const [copyFiles, setCopyFiles] = useState(false);
   const [items, setItems] = useState<SelectableScanItem[]>([]);
   const [picking, setPicking] = useState(false);
@@ -51,7 +52,8 @@ export function FolderImportModal({
     setFolder('');
     setCourseTitle('');
     setTrailId(defaultTrailId || trails.find((t) => !t.archived)?.id || 0);
-    setNestedMode('split');
+    setNestedMode('internal');
+    setSessionTitle('Aulas');
     setCopyFiles(false);
     setItems([]);
     setError('');
@@ -84,6 +86,7 @@ export function FolderImportModal({
             title: resolvedTitle || undefined,
             trail_id: trailId,
             nested_mode: nestedMode,
+            session_title: sessionTitle.trim() || 'Aulas',
             copy_files: copyFiles,
             items: targetItems,
           }),
@@ -98,7 +101,11 @@ export function FolderImportModal({
     }
   };
 
-  const scanPath = async (targetFolder: string, modeOverride?: 'split' | 'join') => {
+  const scanPath = async (
+    targetFolder: string,
+    modeOverride?: 'internal' | 'split' | 'join',
+    sessionOverride?: string,
+  ) => {
     setError('');
     setScanning(true);
     try {
@@ -109,6 +116,7 @@ export function FolderImportModal({
           body: JSON.stringify({
             folder: targetFolder,
             nested_mode: modeOverride || nestedMode,
+            session_title: (sessionOverride ?? sessionTitle).trim() || 'Aulas',
           }),
         },
       );
@@ -175,7 +183,17 @@ export function FolderImportModal({
   };
 
   const uniqueModules = new Set(items.filter((i) => i.selected).map((i) => i.module)).size;
+  const uniqueTopics = new Set(
+    items.filter((i) => i.selected && (i.topic || '').trim()).map((i) => (i.topic || '').trim()),
+  ).size;
   const totalSubs = items.filter((i) => i.selected && i.has_transcript_file).length;
+
+  const switchMode = (nextMode: 'internal' | 'split' | 'join') => {
+    setNestedMode(nextMode);
+    if (folder.trim() && items.length > 0) {
+      void scanPath(folder, nextMode);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
@@ -270,34 +288,88 @@ export function FolderImportModal({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--muted)]">
-              <label className="flex items-center gap-2">
-                <span>Subpastas (2+ níveis):</span>
-                <select
-                  value={nestedMode}
-                  onChange={(e) => {
-                    const nextMode = e.target.value === 'join' ? 'join' : 'split';
-                    setNestedMode(nextMode);
-                    if (folder.trim() && items.length > 0) {
-                      void scanPath(folder, nextMode);
-                    }
-                  }}
-                  className="rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--ink)]"
-                >
-                  <option value="split">1º nível = Módulo · 2º nível = Tópico</option>
-                  <option value="join">Juntar tudo como Módulo</option>
-                </select>
-              </label>
+            <div className="space-y-2.5 border-t border-[var(--accent)]/20 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--ink)]">
+                  Como organizar as subpastas do curso?
+                </span>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--muted)]">
+                  <input
+                    type="checkbox"
+                    checked={copyFiles}
+                    onChange={(e) => setCopyFiles(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                  <span>Copiar vídeos para dados/ (portátil)</span>
+                </label>
+              </div>
 
-              <label className="inline-flex cursor-pointer items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={copyFiles}
-                  onChange={(e) => setCopyFiles(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-[var(--accent)]"
-                />
-                <span>Copiar vídeos para dados/ (portátil)</span>
-              </label>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => switchMode('internal')}
+                  className={`rounded-xl border p-2.5 text-left transition ${
+                    nestedMode === 'internal'
+                      ? 'border-[var(--accent)] bg-[var(--surface)] ring-1 ring-[var(--accent)]/40'
+                      : 'border-[var(--line)] bg-[var(--surface)]/70 hover:border-[var(--accent)]/50'
+                  }`}
+                >
+                  <p className="text-xs font-bold text-[var(--ink)]">
+                    Módulos Internos (abre direto no player)
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[var(--muted)]">
+                    Ex: Section 01, Section 02... vira índice recolhível na barra do player (1 sessão única).
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => switchMode(nestedMode === 'join' ? 'join' : 'split')}
+                  className={`rounded-xl border p-2.5 text-left transition ${
+                    nestedMode !== 'internal'
+                      ? 'border-[var(--accent)] bg-[var(--surface)] ring-1 ring-[var(--accent)]/40'
+                      : 'border-[var(--line)] bg-[var(--surface)]/70 hover:border-[var(--accent)]/50'
+                  }`}
+                >
+                  <p className="text-xs font-bold text-[var(--ink)]">
+                    Sessões Externas (cards antes das aulas)
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-[var(--muted)]">
+                    Cada subpasta de 1º nível vira uma Sessão em card (2º nível vira Módulo Interno).
+                  </p>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--muted)]">
+                {nestedMode === 'internal' ? (
+                  <label className="flex items-center gap-2">
+                    <span>Sessão única destino:</span>
+                    <input
+                      type="text"
+                      value={sessionTitle}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSessionTitle(val);
+                        if (folder.trim() && items.length > 0) {
+                          void scanPath(folder, 'internal', val);
+                        }
+                      }}
+                      placeholder="Aulas"
+                      className="w-40 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--ink)]"
+                    />
+                  </label>
+                ) : (
+                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={nestedMode === 'join'}
+                      onChange={(e) => switchMode(e.target.checked ? 'join' : 'split')}
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    />
+                    <span>Juntar subpastas de 2º nível como sessões separadas (sem tópicos internos)</span>
+                  </label>
+                )}
+              </div>
             </div>
           </div>
 
@@ -332,7 +404,9 @@ export function FolderImportModal({
                   <strong className="text-[var(--ink)]">
                     {items.filter((i) => i.selected).length}
                   </strong>{' '}
-                  de {items.length} vídeos • <strong className="text-[var(--ink)]">{uniqueModules}</strong> módulos •{' '}
+                  de {items.length} vídeos • <strong className="text-[var(--ink)]">{uniqueModules}</strong>{' '}
+                  {uniqueModules === 1 ? 'sessão' : 'sessões'} •{' '}
+                  <strong className="text-[var(--ink)]">{uniqueTopics}</strong> módulo(s) interno(s) •{' '}
                   <strong className="text-emerald-600 dark:text-emerald-400">{totalSubs}</strong> com legenda/transcrição
                 </span>
                 <button
