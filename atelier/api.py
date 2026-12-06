@@ -8,18 +8,20 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import sys
 from functools import wraps
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 from flask import Blueprint, g, jsonify, request, session
 from werkzeug.datastructures import FileStorage
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from app_state import DATA, PORT, ROOT, db, get
+from app_state import DATA, MEDIA, PORT, ROOT, db, get
 from catalog import append_group, named_group
 from cover_generator import (
     PROVIDERS as IMAGE_PROVIDERS,
@@ -47,6 +49,8 @@ from services import (
 from uploads import (
     TRANSCRIPT_EXTENSIONS,
     VIDEO,
+    find_matching_attachments,
+    find_matching_transcript,
     local_file,
     read_transcript,
     resource_links as parse_resource_links_text,
@@ -55,6 +59,7 @@ from uploads import (
     scan,
     staged_uploads,
     store_upload,
+    track_upload,
 )
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
@@ -1252,45 +1257,87 @@ def api_delete_course(course_id):
     return jsonify(ok=True)
 
 
-@api_bp.post("/admin/courses/scan-folder")
-@api_root_only
-def api_scan_folder():
-    data = _payload()
-    folder = _field(data, "folder")
-    try:
-        root, videos = scan(folder)
-    except ValueError as exc:
-        return jsonify(error=str(exc)), 400
+def _build_scanned_folder_items(folder: str, nested_mode: str = "split"):
+    root, videos = scan(folder)
+    mode = "join" if nested_mode == "join" else "split"
     items = []
     for path in videos:
         parent = path.parent.relative_to(root)
-        module_name = "Aulas" if not parent.parts else str(parent).replace("\\", " / ")
+        parts = parent.parts
+        topic_name = ""
+        if not parts:
+            module_name = "Aulas"
+        elif len(parts) == 1 or mode == "join":
+            module_name = " / ".join(parts)
+        else:
+            module_name = parts[0]
+            topic_name = " / ".join(parts[1:])
         try:
             duration = inspect_video(path)
         except ValueError:
             duration = 0
-        transcript_file = None
-        attachments = []
-        for suffix in (".vtt", ".srt", ".txt", ".pdf", ".png", ".jpg", ".webp", ".zip"):
-            candidate = path.with_suffix(suffix)
-            if not candidate.is_file():
-                continue
-            if suffix in TRANSCRIPT_EXTENSIONS and transcript_file is None:
-                transcript_file = str(candidate.resolve())
-            elif suffix not in TRANSCRIPT_EXTENSIONS:
-                attachments.append(candidate.name)
+        transcript_file = find_matching_transcript(path)
+        attachments = [p.name for p in find_matching_attachments(path)]
         items.append(
             {
                 "relative_path": str(path.relative_to(root)),
                 "video_path": str(path.resolve()),
                 "title": path.stem,
                 "module": module_name,
+                "topic": topic_name,
                 "duration": float(duration),
                 "has_transcript_file": bool(transcript_file),
-                "transcript_path": transcript_file,
+                "transcript_path": str(transcript_file.resolve()) if transcript_file else None,
+                "transcript_name": transcript_file.name if transcript_file else "",
                 "attachments": attachments,
             }
         )
+    return root, items
+
+
+@api_bp.post("/admin/courses/pick-folder")
+@api_root_only
+def api_pick_folder():
+    script = (
+        "import json, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        "root.update()\n"
+        "selected = filedialog.askdirectory(parent=root, title='Selecione a pasta do curso', mustexist=True)\n"
+        "root.destroy()\n"
+        "print(json.dumps({'path': selected or ''}))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return jsonify(error="Seletor visual indisponível neste ambiente. Cole o caminho da pasta manualmente."), 400
+        payload = json.loads((proc.stdout or "").strip().splitlines()[-1])
+        selected = str(payload.get("path") or "").strip()
+        if selected and os.name == "nt":
+            selected = os.path.normpath(selected)
+        return jsonify(ok=True, path=selected, cancelled=(not selected))
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, IndexError, OSError):
+        return jsonify(error="Não foi possível abrir o seletor de pastas. Cole o caminho manualmente."), 400
+
+
+@api_bp.post("/admin/courses/scan-folder")
+@api_root_only
+def api_scan_folder():
+    data = _payload()
+    folder = _field(data, "folder")
+    nested_mode = _field(data, "nested_mode") or "split"
+    try:
+        root, items = _build_scanned_folder_items(folder, nested_mode=nested_mode)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     return jsonify(root=str(root), items=items)
 
 
@@ -1299,15 +1346,21 @@ def api_scan_folder():
 def api_import_folder():
     data = _payload()
     course_id = _int_or_none(data.get("course_id"))
+    folder_input = _field(data, "folder")
+    nested_mode = _field(data, "nested_mode") or "split"
+    copy_files = bool(data.get("copy_files"))
     items = data.get("items") or []
-    if not items:
-        return jsonify(error="Nenhum vídeo selecionado para importar."), 400
     try:
-        with db() as connection:
+        root_hint = None
+        if not items and folder_input:
+            root_hint, items = _build_scanned_folder_items(folder_input, nested_mode=nested_mode)
+        if not items:
+            return jsonify(error="Nenhum vídeo selecionado para importar."), 400
+        with staged_uploads(), db() as connection:
             if course_id:
                 get("courses", course_id)
             else:
-                title = _field(data, "title")
+                title = _field(data, "title") or (root_hint.name if root_hint else "")
                 trail_id = _int_or_none(data.get("trail_id"))
                 if not title or not trail_id:
                     return jsonify(error="Informe o título do curso e a trilha."), 400
@@ -1329,49 +1382,73 @@ def api_import_folder():
                 ).lastrowid
 
             imported = 0
+            touched_modules = set()
             for item in items:
                 video_path = Path(str(item.get("video_path") or "")).expanduser()
                 if not video_path.is_absolute() or not video_path.is_file():
                     continue
                 lesson_title = str(item.get("title") or video_path.stem).strip()[:300]
                 module_name = str(item.get("module") or "Aulas").strip()[:255] or "Aulas"
+                topic_name = str(item.get("topic") or "").strip()[:160]
                 module_id = named_group(connection, "modules", "course", course_id, module_name)
-                try:
-                    duration = inspect_video(video_path)
-                except ValueError:
-                    duration = 0
+                touched_modules.add(module_id)
+                if topic_name:
+                    _ensure_module_topic(connection, module_id, topic_name)
+
+                raw_duration = item.get("duration")
+                if isinstance(raw_duration, (int, float)) and raw_duration > 0:
+                    duration = float(raw_duration)
+                else:
+                    try:
+                        duration = inspect_video(video_path)
+                    except ValueError:
+                        duration = 0
+
                 transcript = ""
-                for suffix in (".vtt", ".srt", ".txt"):
-                    candidate = video_path.with_suffix(suffix)
-                    if candidate.is_file():
-                        with candidate.open("rb") as stream:
-                            transcript = read_transcript(stream)
-                        break
+                explicit_transcript = str(item.get("transcript_path") or "").strip()
+                transcript_candidate = Path(explicit_transcript) if explicit_transcript else None
+                if not (transcript_candidate and transcript_candidate.is_file()):
+                    transcript_candidate = find_matching_transcript(video_path)
+                if transcript_candidate and transcript_candidate.is_file():
+                    with transcript_candidate.open("rb") as stream:
+                        transcript = read_transcript(stream)
+
+                stored_video = str(video_path.resolve())
+                if copy_files:
+                    safe_stem = re.sub(r"[^\w. -]", "_", video_path.stem)[:120].strip(". ") or "video"
+                    dest_video = MEDIA / f"{uuid4().hex}-{safe_stem}{video_path.suffix.lower()}"
+                    shutil.copy2(video_path, dest_video)
+                    stored_video = str(track_upload(dest_video).resolve())
+
                 lesson_id = connection.execute(
                     """INSERT INTO lessons(course, section, title, video, transcript, prompt, tasks,
-                                           module_id, duration, position)
-                       SELECT ?, ?, ?, ?, ?, '', '', ?, ?, COALESCE(MAX(position), 0)+1
+                                           module_id, topic, duration, position)
+                       SELECT ?, ?, ?, ?, ?, '', '', ?, ?, ?, COALESCE(MAX(position), 0)+1
                        FROM lessons WHERE module_id=?""",
                     (
                         course_id,
                         module_name,
                         lesson_title,
-                        str(video_path.resolve()),
+                        stored_video,
                         transcript,
                         module_id,
+                        topic_name,
                         duration,
                         module_id,
                     ),
                 ).lastrowid
-                for suffix in (".pdf", ".png", ".jpg", ".webp", ".zip"):
-                    asset = video_path.with_suffix(suffix)
-                    if asset.is_file():
-                        connection.execute(
-                            "INSERT INTO resources(lesson, title, path) VALUES(?, ?, ?)",
-                            (lesson_id, asset.name, str(asset.resolve())),
-                        )
+                for asset in find_matching_attachments(video_path):
+                    asset_dest = str(asset.resolve())
+                    if copy_files:
+                        copied_asset = MEDIA / uuid4().hex
+                        shutil.copy2(asset, copied_asset)
+                        asset_dest = str(track_upload(copied_asset).resolve())
+                    connection.execute(
+                        "INSERT INTO resources(lesson, title, path) VALUES(?, ?, ?)",
+                        (lesson_id, asset.name, asset_dest),
+                    )
                 imported += 1
-        return jsonify(ok=True, course_id=course_id, imported=imported), 201
+        return jsonify(ok=True, course_id=course_id, imported=imported, module_count=len(touched_modules)), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 

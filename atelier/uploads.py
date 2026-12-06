@@ -12,6 +12,8 @@ from media_jobs import inspect_video
 
 VIDEO = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv"}
 TRANSCRIPT_EXTENSIONS = {".txt", ".srt", ".vtt"}
+TRANSCRIPT_PRIORITY = {".vtt": 0, ".srt": 1, ".txt": 2}
+ATTACHMENT_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".md", ".json", ".excalidraw"}
 TRANSCRIPT_LIMIT = 8 * 1024**2
 
 
@@ -131,13 +133,61 @@ def resource_links(text):
     return links
 
 
+def natural_sort_key(value):
+    return [
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"(\d+)", str(value))
+        if part
+    ]
+
+
+def find_matching_transcript(video_path):
+    """Find matching .vtt/.srt/.txt transcript next to video, including <stem>.<lang>.<ext>."""
+    parent = video_path.parent
+    stem_cf = video_path.stem.casefold()
+    for suffix in (".vtt", ".srt", ".txt"):
+        candidate = video_path.with_suffix(suffix)
+        if candidate.is_file():
+            return candidate
+    prefix = f"{stem_cf}."
+    matches = []
+    for entry in parent.iterdir():
+        if not entry.is_file():
+            continue
+        suffix = entry.suffix.lower()
+        if suffix not in TRANSCRIPT_EXTENSIONS:
+            continue
+        name_cf = entry.name.casefold()
+        if not name_cf.startswith(prefix):
+            continue
+        lang_part = name_cf[len(prefix) : -len(suffix)].strip(".")
+        lang_rank = 0 if lang_part in {"pt", "pt-br", "pt_br", "por", "br"} else 1
+        matches.append((TRANSCRIPT_PRIORITY.get(suffix, 9), lang_rank, entry.name.casefold(), entry))
+    if matches:
+        matches.sort(key=lambda item: item[:3])
+        return matches[0][3]
+    return None
+
+
+def find_matching_attachments(video_path):
+    """Find companion attachments (<stem>.pdf/.png/.zip/.md/.json/.excalidraw) next to video."""
+    found = []
+    for suffix in (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".md", ".json", ".excalidraw"):
+        candidate = video_path.with_suffix(suffix)
+        if candidate.is_file():
+            found.append(candidate)
+    return found
+
+
 def scan(folder):
-    root = Path(folder).expanduser()
-    if not folder or not root.is_absolute() or not root.is_dir():
+    cleaned = str(folder or "").strip().strip('"').strip("'")
+    root = Path(cleaned).expanduser()
+    if not cleaned or not root.is_absolute() or not root.is_dir():
         raise ValueError("Informe o caminho absoluto de uma pasta existente.")
+
     def order(path):
-        return [(1, int(part)) if part.isdigit() else (0, part.casefold())
-                for part in re.split(r"(\d+)", str(path.relative_to(root)))]
+        return tuple(natural_sort_key(part) for part in path.relative_to(root).parts)
+
     videos = sorted((path for path in root.rglob("*") if path.suffix.lower() in VIDEO and path.is_file()), key=order)
     if not videos:
         raise ValueError("Nenhum vídeo compatível nesta pasta.")

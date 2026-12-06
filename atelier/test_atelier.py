@@ -536,7 +536,60 @@ class OfflineFlow(unittest.TestCase):
             self.assertEqual(q2.status_code, 200)
             self.assertEqual(q1.get_json(), q2.get_json())
 
+            # 8. Bulk 1-click folder scan & import (natural order, .pt-BR.srt, 2-level module/topic split)
+            bulk_dir = root / "Curso Completo IA"
+            mod_intro = bulk_dir / "01 Intro"
+            mod_adv_topic = bulk_dir / "02 Avancado" / "03 Topico"
+            mod_intro.mkdir(parents=True)
+            mod_adv_topic.mkdir(parents=True)
+            (mod_intro / "1 Aula.mp4").write_bytes(video_bytes)
+            (mod_intro / "2 Aula.mp4").write_bytes(video_bytes)
+            (mod_intro / "2 Aula.pt-BR.srt").write_text(
+                "1\n00:00:00,000 --> 00:00:01,500\nLegenda natural aula 2\n",
+                encoding="utf-8",
+            )
+            (mod_intro / "10 Aula.mp4").write_bytes(video_bytes)
+            (mod_adv_topic / "01 MCP.mp4").write_bytes(video_bytes)
+
+            scan_res = client.post(
+                "/api/admin/courses/scan-folder",
+                json={"folder": f'"{bulk_dir}"', "nested_mode": "split"},
+                headers=headers,
+            )
+            self.assertEqual(scan_res.status_code, 200)
+            scanned = scan_res.get_json()["items"]
+            self.assertEqual(
+                [it["title"] for it in scanned],
+                ["1 Aula", "2 Aula", "10 Aula", "01 MCP"],
+            )
+            self.assertTrue(scanned[1]["has_transcript_file"])
+            self.assertEqual(scanned[1]["transcript_name"], "2 Aula.pt-BR.srt")
+            self.assertEqual(scanned[3]["module"], "02 Avancado")
+            self.assertEqual(scanned[3]["topic"], "03 Topico")
+
+            bulk_res = client.post(
+                "/api/admin/courses/import-folder",
+                json={"folder": str(bulk_dir), "trail_id": tid, "nested_mode": "split"},
+                headers=headers,
+            )
+            self.assertEqual(bulk_res.status_code, 201)
+            bulk_cid = bulk_res.get_json()["course_id"]
+            self.assertEqual(bulk_res.get_json()["imported"], 4)
+            bulk_view = client.get(f"/api/student/courses/{bulk_cid}").get_json()
+            self.assertEqual(bulk_view["course"]["title"], "Curso Completo IA")
+            self.assertEqual([m["title"] for m in bulk_view["modules"]], ["01 Intro", "02 Avancado"])
+            self.assertEqual([l["title"] for l in bulk_view["lessons"][:3]], ["1 Aula", "2 Aula", "10 Aula"])
+            self.assertEqual(bulk_view["modules"][1]["topic_count"], 1)
+            bulk_admin = client.get(f"/api/admin/courses/{bulk_cid}", headers=headers).get_json()
+            self.assertEqual(bulk_admin["modules"][1]["topics"], ["03 Topico"])
+            self.assertEqual(bulk_admin["lessons"][3]["topic"], "03 Topico")
+            aula2_id = bulk_view["lessons"][1]["id"]
+            with client.get(f"/aula/{aula2_id}/legendas.vtt") as vtt_bulk:
+                self.assertEqual(vtt_bulk.status_code, 200)
+                self.assertIn(b"Legenda natural aula 2", vtt_bulk.data)
+
             # Clean delete cascade & FK check
+            self.assertEqual(client.delete(f"/api/admin/courses/{bulk_cid}", headers=headers).status_code, 200)
             self.assertEqual(client.delete(f"/api/admin/courses/{cid}", headers=headers).status_code, 200)
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])

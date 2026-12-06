@@ -224,9 +224,11 @@ export interface ScannedFolderItem {
   video_path: string;
   title: string;
   module: string;
+  topic?: string;
   duration: number;
   has_transcript_file: boolean;
   transcript_path: string | null;
+  transcript_name?: string;
   attachments: string[];
 }
 

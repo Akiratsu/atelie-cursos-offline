@@ -70,10 +70,17 @@ export function BatchVideoQueue({
     const videos: Array<{ file: File; path: string }> = [];
     const subtitlesByKey = new Map<string, File>();
 
+    const subtitlePriority = (name: string) =>
+      name.toLowerCase().endsWith('.vtt') ? 0 : name.toLowerCase().endsWith('.srt') ? 1 : 2;
+
     for (const item of rawList) {
       if (TRANSCRIPT_EXT_RE.test(item.file.name)) {
         const folder = item.path.split('/').slice(0, -1).join('/');
-        subtitlesByKey.set(`${folder}/${stemOf(item.file.name)}`, item.file);
+        const key = `${folder}/${stemOf(item.file.name)}`;
+        const existing = subtitlesByKey.get(key);
+        if (!existing || subtitlePriority(item.file.name) < subtitlePriority(existing.name)) {
+          subtitlesByKey.set(key, item.file);
+        }
       } else if (VIDEO_EXT_RE.test(item.file.name) || item.file.type.startsWith('video/')) {
         videos.push(item);
       }
