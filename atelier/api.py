@@ -1276,7 +1276,7 @@ def _build_scanned_folder_items(folder: str, nested_mode: str = "split"):
             duration = inspect_video(path)
         except ValueError:
             duration = 0
-        transcript_file = find_matching_transcript(path)
+        transcript_file = find_matching_transcript(path, root=root)
         attachments = [p.name for p in find_matching_attachments(path)]
         items.append(
             {
@@ -1408,7 +1408,7 @@ def api_import_folder():
                 explicit_transcript = str(item.get("transcript_path") or "").strip()
                 transcript_candidate = Path(explicit_transcript) if explicit_transcript else None
                 if not (transcript_candidate and transcript_candidate.is_file()):
-                    transcript_candidate = find_matching_transcript(video_path)
+                    transcript_candidate = find_matching_transcript(video_path, root=root_hint)
                 if transcript_candidate and transcript_candidate.is_file():
                     with transcript_candidate.open("rb") as stream:
                         transcript = read_transcript(stream)

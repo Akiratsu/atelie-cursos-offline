@@ -543,13 +543,27 @@ class OfflineFlow(unittest.TestCase):
             mod_intro.mkdir(parents=True)
             mod_adv_topic.mkdir(parents=True)
             (mod_intro / "1 Aula.mp4").write_bytes(video_bytes)
+            (mod_intro / "subs" / "English").mkdir(parents=True)
+            (mod_intro / "subs" / "1 Aula.srt").write_text(
+                "1\n00:00:00,000 --> 00:00:01,500\nLegenda na pasta subs\n",
+                encoding="utf-8",
+            )
             (mod_intro / "2 Aula.mp4").write_bytes(video_bytes)
             (mod_intro / "2 Aula.pt-BR.srt").write_text(
                 "1\n00:00:00,000 --> 00:00:01,500\nLegenda natural aula 2\n",
                 encoding="utf-8",
             )
             (mod_intro / "10 Aula.mp4").write_bytes(video_bytes)
+            (mod_intro / "subs" / "English" / "10 Aula.en.vtt").write_text(
+                "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nEnglish VTT in subs\n",
+                encoding="utf-8",
+            )
             (mod_adv_topic / "01 MCP.mp4").write_bytes(video_bytes)
+            (bulk_dir / "subs").mkdir(parents=True)
+            (bulk_dir / "subs" / "01 MCP.srt").write_text(
+                "1\n00:00:00,000 --> 00:00:01,500\nLegenda na raiz subs\n",
+                encoding="utf-8",
+            )
 
             scan_res = client.post(
                 "/api/admin/courses/scan-folder",
@@ -562,8 +576,11 @@ class OfflineFlow(unittest.TestCase):
                 [it["title"] for it in scanned],
                 ["1 Aula", "2 Aula", "10 Aula", "01 MCP"],
             )
-            self.assertTrue(scanned[1]["has_transcript_file"])
-            self.assertEqual(scanned[1]["transcript_name"], "2 Aula.pt-BR.srt")
+            self.assertTrue(all(it["has_transcript_file"] for it in scanned))
+            self.assertEqual(
+                [it["transcript_name"] for it in scanned],
+                ["1 Aula.srt", "2 Aula.pt-BR.srt", "10 Aula.en.vtt", "01 MCP.srt"],
+            )
             self.assertEqual(scanned[3]["module"], "02 Avancado")
             self.assertEqual(scanned[3]["topic"], "03 Topico")
 
@@ -583,6 +600,10 @@ class OfflineFlow(unittest.TestCase):
             bulk_admin = client.get(f"/api/admin/courses/{bulk_cid}", headers=headers).get_json()
             self.assertEqual(bulk_admin["modules"][1]["topics"], ["03 Topico"])
             self.assertEqual(bulk_admin["lessons"][3]["topic"], "03 Topico")
+            aula1_id = bulk_view["lessons"][0]["id"]
+            with client.get(f"/aula/{aula1_id}/legendas.vtt") as vtt_subs:
+                self.assertEqual(vtt_subs.status_code, 200)
+                self.assertIn(b"Legenda na pasta subs", vtt_subs.data)
             aula2_id = bulk_view["lessons"][1]["id"]
             with client.get(f"/aula/{aula2_id}/legendas.vtt") as vtt_bulk:
                 self.assertEqual(vtt_bulk.status_code, 200)

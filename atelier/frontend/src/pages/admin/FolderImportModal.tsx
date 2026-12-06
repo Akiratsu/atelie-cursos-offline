@@ -186,7 +186,7 @@ export function FolderImportModal({
               Importar Curso em Massa de uma Pasta do PC
             </h2>
             <p className="text-xs text-[var(--muted)]">
-              Ordem natural (1, 2, 10) • Pareia .vtt/.srt/.txt (incl. .pt.srt) e anexos • Subpastas viram módulos e tópicos.
+              Ordem natural (1, 2, 10) • Pareia .vtt/.srt/.txt (incl. .pt.srt e pasta subs/) e anexos • Subpastas viram módulos e tópicos.
             </p>
           </div>
           <button

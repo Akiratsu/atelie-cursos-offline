@@ -13,6 +13,21 @@ from media_jobs import inspect_video
 VIDEO = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv"}
 TRANSCRIPT_EXTENSIONS = {".txt", ".srt", ".vtt"}
 TRANSCRIPT_PRIORITY = {".vtt": 0, ".srt": 1, ".txt": 2}
+SUBTITLE_DIR_NAMES = {
+    "subs",
+    "sub",
+    "subss",
+    "subtitles",
+    "subtitle",
+    "legendas",
+    "legenda",
+    "captions",
+    "caption",
+    "srt",
+    "vtt",
+}
+_PT_LANG_HINTS = {"pt", "pt-br", "pt_br", "ptbr", "por", "br", "portuguese", "portugues", "português"}
+_EN_LANG_HINTS = {"en", "en-us", "en_us", "eng", "english", "ingles", "inglês"}
 ATTACHMENT_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".md", ".json", ".excalidraw"}
 TRANSCRIPT_LIMIT = 8 * 1024**2
 
@@ -141,31 +156,103 @@ def natural_sort_key(value):
     ]
 
 
-def find_matching_transcript(video_path):
-    """Find matching .vtt/.srt/.txt transcript next to video, including <stem>.<lang>.<ext>."""
+def _lang_rank(hint: str) -> int:
+    clean = str(hint or "").strip("._- ").casefold()
+    if clean in _PT_LANG_HINTS:
+        return 0
+    if clean in _EN_LANG_HINTS:
+        return 1
+    return 2 if clean else 1
+
+
+def _collect_dir_transcripts(directory: Path):
+    try:
+        entries = [entry for entry in directory.iterdir()]
+    except OSError:
+        return []
+    return entries
+
+
+def _score_transcript_file(entry: Path, stem_variants, dir_rank: int, extra_lang_hint: str = ""):
+    suffix = entry.suffix.lower()
+    if suffix not in TRANSCRIPT_EXTENSIONS or not entry.is_file():
+        return None
+    file_stem = entry.stem.casefold()
+    for base_rank, target_stem in stem_variants:
+        if file_stem == target_stem:
+            return (
+                dir_rank,
+                base_rank * 2,
+                _lang_rank(extra_lang_hint),
+                TRANSCRIPT_PRIORITY.get(suffix, 9),
+                entry.name.casefold(),
+                entry,
+            )
+        for sep in (".", "_", "-"):
+            prefix = f"{target_stem}{sep}"
+            if file_stem.startswith(prefix):
+                lang_part = file_stem[len(prefix) :]
+                if not lang_part or " " in lang_part or len(lang_part) > 15:
+                    continue
+                return (
+                    dir_rank,
+                    base_rank * 2 + 1,
+                    min(_lang_rank(lang_part), _lang_rank(extra_lang_hint)) if extra_lang_hint else _lang_rank(lang_part),
+                    TRANSCRIPT_PRIORITY.get(suffix, 9),
+                    entry.name.casefold(),
+                    entry,
+                )
+    return None
+
+
+def find_matching_transcript(video_path, root=None):
+    """Find matching .vtt/.srt/.txt transcript next to video or in subs/subtitles/legendas subfolders."""
     parent = video_path.parent
     stem_cf = video_path.stem.casefold()
-    for suffix in (".vtt", ".srt", ".txt"):
-        candidate = video_path.with_suffix(suffix)
-        if candidate.is_file():
-            return candidate
-    prefix = f"{stem_cf}."
-    matches = []
-    for entry in parent.iterdir():
-        if not entry.is_file():
-            continue
-        suffix = entry.suffix.lower()
-        if suffix not in TRANSCRIPT_EXTENSIONS:
-            continue
-        name_cf = entry.name.casefold()
-        if not name_cf.startswith(prefix):
-            continue
-        lang_part = name_cf[len(prefix) : -len(suffix)].strip(".")
-        lang_rank = 0 if lang_part in {"pt", "pt-br", "pt_br", "por", "br"} else 1
-        matches.append((TRANSCRIPT_PRIORITY.get(suffix, 9), lang_rank, entry.name.casefold(), entry))
-    if matches:
-        matches.sort(key=lambda item: item[:3])
-        return matches[0][3]
+    stem_variants = [(0, stem_cf)]
+    if Path(video_path.stem).suffix.lower() in VIDEO:
+        alt_stem = Path(video_path.stem).stem.casefold()
+        if alt_stem and alt_stem != stem_cf:
+            stem_variants.append((1, alt_stem))
+
+    scored = []
+    # 1. Same folder as video
+    for entry in _collect_dir_transcripts(parent):
+        hit = _score_transcript_file(entry, stem_variants, dir_rank=0)
+        if hit:
+            scored.append(hit)
+
+    # 2. Subtitle subdirectories next to video (subs/, subss/, subtitles/, legendas/, etc.)
+    search_bases = [(1, parent)]
+    if root is not None:
+        root_path = Path(root)
+        if root_path.is_dir() and root_path.resolve() != parent.resolve():
+            search_bases.append((2, root_path))
+
+    seen_dirs = set()
+    for base_rank, base_dir in search_bases:
+        for child in _collect_dir_transcripts(base_dir):
+            if not child.is_dir() or child.name.casefold() not in SUBTITLE_DIR_NAMES:
+                continue
+            try:
+                resolved_child = child.resolve()
+            except OSError:
+                continue
+            if resolved_child in seen_dirs:
+                continue
+            seen_dirs.add(resolved_child)
+            for item in child.rglob("*"):
+                if not item.is_file():
+                    continue
+                rel_parts = item.relative_to(child).parts[:-1]
+                lang_hint = rel_parts[-1] if rel_parts else ""
+                hit = _score_transcript_file(item, stem_variants, dir_rank=base_rank, extra_lang_hint=lang_hint)
+                if hit:
+                    scored.append(hit)
+
+    if scored:
+        scored.sort(key=lambda row: row[:5])
+        return scored[0][5]
     return None
 
 

@@ -41,9 +41,106 @@ interface BatchVideoQueueProps {
 
 const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|mkv|ogv)$/i;
 const TRANSCRIPT_EXT_RE = /\.(vtt|srt|txt)$/i;
+const SUBTITLE_DIR_SET = new Set([
+  'subs',
+  'sub',
+  'subss',
+  'subtitles',
+  'subtitle',
+  'legendas',
+  'legenda',
+  'captions',
+  'caption',
+  'srt',
+  'vtt',
+]);
+const PT_HINTS = new Set(['pt', 'pt-br', 'pt_br', 'ptbr', 'por', 'br', 'portuguese', 'portugues', 'português']);
+const EN_HINTS = new Set(['en', 'en-us', 'en_us', 'eng', 'english', 'ingles', 'inglês']);
 
 function stemOf(filename: string) {
   return filename.replace(/\.[^.]+$/, '').toLowerCase();
+}
+
+function langRankOf(hint: string) {
+  const clean = hint.replace(/^[._-]+|[._-]+$/g, '').toLowerCase();
+  if (PT_HINTS.has(clean)) return 0;
+  if (EN_HINTS.has(clean)) return 1;
+  return clean ? 2 : 1;
+}
+
+function subtitleExtRank(name: string) {
+  const low = name.toLowerCase();
+  return low.endsWith('.vtt') ? 0 : low.endsWith('.srt') ? 1 : 2;
+}
+
+function matchBestSubtitle(
+  videoPath: string,
+  videoName: string,
+  subtitles: Array<{ file: File; path: string }>,
+): File | null {
+  const vParts = videoPath.split('/').filter(Boolean);
+  const vFolder = vParts.slice(0, -1).join('/');
+  const rootFolder = vParts.length > 1 ? vParts[0] : '';
+  const vStem = stemOf(videoName);
+  const stems: Array<[number, string]> = [[0, vStem]];
+  if (VIDEO_EXT_RE.test(vStem)) {
+    const innerStem = stemOf(vStem);
+    if (innerStem && innerStem !== vStem) stems.push([1, innerStem]);
+  }
+
+  let best: { score: [number, number, number, number]; file: File } | null = null;
+  for (const sub of subtitles) {
+    const sParts = sub.path.split('/').filter(Boolean);
+    const dirParts = sParts.slice(0, -1);
+    const subIdx = dirParts.findIndex((p) => SUBTITLE_DIR_SET.has(p.toLowerCase()));
+    const baseFolder = (subIdx >= 0 ? dirParts.slice(0, subIdx) : dirParts).join('/');
+
+    let dirRank = -1;
+    if (subIdx < 0 && baseFolder === vFolder) dirRank = 0;
+    else if (subIdx >= 0 && baseFolder === vFolder) dirRank = 1;
+    else if (subIdx >= 0 && rootFolder && baseFolder === rootFolder) dirRank = 2;
+    if (dirRank < 0) continue;
+
+    const folderLangHint = subIdx >= 0 && dirParts.length > subIdx + 1 ? dirParts[dirParts.length - 1] : '';
+    const sStem = stemOf(sub.file.name);
+    for (const [baseRank, target] of stems) {
+      let matchRank = -1;
+      let langRank = langRankOf(folderLangHint);
+      if (sStem === target) {
+        matchRank = baseRank * 2;
+      } else {
+        for (const sep of ['.', '_', '-']) {
+          const prefix = `${target}${sep}`;
+          if (sStem.startsWith(prefix)) {
+            const tail = sStem.slice(prefix.length);
+            if (!tail || tail.includes(' ') || tail.length > 15) continue;
+            matchRank = baseRank * 2 + 1;
+            langRank = folderLangHint ? Math.min(langRankOf(tail), langRank) : langRankOf(tail);
+            break;
+          }
+        }
+      }
+      if (matchRank < 0) continue;
+      const score: [number, number, number, number] = [
+        dirRank,
+        matchRank,
+        langRank,
+        subtitleExtRank(sub.file.name),
+      ];
+      if (
+        !best ||
+        score[0] < best.score[0] ||
+        (score[0] === best.score[0] &&
+          (score[1] < best.score[1] ||
+            (score[1] === best.score[1] &&
+              (score[2] < best.score[2] ||
+                (score[2] === best.score[2] && score[3] < best.score[3])))))
+      ) {
+        best = { score, file: sub.file };
+      }
+    }
+  }
+  return best ? best.file : null;
 }
 
 export function BatchVideoQueue({
@@ -68,19 +165,11 @@ export function BatchVideoQueue({
 
   const ingestFiles = (rawList: Array<{ file: File; path: string }>) => {
     const videos: Array<{ file: File; path: string }> = [];
-    const subtitlesByKey = new Map<string, File>();
-
-    const subtitlePriority = (name: string) =>
-      name.toLowerCase().endsWith('.vtt') ? 0 : name.toLowerCase().endsWith('.srt') ? 1 : 2;
+    const subtitles: Array<{ file: File; path: string }> = [];
 
     for (const item of rawList) {
       if (TRANSCRIPT_EXT_RE.test(item.file.name)) {
-        const folder = item.path.split('/').slice(0, -1).join('/');
-        const key = `${folder}/${stemOf(item.file.name)}`;
-        const existing = subtitlesByKey.get(key);
-        if (!existing || subtitlePriority(item.file.name) < subtitlePriority(existing.name)) {
-          subtitlesByKey.set(key, item.file);
-        }
+        subtitles.push(item);
       } else if (VIDEO_EXT_RE.test(item.file.name) || item.file.type.startsWith('video/')) {
         videos.push(item);
       }
@@ -115,9 +204,7 @@ export function BatchVideoQueue({
           );
           dest = existingMod ? `id:${existingMod.id}` : `name:${parentFolder}`;
         }
-        const folderKey = parts.slice(0, -1).join('/');
-        const matchedSubtitle =
-          subtitlesByKey.get(`${folderKey}/${stemOf(file.name)}`) || null;
+        const matchedSubtitle = matchBestSubtitle(path, file.name, subtitles);
 
         next.push({
           uid: crypto.randomUUID(),
