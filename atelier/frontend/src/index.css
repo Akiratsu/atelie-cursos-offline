@@ -179,9 +179,10 @@ media-controller.atelie-player[mediaisfullscreen] video[slot="media"] {
 }
 
 media-controller.atelie-player video::cue {
-  background: rgba(8, 8, 16, 0.82);
-  color: #ffffff;
-  font-family: var(--font-sans);
-  font-size: 1rem;
+  background-color: var(--sub-bg, rgba(8, 8, 16, 0.82));
+  color: var(--sub-color, #ffffff);
+  font-family: var(--sub-font, var(--font-sans));
+  font-size: var(--sub-size, clamp(15px, 1.6vw, 26px));
+  text-shadow: var(--sub-shadow, 0 1px 4px rgba(0, 0, 0, 0.85));
   line-height: 1.4;
 }
