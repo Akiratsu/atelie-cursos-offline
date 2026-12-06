@@ -1,7 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Play, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import {
-  MediaCaptionsButton,
+  ArrowDown,
+  ArrowUp,
+  Captions,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
+import {
   MediaControlBar,
   MediaController,
   MediaFullscreenButton,
@@ -40,6 +47,7 @@ interface SubtitleStylePrefs {
   color: string;
   bg: SubtitleBgId;
   font: SubtitleFontId;
+  bottomPct: number;
 }
 
 const SUB_PREFS_STORAGE_KEY = 'atelie_subtitle_prefs_v1';
@@ -49,13 +57,14 @@ const DEFAULT_SUB_PREFS: SubtitleStylePrefs = {
   color: '#ffffff',
   bg: 'default',
   font: 'sans',
+  bottomPct: 6,
 };
 
 const SIZE_OPTIONS: Array<{ id: SubtitleSizeId; label: string; css: string; previewPx: number }> = [
-  { id: '75', label: '75%', css: 'clamp(12px, 1.2vw, 18px)', previewPx: 11 },
-  { id: '100', label: '100%', css: 'clamp(15px, 1.6vw, 26px)', previewPx: 14 },
-  { id: '125', label: '125%', css: 'clamp(19px, 2.0vw, 33px)', previewPx: 17 },
-  { id: '150', label: '150%', css: 'clamp(23px, 2.45vw, 40px)', previewPx: 20 },
+  { id: '75', label: '75%', css: 'clamp(12px, 1.25vw, 19px)', previewPx: 11 },
+  { id: '100', label: '100%', css: 'clamp(15px, 1.65vw, 26px)', previewPx: 14 },
+  { id: '125', label: '125%', css: 'clamp(19px, 2.05vw, 33px)', previewPx: 17 },
+  { id: '150', label: '150%', css: 'clamp(23px, 2.5vw, 40px)', previewPx: 20 },
   { id: '200', label: '200%', css: 'clamp(29px, 3.1vw, 52px)', previewPx: 24 },
 ];
 
@@ -107,6 +116,19 @@ const FONT_OPTIONS: Array<{ id: SubtitleFontId; label: string; css: string }> = 
   { id: 'mono', label: 'Mono', css: 'var(--font-mono)' },
 ];
 
+const POSITION_PRESETS = [
+  { pct: 6, label: 'Base (6%)' },
+  { pct: 12, label: 'Acima (12%)' },
+  { pct: 20, label: 'Médio (20%)' },
+  { pct: 32, label: 'Alto (32%)' },
+];
+
+function clampBottomPct(val: unknown): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return DEFAULT_SUB_PREFS.bottomPct;
+  return Math.max(2, Math.min(82, Math.round(num)));
+}
+
 function loadSubtitlePrefs(): SubtitleStylePrefs {
   try {
     const raw = window.localStorage.getItem(SUB_PREFS_STORAGE_KEY);
@@ -117,10 +139,16 @@ function loadSubtitlePrefs(): SubtitleStylePrefs {
       color: COLOR_OPTIONS.some((c) => c.id === parsed.color) ? parsed.color! : DEFAULT_SUB_PREFS.color,
       bg: BG_OPTIONS.some((b) => b.id === parsed.bg) ? parsed.bg! : DEFAULT_SUB_PREFS.bg,
       font: FONT_OPTIONS.some((f) => f.id === parsed.font) ? parsed.font! : DEFAULT_SUB_PREFS.font,
+      bottomPct:
+        parsed.bottomPct !== undefined ? clampBottomPct(parsed.bottomPct) : DEFAULT_SUB_PREFS.bottomPct,
     };
   } catch {
     return DEFAULT_SUB_PREFS;
   }
+}
+
+function cleanCueText(raw: string): string {
+  return raw.replace(/<\/?[^>]+>/g, '').trim();
 }
 
 export function VideoPlayer({
@@ -144,6 +172,8 @@ export function VideoPlayer({
   const [subPrefs, setSubPrefs] = useState<SubtitleStylePrefs>(() => loadSubtitlePrefs());
   const [subMenuOpen, setSubMenuOpen] = useState(false);
   const [captionsOn, setCaptionsOn] = useState(autoCaptions);
+  const [activeCueLines, setActiveCueLines] = useState<string[]>([]);
+  const [inPip, setInPip] = useState(false);
 
   useEffect(() => {
     try {
@@ -154,13 +184,14 @@ export function VideoPlayer({
   }, [subPrefs]);
 
   useEffect(() => {
+    setCaptionsOn(autoCaptions);
+  }, [autoCaptions, subtitleVttUrl]);
+
+  useEffect(() => {
     if (!subMenuOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
-      if (
-        menuRef.current?.contains(target) ||
-        menuBtnRef.current?.contains(target)
-      ) {
+      if (menuRef.current?.contains(target) || menuBtnRef.current?.contains(target)) {
         return;
       }
       setSubMenuOpen(false);
@@ -186,36 +217,55 @@ export function VideoPlayer({
     const vid = videoRef.current;
     if (!vid || !subtitleVttUrl) {
       setSubMenuOpen(false);
+      setActiveCueLines([]);
       return;
     }
-    const applyTrackMode = () => {
+
+    const syncCueLines = () => {
       const track = vid.textTracks?.[0];
-      if (track) {
-        track.mode = autoCaptions ? 'showing' : 'disabled';
-        setCaptionsOn(track.mode === 'showing');
+      if (!track || !captionsOn) {
+        setActiveCueLines([]);
+        return;
       }
+      const cues = Array.from(track.activeCues || []) as VTTCue[];
+      const lines = cues
+        .map((c) => cleanCueText(c.text || ''))
+        .filter(Boolean);
+      setActiveCueLines(lines);
     };
-    const syncTrackState = () => {
+
+    const applyMode = () => {
       const track = vid.textTracks?.[0];
-      if (track) {
-        setCaptionsOn(track.mode === 'showing');
-      }
+      if (!track) return;
+      // Keep native rendering hidden on-screen so our positioned overlay renders without duplication;
+      // switch temporarily to 'showing' only during Picture-in-Picture.
+      if (!captionsOn) track.mode = 'disabled';
+      else track.mode = inPip ? 'showing' : 'hidden';
+      syncCueLines();
     };
-    vid.addEventListener('loadedmetadata', applyTrackMode);
-    vid.textTracks?.addEventListener?.('change', syncTrackState);
-    applyTrackMode();
+
+    const onEnterPip = () => setInPip(true);
+    const onLeavePip = () => setInPip(false);
+
+    vid.addEventListener('loadedmetadata', applyMode);
+    vid.addEventListener('seeked', syncCueLines);
+    vid.addEventListener('enterpictureinpicture', onEnterPip);
+    vid.addEventListener('leavepictureinpicture', onLeavePip);
+    const track = vid.textTracks?.[0];
+    track?.addEventListener('cuechange', syncCueLines);
+
+    applyMode();
     return () => {
-      vid.removeEventListener('loadedmetadata', applyTrackMode);
-      vid.textTracks?.removeEventListener?.('change', syncTrackState);
+      vid.removeEventListener('loadedmetadata', applyMode);
+      vid.removeEventListener('seeked', syncCueLines);
+      vid.removeEventListener('enterpictureinpicture', onEnterPip);
+      vid.removeEventListener('leavepictureinpicture', onLeavePip);
+      track?.removeEventListener('cuechange', syncCueLines);
     };
-  }, [subtitleVttUrl, autoCaptions, src, videoRef]);
+  }, [subtitleVttUrl, captionsOn, inPip, src, videoRef]);
 
   const toggleCaptionsExplicit = () => {
-    const track = videoRef.current?.textTracks?.[0];
-    if (!track) return;
-    const nextShowing = track.mode !== 'showing';
-    track.mode = nextShowing ? 'showing' : 'disabled';
-    setCaptionsOn(nextShowing);
+    setCaptionsOn((prev) => !prev);
   };
 
   const toggleFullscreenFallback = async () => {
@@ -306,10 +356,34 @@ export function VideoPlayer({
               src={subtitleVttUrl}
               srcLang="pt"
               label="Legendas"
-              default={autoCaptions}
             />
           )}
         </video>
+
+        {/* Custom positioned subtitle cue overlay (tracks native WebVTT cuechange without PiP conflict) */}
+        {subtitleVttUrl && captionsOn && !inPip && activeCueLines.length > 0 && (
+          <div
+            aria-live="polite"
+            className="pointer-events-none absolute inset-x-4 z-20 flex flex-col items-center gap-1 text-center transition-[bottom] duration-150"
+            style={{ bottom: `${subPrefs.bottomPct}%` }}
+          >
+            {activeCueLines.map((line, idx) => (
+              <span
+                key={`${idx}-${line.slice(0, 24)}`}
+                className="max-w-[92%] whitespace-pre-line rounded-md px-2.5 py-1 font-medium leading-snug"
+                style={{
+                  fontSize: activeSize.css,
+                  color: subPrefs.color,
+                  backgroundColor: activeBg.css,
+                  textShadow: activeBg.shadow,
+                  fontFamily: activeFont.css,
+                }}
+              >
+                {line}
+              </span>
+            ))}
+          </div>
+        )}
 
         {!playing && (
           <button
@@ -333,7 +407,7 @@ export function VideoPlayer({
             ref={menuRef}
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
-            className="absolute right-3 bottom-14 z-30 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-white/15 bg-[#11121c]/95 p-4 text-xs text-white shadow-2xl backdrop-blur-md"
+            className="absolute right-3 bottom-14 z-30 max-h-[82vh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl border border-white/15 bg-[#11121c]/95 p-4 text-xs text-white shadow-2xl backdrop-blur-md"
           >
             <div className="mb-3 flex items-center justify-between border-b border-white/10 pb-2.5">
               <div className="flex items-center gap-2">
@@ -393,6 +467,75 @@ export function VideoPlayer({
             </div>
 
             <div className="space-y-3">
+              {/* Vertical Position */}
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-white/75">
+                    Posição na tela ({subPrefs.bottomPct}% da base)
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      title="Descer legenda"
+                      onClick={() =>
+                        setSubPrefs((p) => ({
+                          ...p,
+                          bottomPct: clampBottomPct(p.bottomPct - 3),
+                        }))
+                      }
+                      className="inline-flex items-center gap-0.5 rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-white/85 hover:bg-white/20"
+                    >
+                      <ArrowDown className="h-3 w-3" />
+                      Descer
+                    </button>
+                    <button
+                      type="button"
+                      title="Subir legenda"
+                      onClick={() =>
+                        setSubPrefs((p) => ({
+                          ...p,
+                          bottomPct: clampBottomPct(p.bottomPct + 3),
+                        }))
+                      }
+                      className="inline-flex items-center gap-0.5 rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-white/85 hover:bg-white/20"
+                    >
+                      <ArrowUp className="h-3 w-3" />
+                      Subir
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={2}
+                  max={82}
+                  step={1}
+                  value={subPrefs.bottomPct}
+                  onChange={(e) =>
+                    setSubPrefs((p) => ({
+                      ...p,
+                      bottomPct: clampBottomPct(e.target.value),
+                    }))
+                  }
+                  className="mb-1.5 h-1.5 w-full cursor-pointer accent-[var(--accent)]"
+                />
+                <div className="grid grid-cols-4 gap-1">
+                  {POSITION_PRESETS.map((preset) => (
+                    <button
+                      key={preset.pct}
+                      type="button"
+                      onClick={() => setSubPrefs((p) => ({ ...p, bottomPct: preset.pct }))}
+                      className={`rounded-lg py-1 text-[10px] font-semibold transition ${
+                        subPrefs.bottomPct === preset.pct
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'bg-white/10 text-white/80 hover:bg-white/20'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {/* Font Size */}
               <div>
                 <p className="mb-1.5 text-[11px] font-semibold text-white/75">Tamanho</p>
@@ -497,13 +640,26 @@ export function VideoPlayer({
           <MediaVolumeRange />
           <MediaTimeDisplay showDuration />
           <MediaTimeRange className="flex-1" />
-          {subtitleVttUrl && <MediaCaptionsButton />}
+          {subtitleVttUrl && (
+            <button
+              type="button"
+              onClick={toggleCaptionsExplicit}
+              title={captionsOn ? 'Desativar legendas' : 'Ativar legendas'}
+              aria-label="Alternar legendas"
+              aria-pressed={captionsOn}
+              className={`flex h-10 items-center justify-center rounded-md px-2 text-white transition hover:bg-white/15 ${
+                captionsOn ? 'text-[var(--accent)]' : 'opacity-70'
+              }`}
+            >
+              <Captions className="h-4 w-4" />
+            </button>
+          )}
           {subtitleVttUrl && (
             <button
               ref={menuBtnRef}
               type="button"
               onClick={() => setSubMenuOpen((prev) => !prev)}
-              title="Estilo da legenda (tamanho, cor, fundo)"
+              title="Estilo e posição da legenda"
               aria-label="Personalizar legendas"
               className={`flex h-10 items-center justify-center rounded-md px-2 text-white transition hover:bg-white/15 ${
                 subMenuOpen ? 'bg-white/20 text-[var(--accent)]' : ''
