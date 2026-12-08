@@ -10,12 +10,15 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
-import type { ScannedFolderItem, Trail } from '../../types';
+import type { CourseDetailResponse, ModuleItem, ScannedFolderItem, Trail } from '../../types';
 import { formatDuration } from '../../utils/format';
 
 interface FolderImportModalProps {
   open: boolean;
   existingCourseId?: number | null;
+  defaultModuleId?: number | null;
+  defaultCreateNewSession?: boolean;
+  modules?: ModuleItem[];
   defaultTrailId?: number | null;
   trails: Trail[];
   onClose: () => void;
@@ -29,6 +32,9 @@ interface SelectableScanItem extends ScannedFolderItem {
 export function FolderImportModal({
   open,
   existingCourseId,
+  defaultModuleId,
+  defaultCreateNewSession = false,
+  modules: modulesProp = [],
   defaultTrailId,
   trails,
   onClose,
@@ -38,6 +44,10 @@ export function FolderImportModal({
   const [folder, setFolder] = useState('');
   const [courseTitle, setCourseTitle] = useState('');
   const [trailId, setTrailId] = useState<number>(0);
+  const [modules, setModules] = useState<ModuleItem[]>(modulesProp);
+  const [sessionMode, setSessionMode] = useState<'auto' | 'existing' | 'new'>('auto');
+  const [targetModuleId, setTargetModuleId] = useState<number>(0);
+  const [newSessionTitle, setNewSessionTitle] = useState('');
   const [nestedMode, setNestedMode] = useState<'internal' | 'split' | 'join'>('internal');
   const [sessionTitle, setSessionTitle] = useState('Aulas');
   const [copyFiles, setCopyFiles] = useState(false);
@@ -52,12 +62,56 @@ export function FolderImportModal({
     setFolder('');
     setCourseTitle('');
     setTrailId(defaultTrailId || trails.find((t) => !t.archived)?.id || 0);
-    setNestedMode('internal');
-    setSessionTitle('Aulas');
+    setModules(modulesProp);
+    if (existingCourseId && defaultModuleId) {
+      setSessionMode('existing');
+      setTargetModuleId(defaultModuleId);
+      setNewSessionTitle('');
+      setNestedMode('internal');
+      const found = modulesProp.find((m) => m.id === defaultModuleId);
+      setSessionTitle(found?.title || 'Aulas');
+    } else if (existingCourseId && defaultCreateNewSession) {
+      setSessionMode('new');
+      setTargetModuleId(modulesProp[0]?.id || 0);
+      setNewSessionTitle('');
+      setNestedMode('internal');
+      setSessionTitle('Aulas');
+    } else if (existingCourseId) {
+      setSessionMode('new');
+      setTargetModuleId(modulesProp[0]?.id || 0);
+      setNewSessionTitle('');
+      setNestedMode('internal');
+      setSessionTitle(modulesProp[0]?.title || 'Aulas');
+    } else {
+      setSessionMode('auto');
+      setTargetModuleId(0);
+      setNewSessionTitle('');
+      setNestedMode('internal');
+      setSessionTitle('Aulas');
+    }
     setCopyFiles(false);
     setItems([]);
     setError('');
-  }, [open, defaultTrailId, trails]);
+  }, [open, defaultTrailId, trails, existingCourseId, defaultModuleId, defaultCreateNewSession, modulesProp]);
+
+  useEffect(() => {
+    if (!open || !existingCourseId) return;
+    let cancelled = false;
+    apiFetch<CourseDetailResponse>(`/api/admin/courses/${existingCourseId}`)
+      .then((res) => {
+        if (cancelled) return;
+        setModules(res.modules || []);
+        if (!defaultModuleId && res.modules.length > 0) {
+          setTargetModuleId((prev) => prev || res.modules[0].id);
+        }
+      })
+      .catch(() => {
+        // Fallback to passed modules prop
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, existingCourseId, defaultModuleId]);
 
   if (!open) return null;
 
@@ -73,20 +127,37 @@ export function FolderImportModal({
       setError('Selecione uma trilha ativa antes de importar.');
       return;
     }
+    const resolvedNewSession =
+      existingCourseId && sessionMode === 'new'
+        ? (newSessionTitle.trim() || fallbackTitle || 'Nova Sessão').trim()
+        : '';
+    const resolvedTargetModId =
+      existingCourseId && sessionMode === 'existing' && targetModuleId ? targetModuleId : undefined;
+    if (existingCourseId && sessionMode === 'existing' && !resolvedTargetModId) {
+      setError('Selecione a sessão de destino.');
+      return;
+    }
     setError('');
     setImporting(true);
     try {
+      const effectiveMode =
+        resolvedTargetModId || resolvedNewSession ? 'internal' : nestedMode;
+      const effectiveSessionTitle = resolvedTargetModId
+        ? modules.find((m) => m.id === resolvedTargetModId)?.title || 'Sessão'
+        : resolvedNewSession || sessionTitle.trim() || 'Aulas';
       const res = await apiFetch<{ course_id: number; imported: number; module_count?: number }>(
         '/api/admin/courses/import-folder',
         {
           method: 'POST',
           body: JSON.stringify({
             course_id: existingCourseId || undefined,
+            target_module_id: resolvedTargetModId,
+            new_session_title: resolvedNewSession || undefined,
             folder: targetItems?.length ? undefined : targetFolder,
             title: resolvedTitle || undefined,
             trail_id: trailId,
-            nested_mode: nestedMode,
-            session_title: sessionTitle.trim() || 'Aulas',
+            nested_mode: effectiveMode,
+            session_title: effectiveSessionTitle,
             copy_files: copyFiles,
             items: targetItems,
           }),
@@ -109,14 +180,25 @@ export function FolderImportModal({
     setError('');
     setScanning(true);
     try {
+      const folderParts = targetFolder.replace(/["']/g, '').split(/[/\\]/).filter(Boolean);
+      const fallbackName = folderParts[folderParts.length - 1] || 'Nova Sessão';
+      const forcedTarget = Boolean(existingCourseId && sessionMode !== 'auto');
+      const effectiveMode = forcedTarget ? 'internal' : modeOverride || nestedMode;
+      const effectiveSession =
+        sessionOverride ??
+        (existingCourseId && sessionMode === 'existing'
+          ? modules.find((m) => m.id === targetModuleId)?.title || 'Sessão'
+          : existingCourseId && sessionMode === 'new'
+            ? newSessionTitle.trim() || fallbackName
+            : sessionTitle);
       const res = await apiFetch<{ root: string; items: ScannedFolderItem[] }>(
         '/api/admin/courses/scan-folder',
         {
           method: 'POST',
           body: JSON.stringify({
             folder: targetFolder,
-            nested_mode: modeOverride || nestedMode,
-            session_title: (sessionOverride ?? sessionTitle).trim() || 'Aulas',
+            nested_mode: effectiveMode,
+            session_title: effectiveSession.trim() || 'Aulas',
           }),
         },
       );
@@ -125,6 +207,10 @@ export function FolderImportModal({
       if (!existingCourseId && !courseTitle.trim()) {
         const parts = res.root.split(/[/\\]/).filter(Boolean);
         setCourseTitle(parts[parts.length - 1] || 'Novo Curso');
+      }
+      if (existingCourseId && sessionMode === 'new' && !newSessionTitle.trim()) {
+        const parts = res.root.split(/[/\\]/).filter(Boolean);
+        setNewSessionTitle(parts[parts.length - 1] || 'Nova Sessão');
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Erro ao escanear pasta.');
@@ -220,6 +306,112 @@ export function FolderImportModal({
           {error && (
             <div className="rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-sm text-[var(--danger)]">
               {error}
+            </div>
+          )}
+
+          {existingCourseId && (
+            <div className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--surface-muted)]/40 p-4">
+              <span className="block text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                Destino das aulas neste curso
+              </span>
+              <div className="grid gap-2 sm:grid-cols-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSessionMode('existing');
+                    if (!targetModuleId && modules[0]) setTargetModuleId(modules[0].id);
+                    if (folder.trim() && items.length > 0) {
+                      const mod = modules.find((m) => m.id === (targetModuleId || modules[0]?.id));
+                      void scanPath(folder, 'internal', mod?.title || 'Sessão');
+                    }
+                  }}
+                  className={`rounded-xl border p-2.5 text-left text-xs transition ${
+                    sessionMode === 'existing'
+                      ? 'border-[var(--accent)] bg-[var(--surface)] font-bold text-[var(--ink)] ring-1 ring-[var(--accent)]/40'
+                      : 'border-[var(--line)] bg-[var(--surface)]/70 text-[var(--muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  Sessão já existente
+                  <span className="mt-0.5 block text-[10px] font-normal text-[var(--muted)]">
+                    Importa tudo direto para uma sessão escolhida
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSessionMode('new');
+                    if (folder.trim() && items.length > 0) {
+                      void scanPath(folder, 'internal', newSessionTitle.trim() || 'Nova Sessão');
+                    }
+                  }}
+                  className={`rounded-xl border p-2.5 text-left text-xs transition ${
+                    sessionMode === 'new'
+                      ? 'border-[var(--accent)] bg-[var(--surface)] font-bold text-[var(--ink)] ring-1 ring-[var(--accent)]/40'
+                      : 'border-[var(--line)] bg-[var(--surface)]/70 text-[var(--muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  + Criar Nova Sessão agora
+                  <span className="mt-0.5 block text-[10px] font-normal text-[var(--muted)]">
+                    Cria uma sessão nova e importa a pasta inteira dentro dela
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSessionMode('auto')}
+                  className={`rounded-xl border p-2.5 text-left text-xs transition ${
+                    sessionMode === 'auto'
+                      ? 'border-[var(--accent)] bg-[var(--surface)] font-bold text-[var(--ink)] ring-1 ring-[var(--accent)]/40'
+                      : 'border-[var(--line)] bg-[var(--surface)]/70 text-[var(--muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  Subpastas = Múltiplas Sessões
+                  <span className="mt-0.5 block text-[10px] font-normal text-[var(--muted)]">
+                    Cria sessões automaticamente pelos nomes das pastas
+                  </span>
+                </button>
+              </div>
+
+              {sessionMode === 'existing' && (
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-[var(--ink)]">
+                    Qual sessão receberá esta pasta? (subpastas viram Módulos Internos)
+                  </span>
+                  <select
+                    value={targetModuleId}
+                    onChange={(e) => {
+                      const nextId = Number(e.target.value);
+                      setTargetModuleId(nextId);
+                      const mod = modules.find((m) => m.id === nextId);
+                      if (mod) setSessionTitle(mod.title);
+                      if (folder.trim() && items.length > 0 && mod) {
+                        void scanPath(folder, 'internal', mod.title);
+                      }
+                    }}
+                    className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--ink)]"
+                  >
+                    {modules.map((m, idx) => (
+                      <option key={m.id} value={m.id}>
+                        Sessão {idx + 1}: {m.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              {sessionMode === 'new' && (
+                <label className="block space-y-1">
+                  <span className="text-xs font-semibold text-[var(--ink)]">
+                    Nome da Nova Sessão (opcional — usa o nome da pasta se vazio)
+                  </span>
+                  <input
+                    type="text"
+                    value={newSessionTitle}
+                    onChange={(e) => setNewSessionTitle(e.target.value)}
+                    placeholder="Ex: Sessão 2: Introdução aos fundamentos de desenho"
+                    className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--ink)]"
+                  />
+                </label>
+              )}
             </div>
           )}
 

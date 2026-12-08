@@ -623,6 +623,33 @@ class OfflineFlow(unittest.TestCase):
             int_admin = client.get(f"/api/admin/courses/{int_cid}", headers=headers).get_json()
             self.assertEqual(int_admin["modules"][0]["topics"], ["01 Intro", "02 Avancado / 03 Topico"])
 
+            # Import folder directly into an existing Session 2 (`target_module_id`) and a brand-new Session 3 (`new_session_title`)
+            s2_mod = client.post(
+                "/api/admin/modules",
+                json={"course_id": int_cid, "title": "Sessão 2: Fundamentos"},
+                headers=headers,
+            ).get_json()["id"]
+            s2_imp = client.post(
+                "/api/admin/courses/import-folder",
+                json={"course_id": int_cid, "target_module_id": s2_mod, "folder": str(bulk_dir)},
+                headers=headers,
+            )
+            self.assertEqual(s2_imp.status_code, 201)
+            s3_imp = client.post(
+                "/api/admin/courses/import-folder",
+                json={"course_id": int_cid, "new_session_title": "Sessão 3: Bônus", "folder": str(bulk_dir)},
+                headers=headers,
+            )
+            self.assertEqual(s3_imp.status_code, 201)
+            int_after = client.get(f"/api/admin/courses/{int_cid}", headers=headers).get_json()
+            self.assertEqual(
+                [m["title"] for m in int_after["modules"]],
+                ["Aulas", "Sessão 2: Fundamentos", "Sessão 3: Bônus"],
+            )
+            self.assertEqual(int_after["modules"][1]["topics"], ["01 Intro", "02 Avancado / 03 Topico"])
+            self.assertEqual(int_after["modules"][2]["topics"], ["01 Intro", "02 Avancado / 03 Topico"])
+            self.assertEqual(len(int_after["lessons"]), 12)
+
             # 9. Custom portal_categories, N:N Guided Trilhas (kind='trilha'), trail_courses & sequential locks
             cat_res = client.post(
                 "/api/admin/categories",

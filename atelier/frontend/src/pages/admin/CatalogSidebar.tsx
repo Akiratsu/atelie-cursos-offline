@@ -257,30 +257,90 @@ export function CatalogSidebar({
           ) : (
             <div className="space-y-0.5">
               {guidedTrails
-                .filter((t) => !term || t.title.toLowerCase().includes(term))
+                .filter(
+                  (t) =>
+                    !term ||
+                    t.title.toLowerCase().includes(term) ||
+                    (trailCoursesMap.get(t.id) || []).some((cid) =>
+                      catalog.courses
+                        .find((c) => c.id === cid)
+                        ?.title.toLowerCase()
+                        .includes(term),
+                    ),
+                )
                 .map((trail) => {
-                  const linkedCount =
-                    trailCoursesMap.get(trail.id)?.length ||
-                    catalog.courses.filter((c) => c.trail_id === trail.id).length;
+                  const linkIds = trailCoursesMap.get(trail.id) || [];
+                  const stepCourses = linkIds.length
+                    ? linkIds
+                        .map((cid) => catalog.courses.find((c) => c.id === cid))
+                        .filter((c): c is NonNullable<typeof c> => Boolean(c))
+                    : catalog.courses.filter((c) => c.trail_id === trail.id);
+                  const tOpen = term ? true : !collapsed[`gt-${trail.id}`];
                   return (
-                    <button
-                      key={`guided-${trail.id}`}
-                      type="button"
-                      onClick={() => onSelectTrail(trail.id)}
-                      className={`flex w-full items-center justify-between gap-1.5 rounded-xl px-2.5 py-1.5 text-left text-xs transition ${
-                        selectedTrailId === trail.id
-                          ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
-                          : 'text-[var(--ink)] hover:bg-[var(--surface-muted)]'
-                      }`}
-                    >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <span className="shrink-0 text-sm">{trail.icon || '🧭'}</span>
-                        <span className="truncate">{trail.title}</span>
-                      </span>
-                      <span className="shrink-0 text-[10px] text-[var(--muted)]">
-                        {linkedCount}
-                      </span>
-                    </button>
+                    <div key={`guided-${trail.id}`} className="space-y-0.5">
+                      <div
+                        className={`flex items-center gap-1 rounded-xl px-1.5 py-1.5 text-xs transition ${
+                          selectedTrailId === trail.id && !selectedCourseId
+                            ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                            : 'text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggle(`gt-${trail.id}`)}
+                          className="rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                          aria-label="Expandir etapas da trilha"
+                        >
+                          {tOpen ? (
+                            <ChevronDown className="h-3 w-3" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSelectTrail(trail.id)}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                        >
+                          <span className="shrink-0 text-sm">{trail.icon || '🧭'}</span>
+                          <span className="truncate">{trail.title}</span>
+                        </button>
+                        <span className="shrink-0 text-[10px] text-[var(--muted)]">
+                          {stepCourses.length}
+                        </span>
+                      </div>
+
+                      {tOpen && stepCourses.length > 0 && (
+                        <div className="ml-4 space-y-0.5 border-l border-[var(--line)] pl-2">
+                          {stepCourses.map((course) => (
+                            <button
+                              key={`gt-${trail.id}-c-${course.id}`}
+                              type="button"
+                              onClick={() => onSelectCourse(course.id)}
+                              className={`flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-left text-xs transition ${
+                                selectedCourseId === course.id
+                                  ? 'bg-[var(--accent)] font-semibold text-white'
+                                  : 'text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]'
+                              }`}
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <BookOpen className="h-3 w-3 shrink-0" />
+                                <span className="truncate">{course.title}</span>
+                              </span>
+                              <span
+                                className={`shrink-0 text-[10px] ${
+                                  selectedCourseId === course.id
+                                    ? 'text-white/80'
+                                    : 'text-[var(--muted)]'
+                                }`}
+                              >
+                                {course.lesson_count}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
             </div>

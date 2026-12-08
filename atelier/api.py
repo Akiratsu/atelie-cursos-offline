@@ -1701,22 +1701,40 @@ def api_scan_folder():
 def api_import_folder():
     data = _payload()
     course_id = _int_or_none(data.get("course_id"))
+    target_module_id = _int_or_none(data.get("target_module_id"))
+    new_session_title = _field(data, "new_session_title")[:255]
     folder_input = _field(data, "folder")
     nested_mode = _field(data, "nested_mode") or "split"
     session_title = _field(data, "session_title") or "Aulas"
     copy_files = bool(data.get("copy_files"))
     items = data.get("items") or []
     try:
-        root_hint = None
+        root_hint = Path(folder_input).expanduser() if folder_input else None
+        effective_mode = "internal" if (target_module_id or new_session_title) else nested_mode
+        if new_session_title and not session_title:
+            session_title = new_session_title
         if not items and folder_input:
             root_hint, items = _build_scanned_folder_items(
-                folder_input, nested_mode=nested_mode, session_title=session_title
+                folder_input, nested_mode=effective_mode, session_title=session_title
             )
         if not items:
             return jsonify(error="Nenhum vídeo selecionado para importar."), 400
         with staged_uploads(), db() as connection:
+            fixed_module_id = None
+            fixed_module_title = ""
             if course_id:
                 get("courses", course_id)
+                if target_module_id:
+                    mod_row = get("modules", target_module_id)
+                    if mod_row["course"] != course_id:
+                        return jsonify(error="A sessão selecionada não pertence a este curso."), 400
+                    fixed_module_id = target_module_id
+                    fixed_module_title = mod_row["title"]
+                elif new_session_title:
+                    fixed_module_id = named_group(
+                        connection, "modules", "course", course_id, new_session_title
+                    )
+                    fixed_module_title = new_session_title
             else:
                 title = _field(data, "title") or (root_hint.name if root_hint else "")
                 trail_id = _int_or_none(data.get("trail_id"))
@@ -1752,9 +1770,13 @@ def api_import_folder():
                 if not video_path.is_absolute() or not video_path.is_file():
                     continue
                 lesson_title = str(item.get("title") or video_path.stem).strip()[:300]
-                module_name = str(item.get("module") or "Aulas").strip()[:255] or "Aulas"
+                if fixed_module_id:
+                    module_id = fixed_module_id
+                    module_name = fixed_module_title
+                else:
+                    module_name = str(item.get("module") or "Aulas").strip()[:255] or "Aulas"
+                    module_id = named_group(connection, "modules", "course", course_id, module_name)
                 topic_name = str(item.get("topic") or "").strip()[:160]
-                module_id = named_group(connection, "modules", "course", course_id, module_name)
                 touched_modules.add(module_id)
                 if topic_name:
                     _ensure_module_topic(connection, module_id, topic_name)

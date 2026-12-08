@@ -228,6 +228,7 @@ interface SortableModuleCardProps {
   totalModules: number;
   lessons: LessonDetail[];
   onAddLesson: (moduleId: number, defaultTopic?: string) => void;
+  onImportFolder: (moduleId: number) => void;
   onEditLesson: (lesson: LessonDetail) => void;
   onDeleteLesson: (lesson: LessonDetail) => void;
   onWhisperLesson: (lesson: LessonDetail) => void;
@@ -247,6 +248,7 @@ function SortableModuleCard({
   totalModules,
   lessons,
   onAddLesson,
+  onImportFolder,
   onEditLesson,
   onDeleteLesson,
   onWhisperLesson,
@@ -391,6 +393,15 @@ function SortableModuleCard({
               : module.copilot.trim()
                 ? 'Copiloto IA'
                 : '+ Copiloto IA'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onImportFolder(module.id)}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/35 bg-[var(--surface)] px-2.5 py-1 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            title="Importar pasta inteira do PC direto nesta sessão"
+          >
+            <FolderUp className="h-3.5 w-3.5 text-[var(--accent)]" />
+            Importar Pasta
           </button>
           <button
             type="button"
@@ -867,7 +878,7 @@ function SortableModuleCard({
 interface CourseWorkspaceProps {
   courseId: number;
   onEditCourse: () => void;
-  onOpenFolderImport: () => void;
+  onOpenFolderImport: (opts?: { moduleId?: number; createNewSession?: boolean }) => void;
   onDeleteCourse: () => void;
   onCatalogChanged: () => void;
 }
@@ -913,6 +924,17 @@ export function CourseWorkspace({
     setLoading(true);
     void loadCourse();
   }, [loadCourse]);
+
+  useEffect(() => {
+    const onRefresh = (e: Event) => {
+      const custom = e as CustomEvent<{ courseId?: number }>;
+      if (!custom.detail?.courseId || custom.detail.courseId === courseId) {
+        void loadCourse();
+      }
+    };
+    window.addEventListener('atelie:course-changed', onRefresh);
+    return () => window.removeEventListener('atelie:course-changed', onRefresh);
+  }, [courseId, loadCourse]);
 
   // Poll live job statuses while any Whisper/OCR job is active
   useEffect(() => {
@@ -1160,7 +1182,7 @@ export function CourseWorkspace({
 
             <button
               type="button"
-              onClick={onOpenFolderImport}
+              onClick={() => onOpenFolderImport()}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)]"
             >
               <FolderUp className="h-4 w-4" />
@@ -1251,7 +1273,7 @@ export function CourseWorkspace({
           type="text"
           value={newModuleTitle}
           onChange={(e) => setNewModuleTitle(e.target.value)}
-          placeholder="Nova Sessão / Módulo externo (ex: Módulo 01 — Fundamentos)..."
+          placeholder="Nova Sessão / Módulo externo (ex: Sessão 2 — Fundamentos)..."
           className="min-w-[220px] flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
         />
         <button
@@ -1260,6 +1282,15 @@ export function CourseWorkspace({
         >
           <Plus className="h-4 w-4" />
           Adicionar Módulo / Sessão
+        </button>
+        <button
+          type="button"
+          onClick={() => onOpenFolderImport({ createNewSession: true })}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+          title="Criar uma nova sessão e importar uma pasta inteira do PC em 1 clique"
+        >
+          <FolderUp className="h-4 w-4" />
+          + Nova Sessão de Pasta
         </button>
       </form>
 
@@ -1287,6 +1318,7 @@ export function CourseWorkspace({
                   setDefaultTopic(topicName || '');
                   setLessonModalOpen(true);
                 }}
+                onImportFolder={(modId) => onOpenFolderImport({ moduleId: modId })}
                 onEditLesson={(lesson) => {
                   setEditingLesson(lesson);
                   setDefaultModuleId(lesson.module_id);
