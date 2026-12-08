@@ -5,13 +5,17 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   FileText,
   Flame,
   History,
   Lock,
   MapPin,
+  Minus,
   Play,
+  Plus,
   Search,
   Settings,
   Sparkles,
@@ -21,6 +25,184 @@ import { apiFetch } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import type { StudentLibraryResponse } from '../../types';
 import { formatDuration } from '../../utils/format';
+
+const GAP_PRESETS = [
+  { label: '8px', px: 8 },
+  { label: '12px', px: 12 },
+  { label: '16px', px: 16 },
+  { label: '24px', px: 24 },
+  { label: '32px', px: 32 },
+];
+
+const CARD_SIZE_PRESETS = [
+  {
+    label: 'PP',
+    width: 155,
+    gridClass: 'grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-7 xl:grid-cols-8',
+  },
+  {
+    label: 'P',
+    width: 180,
+    gridClass: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-7',
+  },
+  {
+    label: 'M',
+    width: 210,
+    gridClass: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6',
+  },
+  {
+    label: 'G',
+    width: 245,
+    gridClass: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-4 xl:grid-cols-5',
+  },
+  {
+    label: 'GG',
+    width: 285,
+    gridClass: 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4',
+  },
+];
+
+interface CourseCarouselRowProps {
+  shelfKey: string;
+  title: string;
+  count: number;
+  courses: StudentLibraryResponse['courses'];
+  gapPx: number;
+  cardWidth: number;
+  gridClass: string;
+  collapsed: boolean;
+  showAll: boolean;
+  onToggleCollapse: () => void;
+  onToggleShowAll: () => void;
+  renderCard: (
+    course: StudentLibraryResponse['courses'][number],
+    inCarousel: boolean,
+  ) => React.ReactNode;
+}
+
+function CourseCarouselRow({
+  title,
+  count,
+  courses,
+  gapPx,
+  cardWidth,
+  gridClass,
+  collapsed,
+  showAll,
+  onToggleCollapse,
+  onToggleShowAll,
+  renderCard,
+}: CourseCarouselRowProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [canLeft, setCanLeft] = useState(false);
+  const [canRight, setCanRight] = useState(false);
+
+  const updateScrollArrows = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || collapsed || showAll) {
+      setCanLeft(false);
+      setCanRight(false);
+      return;
+    }
+    setCanLeft(el.scrollLeft > 8);
+    setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 8);
+  }, [collapsed, showAll]);
+
+  useEffect(() => {
+    updateScrollArrows();
+    const el = scrollRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => updateScrollArrows());
+    ro.observe(el);
+    window.addEventListener('resize', updateScrollArrows);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', updateScrollArrows);
+    };
+  }, [updateScrollArrows, courses.length, gapPx, cardWidth]);
+
+  const scrollByStep = (direction: -1 | 1) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const step = Math.max(cardWidth * 2, el.clientWidth * 0.72);
+    el.scrollBy({ left: direction * step, behavior: 'smooth' });
+  };
+
+  return (
+    <div className="border-t border-[var(--line)] pt-5 first:border-t-0 first:pt-0">
+      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            className="group inline-flex items-center gap-2 text-left text-lg font-bold text-[var(--ink)] transition hover:text-[var(--accent)]"
+          >
+            {collapsed ? (
+              <ChevronRight className="h-4 w-4 shrink-0 text-[var(--muted)] transition group-hover:text-[var(--accent)]" />
+            ) : (
+              <ChevronDown className="h-4 w-4 shrink-0 text-[var(--muted)] transition group-hover:text-[var(--accent)]" />
+            )}
+            <span style={{ fontFamily: 'var(--font-serif)' }}>{title}</span>
+            <span className="text-xs font-normal text-[var(--muted)]">({count})</span>
+          </button>
+
+          {!collapsed && courses.length > 0 && (
+            <button
+              type="button"
+              onClick={onToggleShowAll}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-bold tracking-wider text-[var(--muted)] uppercase transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+            >
+              <ChevronRight
+                className={`h-3 w-3 transition-transform ${showAll ? 'rotate-90' : ''}`}
+              />
+              {showAll ? 'VER CARROSSEL' : 'VER TUDO'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!collapsed &&
+        (showAll ? (
+          <div className={`grid ${gridClass}`} style={{ gap: `${gapPx}px` }}>
+            {courses.map((c) => renderCard(c, false))}
+          </div>
+        ) : (
+          <div className="group/row relative">
+            {canLeft && (
+              <button
+                type="button"
+                onClick={() => scrollByStep(-1)}
+                aria-label={`Rolar ${title} para esquerda`}
+                className="absolute top-1/2 left-2 z-20 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-xl border border-white/20 bg-black/70 text-white shadow-xl backdrop-blur-md transition hover:scale-105 hover:bg-black/90"
+              >
+                <ChevronLeft className="h-5 w-5" />
+              </button>
+            )}
+
+            <div
+              ref={scrollRef}
+              onScroll={updateScrollArrows}
+              className="flex items-stretch overflow-x-auto scroll-smooth pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              style={{ gap: `${gapPx}px` }}
+            >
+              {courses.map((c) => renderCard(c, true))}
+            </div>
+
+            {canRight && (
+              <button
+                type="button"
+                onClick={() => scrollByStep(1)}
+                aria-label={`Rolar ${title} para direita`}
+                className="absolute top-1/2 right-2 z-20 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-xl border border-white/20 bg-black/70 text-white shadow-xl backdrop-blur-md transition hover:scale-105 hover:bg-black/90"
+              >
+                <ChevronRight className="h-5 w-5" />
+              </button>
+            )}
+          </div>
+        ))}
+    </div>
+  );
+}
 
 export function LibraryPage() {
   const { user, stats } = useAuth();
@@ -38,6 +220,49 @@ export function LibraryPage() {
   const [loading, setLoading] = useState(true);
   const [activeTrailVersion, setActiveTrailVersion] = useState(0);
   const [lockedHint, setLockedHint] = useState<string | null>(null);
+  const [gapIndex, setGapIndex] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('atelie-card-gap-idx'));
+    return Number.isFinite(saved) && saved >= 0 && saved < GAP_PRESETS.length ? saved : 2;
+  });
+  const [sizeIndex, setSizeIndex] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('atelie-card-size-idx'));
+    return Number.isFinite(saved) && saved >= 0 && saved < CARD_SIZE_PRESETS.length ? saved : 2;
+  });
+  const [collapsedShelves, setCollapsedShelves] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('atelie-collapsed-shelves');
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const toggleCollapsedShelf = (key: string) => {
+    setCollapsedShelves((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      localStorage.setItem('atelie-collapsed-shelves', JSON.stringify(next));
+      return next;
+    });
+  };
+  const [showAllShelves, setShowAllShelves] = useState<Record<string, boolean>>({});
+
+  const updateGapIndex = (delta: -1 | 1) => {
+    setGapIndex((prev) => {
+      const next = Math.max(0, Math.min(GAP_PRESETS.length - 1, prev + delta));
+      localStorage.setItem('atelie-card-gap-idx', String(next));
+      return next;
+    });
+  };
+
+  const updateSizeIndex = (delta: -1 | 1) => {
+    setSizeIndex((prev) => {
+      const next = Math.max(0, Math.min(CARD_SIZE_PRESETS.length - 1, prev + delta));
+      localStorage.setItem('atelie-card-size-idx', String(next));
+      return next;
+    });
+  };
+
+  const gapPx = GAP_PRESETS[gapIndex]?.px ?? 16;
+  const sizePreset = CARD_SIZE_PRESETS[sizeIndex] ?? CARD_SIZE_PRESETS[2];
 
   useEffect(() => {
     setSearchDraft(queryTerm);
@@ -123,7 +348,10 @@ export function LibraryPage() {
     sGroup.courses.push(course);
   }
 
-  const renderCourseCard = (course: StudentLibraryResponse['courses'][number]) => {
+  const renderCourseCard = (
+    course: StudentLibraryResponse['courses'][number],
+    inCarousel = false,
+  ) => {
     const pct = course.total > 0 ? Math.round((course.done * 100) / course.total) : 0;
     const courseHref =
       course.should_show_modules === false && course.resume_lesson_id
@@ -133,7 +361,10 @@ export function LibraryPage() {
       <Link
         key={course.id}
         to={courseHref}
-        className="group relative flex aspect-[607/1080] flex-col justify-end overflow-hidden rounded-2xl border border-[var(--line)] bg-gradient-to-br from-[#2a2457] via-[#1b173c] to-[#0f0d24] text-white shadow-sm transition hover:-translate-y-1 hover:border-[var(--accent)] hover:shadow-xl"
+        style={inCarousel ? { width: `${sizePreset.width}px` } : undefined}
+        className={`group relative flex aspect-[607/1080] flex-col justify-end overflow-hidden rounded-2xl border border-[var(--line)] bg-gradient-to-br from-[#2a2457] via-[#1b173c] to-[#0f0d24] text-white shadow-sm transition hover:-translate-y-1 hover:border-[var(--accent)] hover:shadow-xl ${
+          inCarousel ? 'shrink-0' : 'w-full'
+        }`}
       >
         {course.cover_url ? (
           <img
@@ -296,6 +527,58 @@ export function LibraryPage() {
               );
             })}
           </div>
+
+          {!mode && !queryTerm && !trailId && trailGroups.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-xs">
+              <span className="text-[11px] font-medium text-[var(--muted)]">Espaço:</span>
+              <button
+                type="button"
+                onClick={() => updateGapIndex(-1)}
+                disabled={gapIndex === 0}
+                title="Diminuir espaçamento entre cards"
+                className="rounded-md p-1 text-[var(--ink)] hover:bg-[var(--surface-muted)] disabled:opacity-35"
+              >
+                <Minus className="h-3 w-3" />
+              </button>
+              <span className="min-w-[28px] text-center text-[11px] font-bold text-[var(--ink)]">
+                {gapPx}px
+              </span>
+              <button
+                type="button"
+                onClick={() => updateGapIndex(1)}
+                disabled={gapIndex === GAP_PRESETS.length - 1}
+                title="Aumentar espaçamento entre cards"
+                className="rounded-md p-1 text-[var(--ink)] hover:bg-[var(--surface-muted)] disabled:opacity-35"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+
+              <span className="mx-0.5 h-3.5 w-px bg-[var(--line)]" />
+
+              <span className="text-[11px] font-medium text-[var(--muted)]">Card:</span>
+              <button
+                type="button"
+                onClick={() => updateSizeIndex(-1)}
+                disabled={sizeIndex === 0}
+                title="Diminuir tamanho dos cards"
+                className="rounded-md p-1 text-[var(--ink)] hover:bg-[var(--surface-muted)] disabled:opacity-35"
+              >
+                <Minus className="h-3 w-3" />
+              </button>
+              <span className="min-w-[20px] text-center text-[11px] font-bold text-[var(--ink)]">
+                {sizePreset.label}
+              </span>
+              <button
+                type="button"
+                onClick={() => updateSizeIndex(1)}
+                disabled={sizeIndex === CARD_SIZE_PRESETS.length - 1}
+                title="Aumentar tamanho dos cards"
+                className="rounded-md p-1 text-[var(--ink)] hover:bg-[var(--surface-muted)] disabled:opacity-35"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+            </div>
+          )}
         </div>
 
         <form onSubmit={handleSearch} className="flex w-full max-w-sm items-center gap-2">
@@ -732,7 +1015,7 @@ export function LibraryPage() {
                   Caminhos guiados passo a passo
                 </span>
               </div>
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3" style={{ gap: `${gapPx}px` }}>
                 {data.trails.map((trail) => {
                   const storageKey = data.current_formation
                     ? `atelie-active-trail-${data.current_formation.id}`
@@ -805,43 +1088,94 @@ export function LibraryPage() {
               )}
             </div>
           ) : (
-            <div className="space-y-9">
-              {trailGroups.map((group) => (
-                <section key={group.trailId} className="space-y-5">
-                  <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] pb-2">
-                    <h2
-                      className="text-xl font-bold text-[var(--ink)]"
+            <div className="space-y-6">
+              {trailGroups.map((group) => {
+                const hasNamedSections = group.sections.some((s) => Boolean(s.sectionTitle));
+                if (!hasNamedSections) {
+                  const shelfKey = `trail-${group.trailId}`;
+                  const flatCourses = group.sections.flatMap((s) => s.courses);
+                  return (
+                    <CourseCarouselRow
+                      key={shelfKey}
+                      shelfKey={shelfKey}
+                      title={group.trailTitle}
+                      count={flatCourses.length}
+                      courses={flatCourses}
+                      gapPx={gapPx}
+                      cardWidth={sizePreset.width}
+                      gridClass={sizePreset.gridClass}
+                      collapsed={Boolean(collapsedShelves[shelfKey])}
+                      showAll={Boolean(showAllShelves[shelfKey])}
+                      onToggleCollapse={() => toggleCollapsedShelf(shelfKey)}
+                      onToggleShowAll={() =>
+                        setShowAllShelves((prev) => ({
+                          ...prev,
+                          [shelfKey]: !prev[shelfKey],
+                        }))
+                      }
+                      renderCard={renderCourseCard}
+                    />
+                  );
+                }
+
+                const groupKey = `group-${group.trailId}`;
+                const groupCollapsed = Boolean(collapsedShelves[groupKey]);
+                return (
+                  <section
+                    key={group.trailId}
+                    className="space-y-4 border-t border-[var(--line)] pt-5 first:border-t-0 first:pt-0"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleCollapsedShelf(groupKey)}
+                      className="group inline-flex items-center gap-2 text-left text-xl font-bold text-[var(--ink)] transition hover:text-[var(--accent)]"
                       style={{ fontFamily: 'var(--font-serif)' }}
                     >
-                      {group.trailTitle}
-                    </h2>
-                  </div>
+                      {groupCollapsed ? (
+                        <ChevronRight className="h-4 w-4 text-[var(--muted)] group-hover:text-[var(--accent)]" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4 text-[var(--muted)] group-hover:text-[var(--accent)]" />
+                      )}
+                      <span>{group.trailTitle}</span>
+                    </button>
 
-                  {group.sections.map((section) =>
-                    section.sectionTitle ? (
-                      <details key={section.sectionKey} open className="group space-y-3">
-                        <summary className="flex cursor-pointer list-none items-center gap-2 text-base font-bold text-[var(--ink)]">
-                          <ChevronDown className="h-4 w-4 text-[var(--accent)] transition group-open:rotate-0 -rotate-90" />
-                          <span>{section.sectionTitle}</span>
-                          <span className="text-xs font-normal text-[var(--muted)]">
-                            ({section.courses.length})
-                          </span>
-                        </summary>
-                        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
-                          {section.courses.map(renderCourseCard)}
-                        </div>
-                      </details>
-                    ) : (
-                      <div
-                        key={section.sectionKey}
-                        className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
-                      >
-                        {section.courses.map(renderCourseCard)}
+                    {!groupCollapsed && (
+                      <div className="space-y-5">
+                        {group.sections.map((section) => {
+                          const shelfKey = `trail-${group.trailId}-${section.sectionKey}`;
+                          return (
+                            <CourseCarouselRow
+                              key={shelfKey}
+                              shelfKey={shelfKey}
+                              title={section.sectionTitle || 'Geral'}
+                              count={section.courses.length}
+                              courses={section.courses}
+                              gapPx={gapPx}
+                              cardWidth={sizePreset.width}
+                              gridClass={sizePreset.gridClass}
+                              collapsed={Boolean(collapsedShelves[shelfKey])}
+                              showAll={Boolean(showAllShelves[shelfKey])}
+                              onToggleCollapse={() =>
+                                setCollapsedShelves((prev) => ({
+                                  ...prev,
+                                  [shelfKey]: !prev[shelfKey],
+                                }))
+                              }
+                              onToggleShowAll={() =>
+                                setShowAllShelves((prev) => ({
+                                  ...prev,
+                                  [shelfKey]: !prev[shelfKey],
+                                }))
+                              }
+                              renderCard={renderCourseCard}
+                            />
+                          );
+                        })}
                       </div>
-                    ),
-                  )}
-                </section>
-              ))}
+                    )}
+                  </section>
+                );
+              })}
             </div>
           )}
         </>

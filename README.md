@@ -9,7 +9,7 @@ Plataforma web **100% local e offline** para organizar e estudar acervos complet
 ## Principais Recursos
 
 ### Área do Aluno
-* **Hierarquia em 4 camadas:** **Formações / Especializações / Trilhas Guiadas + Categorias Personalizadas** (com seletor dinâmico no topo esquerdo e `/formacoes`) → **Trilhas Guiadas compartilháveis (N:N)** (`/trilha/:id` com banner hero, `Ver caminho`, trilha do tempo vertical por seções, passos circulares horizontais `▶` `COMEÇAR` / `✓` `CONCLUÍDO` / `🔒` bloqueio sequencial) → **Cursos** → **Dupla Camada de Módulos**:
+* **Hierarquia em 4 camadas:** **Formações / Especializações / Trilhas Guiadas + Categorias Personalizadas** (com seletor dinâmico no topo esquerdo e `/formacoes`) → **Prateleiras em Carrossel Horizontal estilo Netflix/`ibe.IA`** (seções recolhíveis, setas laterais automáticas `‹` / `›`, atalho **`VER TUDO`** para expandir em grade e controles **`Espaço (-/+)`** e **`Card (PP..GG)`** salvos no navegador) → **Trilhas Guiadas compartilháveis (N:N)** (`/trilha/:id` com banner hero, `Ver caminho`, trilha do tempo vertical por seções, passos circulares horizontais `▶` `COMEÇAR` / `✓` `CONCLUÍDO` / `🔒` bloqueio sequencial) → **Cursos** → **Dupla Camada de Módulos**:
   * **Sessões:** cursos com **1 sessão** abrem direto no player com os módulos internos disponíveis; cursos com **2+ sessões** exibem a **aba Sessões** e cada card abre direto no player isolado daquela sessão.
   * **Módulos Internos:** seções recolhíveis na barra lateral do player (`INTRODUÇÃO`, `ENTENDENDO O MCP`, etc.) respeitando a ordem definida no Admin.
 * **Player LMS Offline ([`muxinc/media-chrome`](https://github.com/muxinc/media-chrome)):**
