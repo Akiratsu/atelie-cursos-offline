@@ -1005,6 +1005,8 @@ def api_create_category():
     slug = _slugify_category(_field(data, "slug") or label)
     if not slug:
         return jsonify(error="Nome inválido para categoria."), 400
+    if slug == "trilha":
+        return jsonify(error="Trilhas são caminhos vinculados a Formações, não uma categoria de portal."), 400
     try:
         with db() as connection:
             cursor = connection.execute(

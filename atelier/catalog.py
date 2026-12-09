@@ -90,12 +90,14 @@ def migrate_catalog(db):
         for slug, label, pos in (
             ("formacao", "Formações", 1),
             ("especializacao", "Especializações", 2),
-            ("trilha", "Trilhas", 3),
         ):
             db.execute(
                 "INSERT OR IGNORE INTO portal_categories(slug, label, position, is_system) VALUES(?, ?, ?, 1)",
                 (slug, label, pos),
             )
+        # Trilhas are linked content, not an independent portal category.
+        db.execute("UPDATE formations SET category='formacao' WHERE category='trilha'")
+        db.execute("DELETE FROM portal_categories WHERE slug='trilha'")
         db.execute(
             """INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position)
                SELECT formation, id, position FROM trails"""

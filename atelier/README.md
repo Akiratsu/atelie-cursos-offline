@@ -40,9 +40,9 @@ set "ATELIER_OPEN_BROWSER=0"
 
 ### Estrutura do Catálogo (4 Níveis + Dupla Camada)
 1. **Categorias Personalizadas no Topo (`TopNav` + `/formacoes` + `portal_categories`):**
-   - Além de **`Formações`**, **`Especializações`** e **`Trilhas`**, o **Admin Studio** permite criar e remover categorias personalizadas para o seletor do canto superior esquerdo e para `/formacoes`.
+   - Além de **`Formações`** e **`Especializações`**, o **Admin Studio** permite criar e remover categorias personalizadas para o seletor do canto superior esquerdo e `/formacoes`, além de oferecer a **Área de Edição (Individual ou Multi)** para isolar 1 ou várias formações sem poluir o estúdio com dezenas de cursos de uma vez.
 2. **Trilhas Guiadas N:N (`/trilha/:id`):**
-   - Categoria independente (`kind='trilha'`) separada dos grupos internos de cursos das formações, podendo ser vinculada a **0, 1 ou várias formações** (`formation_trails`) e reutilizar **cursos existentes ou novos** (`trail_courses`).
+   - Conteúdo guiado independente (`kind='trilha'`) vinculado a **1 ou várias formações/categorias** (`formation_trails`) — nunca exibido como uma categoria avulsa — reutilizando **cursos existentes ou novos** (`trail_courses`).
    - Possui banner hero, barra **`Ver caminho`** (`X de Y etapas`), botão **`Ativar trilha`**, linha do tempo vertical por seção com etapas circulares horizontais (**`▶ COMEÇAR`** / **`✓ CONCLUÍDO`** / **`🔒`** com bloqueio sequencial configurável).
 3. **Sessões vs. Abertura Direta (`/curso/:id`):**
    - **1 Sessão/Módulo** (no modo `auto`): abre **direto no player** com os Módulos Internos na barra lateral.

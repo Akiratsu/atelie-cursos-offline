@@ -78,11 +78,10 @@ export function FormationModal({
 
   const categoryOptions: PortalCategory[] =
     categories.length > 0
-      ? categories
+      ? categories.filter((c) => c.slug !== 'trilha')
       : [
           { id: 1, slug: 'formacao', label: 'Formações', position: 1, is_system: true },
           { id: 2, slug: 'especializacao', label: 'Especializações', position: 2, is_system: true },
-          { id: 3, slug: 'trilha', label: 'Trilhas', position: 3, is_system: true },
         ];
 
   if (!open) return null;

@@ -100,14 +100,15 @@ class OfflineFlow(unittest.TestCase):
             self.assertEqual(t_res.status_code, 201)
             tid = t_res.get_json()["id"]
 
-            trilha_portal = client.post(
+            espec_portal = client.post(
                 "/api/admin/formations",
-                json={"title": "Trilhas Práticas", "category": "trilha", "description": "Categoria trilha"},
+                json={"title": "Especialização Criativa", "category": "especializacao", "description": "Especialização"},
                 headers=headers,
             )
-            self.assertEqual(trilha_portal.status_code, 201)
+            self.assertEqual(espec_portal.status_code, 201)
             forms_res = client.get("/api/student/formations").get_json()
-            self.assertTrue(any(f["category"] == "trilha" for f in forms_res["formations"]))
+            self.assertTrue(any(f["category"] == "especializacao" for f in forms_res["formations"]))
+            self.assertFalse(any(c["slug"] == "trilha" for c in forms_res["categories"]))
 
             cover = io.BytesIO()
             Image.new("RGB", (64, 36), "brown").save(cover, "PNG")
@@ -660,6 +661,11 @@ class OfflineFlow(unittest.TestCase):
             cat_id = cat_res.get_json()["id"]
             self.assertEqual(cat_res.get_json()["slug"], "masterclasses_ia")
             cats = client.get("/api/admin/categories", headers=headers).get_json()["items"]
+            self.assertNotIn("trilha", [c["slug"] for c in cats])
+            self.assertEqual(
+                client.post("/api/admin/categories", json={"label": "Trilha"}, headers=headers).status_code,
+                400,
+            )
             sys_cat = next(c for c in cats if c["is_system"])
             self.assertEqual(client.delete(f"/api/admin/categories/{sys_cat['id']}", headers=headers).status_code, 400)
 

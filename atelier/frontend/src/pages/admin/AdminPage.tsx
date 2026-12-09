@@ -18,9 +18,11 @@ import {
   Archive,
   ArchiveRestore,
   BookOpen,
+  Check,
   ChevronRight,
   Cpu,
   Edit3,
+  Focus,
   FolderPlus,
   FolderUp,
   GripVertical,
@@ -29,6 +31,7 @@ import {
   Lock,
   MapPin,
   Plus,
+  Search,
   Sparkles,
   Tag,
   Trash2,
@@ -287,7 +290,19 @@ export function AdminPage() {
   const [folderImportDefaultModuleId, setFolderImportDefaultModuleId] = useState<number | null>(null);
   const [folderImportCreateNewSession, setFolderImportCreateNewSession] = useState(false);
 
-  // Categories & Guided Trail creation/editing
+  // Categories, Editing Focus Area (Individual / Multi), & Guided Trail creation/editing
+  const [editingQueueIds, setEditingQueueIds] = useState<number[]>(() => {
+    try {
+      const raw = localStorage.getItem('atelie-admin-editing-ids');
+      const parsed = raw ? (JSON.parse(raw) as unknown[]) : [];
+      return Array.isArray(parsed)
+        ? parsed.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [focusSearch, setFocusSearch] = useState('');
   const [newCategoryLabel, setNewCategoryLabel] = useState('');
   const [creatingCategory, setCreatingCategory] = useState(false);
 
@@ -369,6 +384,25 @@ export function AdminPage() {
     catalog?.formations.find((f) => f.id === derivedFormationId && !f.archived) || null;
 
   const activeFormationsList = (catalog?.formations || []).filter((f) => !f.archived);
+  const validEditingQueueIds = editingQueueIds.filter((id) =>
+    activeFormationsList.some((f) => f.id === id),
+  );
+  const saveEditingQueue = (nextIds: number[]) => {
+    const unique = Array.from(new Set(nextIds));
+    setEditingQueueIds(unique);
+    localStorage.setItem('atelie-admin-editing-ids', JSON.stringify(unique));
+  };
+  const toggleEditingFormation = (id: number) => {
+    const exists = validEditingQueueIds.includes(id);
+    saveEditingQueue(
+      exists ? validEditingQueueIds.filter((x) => x !== id) : [...validEditingQueueIds, id],
+    );
+  };
+  const isolateEditingFormation = (id: number, openFormation = true) => {
+    saveEditingQueue([id]);
+    if (openFormation) setView({ formacao: id });
+  };
+
   const guidedTrailsList = (catalog?.trails || []).filter((t) => t.kind === 'trilha' && !t.archived);
   const categoryLabelMap = new Map(
     (catalog?.categories || []).map((c) => [c.slug, c.label]),
@@ -841,6 +875,9 @@ export function AdminPage() {
               selectedFormationId={activeFormation?.id || null}
               selectedTrailId={activeTrail?.id || null}
               selectedCourseId={activeCourse?.id || null}
+              editingFormationIds={validEditingQueueIds}
+              onClearEditingFocus={() => saveEditingQueue([])}
+              onIsolateFormation={(id) => isolateEditingFormation(id, true)}
               onSelectOverview={() => setView({})}
               onSelectFormation={(id) => setView({ formacao: id })}
               onSelectTrail={(id) => setView({ trilha: id })}
@@ -956,29 +993,195 @@ export function AdminPage() {
                     </form>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {(catalog.categories || []).map((cat) => (
-                      <span
-                        key={cat.id}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1 text-xs font-semibold text-[var(--ink)]"
-                      >
-                        {cat.label}
-                        {cat.is_system ? (
-                          <span className="text-[10px] font-normal text-[var(--muted)]">
-                            padrão
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteCategory(cat.id, cat.label)}
-                            className="ml-0.5 rounded p-0.5 text-[var(--muted)] hover:bg-red-500/10 hover:text-[var(--danger)]"
-                            title="Excluir categoria personalizada"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        )}
-                      </span>
-                    ))}
+                    {(catalog.categories || [])
+                      .filter((cat) => cat.slug !== 'trilha')
+                      .map((cat) => (
+                        <span
+                          key={cat.id}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1 text-xs font-semibold text-[var(--ink)]"
+                        >
+                          {cat.label}
+                          {cat.is_system ? (
+                            <span className="text-[10px] font-normal text-[var(--muted)]">
+                              padrão
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteCategory(cat.id, cat.label)}
+                              className="ml-0.5 rounded p-0.5 text-[var(--muted)] hover:bg-red-500/10 hover:text-[var(--danger)]"
+                              title="Excluir categoria personalizada"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </span>
+                      ))}
                   </div>
+                </div>
+
+                {/* Focused Editing Area (Individual / Multi) for Large Catalogs */}
+                <div className="space-y-4 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/30 p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="inline-flex items-center gap-2 text-base font-bold text-[var(--ink)]">
+                        <Focus className="h-4 w-4 text-[var(--accent)]" />
+                        Área de Edição (Individual ou Multi)
+                        {validEditingQueueIds.length > 0 && (
+                          <span className="rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-bold text-white">
+                            {validEditingQueueIds.length}{' '}
+                            {validEditingQueueIds.length === 1 ? 'formação' : 'formações'}
+                          </span>
+                        )}
+                      </h3>
+                      <p className="text-xs text-[var(--muted)]">
+                        Envie 1 formação (Individual) ou marque várias (Multi) abaixo para isolar apenas os cursos que deseja editar agora na árvore e neste painel.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {validEditingQueueIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            saveEditingQueue([]);
+                            setFocusSearch('');
+                          }}
+                          className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                        >
+                          Limpar Área (Ver todas)
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {validEditingQueueIds.length > 0 && (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {validEditingQueueIds.map((fid) => {
+                          const fObj = activeFormationsList.find((f) => f.id === fid);
+                          if (!fObj) return null;
+                          return (
+                            <span
+                              key={`chip-${fid}`}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent)]/40 bg-[var(--surface)] px-3 py-1 text-xs font-semibold text-[var(--ink)]"
+                            >
+                              {fObj.title}
+                              <button
+                                type="button"
+                                onClick={() => toggleEditingFormation(fid)}
+                                className="rounded-full p-0.5 text-[var(--muted)] hover:text-[var(--danger)]"
+                                title="Retirar da área de edição"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </span>
+                          );
+                        })}
+
+                        <div className="relative ml-auto min-w-[220px]">
+                          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                          <input
+                            type="search"
+                            value={focusSearch}
+                            onChange={(e) => setFocusSearch(e.target.value)}
+                            placeholder="Filtrar cursos selecionados..."
+                            className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] py-1.5 pr-3 pl-8 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-3">
+                        {validEditingQueueIds.map((fid) => {
+                          const fObj = activeFormationsList.find((f) => f.id === fid);
+                          if (!fObj) return null;
+                          const fGroups = catalog.trails.filter(
+                            (t) => t.formation === fid && t.kind !== 'trilha',
+                          );
+                          const fGroupIds = new Set(fGroups.map((g) => g.id));
+                          const q = focusSearch.trim().toLowerCase();
+                          const fCourses = catalog.courses.filter(
+                            (c) =>
+                              fGroupIds.has(c.trail_id) &&
+                              (!q ||
+                                c.title.toLowerCase().includes(q) ||
+                                (catalog.trails.find((t) => t.id === c.trail_id)?.title || '')
+                                  .toLowerCase()
+                                  .includes(q)),
+                          );
+                          return (
+                            <div
+                              key={`focus-box-${fid}`}
+                              className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4"
+                            >
+                              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-2.5">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-sm font-bold text-[var(--ink)]">
+                                    {fObj.title}
+                                  </span>
+                                  <span className="text-xs text-[var(--muted)]">
+                                    ({fCourses.length} {fCourses.length === 1 ? 'curso' : 'cursos'})
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setView({ formacao: fid })}
+                                    className="rounded-lg border border-[var(--line)] px-2.5 py-1 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                                  >
+                                    Gerenciar Grupos &amp; Trilhas
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleEditingFormation(fid)}
+                                    className="rounded-lg p-1 text-[var(--muted)] hover:text-[var(--danger)]"
+                                    title="Remover da Área de Edição"
+                                  >
+                                    <X className="h-4 w-4" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {fCourses.length === 0 ? (
+                                <p className="text-xs text-[var(--muted)]">
+                                  Nenhum curso encontrado nesta formação com o filtro atual.
+                                </p>
+                              ) : (
+                                <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                                  {fCourses.map((course) => {
+                                    const gTitle =
+                                      catalog.trails.find((t) => t.id === course.trail_id)
+                                        ?.title || '';
+                                    return (
+                                      <button
+                                        key={`fc-${course.id}`}
+                                        type="button"
+                                        onClick={() => setView({ curso: course.id })}
+                                        className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/70 px-3 py-2 text-left transition hover:border-[var(--accent)]"
+                                      >
+                                        <div className="min-w-0">
+                                          <p className="truncate text-xs font-bold text-[var(--ink)]">
+                                            {course.title}
+                                          </p>
+                                          <p className="truncate text-[10px] text-[var(--muted)]">
+                                            {gTitle} • {course.module_count}{' '}
+                                            {course.module_count === 1 ? 'sessão' : 'sessões'} •{' '}
+                                            {course.lesson_count} aulas
+                                          </p>
+                                        </div>
+                                        <span className="shrink-0 rounded-lg bg-[var(--accent-soft)] px-2 py-1 text-[10px] font-bold text-[var(--accent)]">
+                                          Editar
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Active Portals Grid */}
@@ -990,29 +1193,54 @@ export function AdminPage() {
                     const linkedGuidedCount = guidedTrailsList.filter((t) =>
                       (t.formation_ids || []).includes(formation.id),
                     ).length;
+                    const inEditingArea = validEditingQueueIds.includes(formation.id);
                     const catLabel =
                       categoryLabelMap.get(formation.category) ||
                       (formation.category === 'especializacao'
                         ? 'Especialização'
-                        : formation.category === 'trilha'
-                          ? 'Trilha'
-                          : 'Formação');
+                        : 'Formação');
                     return (
                       <div
                         key={formation.id}
-                        className="flex flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] transition hover:border-[var(--accent)]"
+                        className={`flex flex-col overflow-hidden rounded-2xl border bg-[var(--surface)] transition ${
+                          inEditingArea
+                            ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/25'
+                            : 'border-[var(--line)] hover:border-[var(--accent)]'
+                        }`}
                       >
-                        {formation.cover_url ? (
-                          <img
-                            src={formation.cover_url}
-                            alt={formation.cover_alt}
-                            className="aspect-video w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex aspect-video w-full items-center justify-center bg-[var(--accent-soft)] text-3xl text-[var(--accent)]">
-                            ◩
-                          </div>
-                        )}
+                        <div className="relative">
+                          {formation.cover_url ? (
+                            <img
+                              src={formation.cover_url}
+                              alt={formation.cover_alt}
+                              className="aspect-video w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex aspect-video w-full items-center justify-center bg-[var(--accent-soft)] text-3xl text-[var(--accent)]">
+                              ◩
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => toggleEditingFormation(formation.id)}
+                            className={`absolute top-2.5 right-2.5 inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold shadow-md transition ${
+                              inEditingArea
+                                ? 'bg-[var(--accent)] text-white'
+                                : 'bg-black/65 text-white backdrop-blur-xs hover:bg-black/85'
+                            }`}
+                            title="Marcar / desmarcar para Área de Edição Multi"
+                          >
+                            {inEditingArea ? (
+                              <>
+                                <Check className="h-3 w-3" /> Na Área (Multi)
+                              </>
+                            ) : (
+                              <>
+                                <Plus className="h-3 w-3" /> Área de Edição
+                              </>
+                            )}
+                          </button>
+                        </div>
                         <div className="flex flex-1 flex-col p-4">
                           <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--accent)]">
                             {catLabel}
@@ -1025,14 +1253,14 @@ export function AdminPage() {
                               {formation.description}
                             </p>
                           )}
-                          <div className="mt-auto flex items-center justify-between pt-4">
+                          <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-4">
                             <span className="text-xs text-[var(--muted)]">
                               {groupCount} {groupCount === 1 ? 'grupo' : 'grupos'}
                               {linkedGuidedCount > 0
                                 ? ` • ${linkedGuidedCount} ${linkedGuidedCount === 1 ? 'trilha' : 'trilhas'}`
                                 : ''}
                             </span>
-                            <div className="flex gap-1.5">
+                            <div className="flex flex-wrap gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1046,8 +1274,16 @@ export function AdminPage() {
                               </button>
                               <button
                                 type="button"
+                                onClick={() => isolateEditingFormation(formation.id, true)}
+                                className="rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                                title="Isolar só esta formação na barra lateral e abrir"
+                              >
+                                Editar Individual
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => setView({ formacao: formation.id })}
-                                className="rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+                                className="rounded-xl bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
                               >
                                 Abrir
                               </button>
