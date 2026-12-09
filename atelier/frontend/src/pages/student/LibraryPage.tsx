@@ -79,14 +79,14 @@ function CourseCarouselRow({
   };
 
   return (
-    <div className="border-t border-[var(--line)] pt-6 pb-8 first:border-t-0 first:pt-0">
-      <div className="group/header mb-4 flex items-center gap-3">
+    <div className="group/section border-t border-[var(--line)] pt-6 pb-8 first:border-t-0 first:pt-0">
+      <div className="relative z-20 mb-2 flex items-center gap-3">
         <button
           type="button"
           onClick={onToggleCollapse}
           aria-expanded={!collapsed}
           aria-label={collapsed ? `Expandir ${title}` : `Recolher ${title}`}
-          className="inline-flex items-center gap-2 text-left transition hover:text-[var(--accent)]"
+          className="inline-flex cursor-pointer items-center gap-2 rounded-lg py-1 pr-2 text-left transition hover:text-[var(--accent)]"
         >
           <ChevronDown
             className={`h-5 w-5 shrink-0 text-[var(--muted)] transition-transform duration-200 ease-out ${
@@ -100,10 +100,10 @@ function CourseCarouselRow({
           <Link
             to={viewAllTo}
             aria-label={`Ver tudo de ${title}`}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-bold tracking-wider text-[var(--muted)] uppercase transition-all duration-200 hover:text-[var(--accent)] ${
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-bold tracking-wider text-[var(--muted)] uppercase transition-all duration-200 hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] ${
               collapsed
                 ? 'opacity-100 translate-x-0'
-                : 'opacity-75 md:opacity-0 md:-translate-x-2 md:group-hover/header:opacity-100 md:group-hover/header:translate-x-0'
+                : 'opacity-100 md:opacity-0 md:-translate-x-1 md:group-hover/section:opacity-100 md:group-hover/section:translate-x-0'
             }`}
           >
             <ChevronRight className="h-3.5 w-3.5" />
@@ -128,7 +128,7 @@ function CourseCarouselRow({
           <div
             ref={scrollRef}
             onScroll={updateScrollArrows}
-            className="-mt-10 -mb-10 flex gap-6 overflow-x-auto scroll-smooth pt-12 pr-1 pb-14 pl-1 [scrollbar-width:none] sm:pr-2 sm:pl-2 md:pr-5 md:pl-5 [&::-webkit-scrollbar]:hidden"
+            className="flex gap-6 overflow-x-auto scroll-smooth pt-5 pr-1 pb-6 pl-1 [scrollbar-width:none] sm:pr-2 sm:pl-2 md:pr-5 md:pl-5 [&::-webkit-scrollbar]:hidden"
             style={
               canRight
                 ? {
@@ -1120,13 +1120,19 @@ export function LibraryPage() {
                 return (
                   <section
                     key={group.trailId}
-                    className="space-y-4 border-t border-[var(--line)] pt-6 pb-8 first:border-t-0 first:pt-0"
+                    className="group/parent space-y-4 border-t border-[var(--line)] pt-6 pb-8 first:border-t-0 first:pt-0"
                   >
-                    <div className="group/header flex flex-wrap items-center gap-3">
+                    <div className="relative z-20 flex flex-wrap items-center gap-3">
                       <button
                         type="button"
                         onClick={() => toggleCollapsedShelf(groupKey)}
-                        className="inline-flex items-center gap-2 text-left text-xl font-semibold text-[var(--ink)] transition hover:text-[var(--accent)] md:text-2xl"
+                        aria-expanded={!groupCollapsed}
+                        aria-label={
+                          groupCollapsed
+                            ? `Expandir ${group.trailTitle}`
+                            : `Recolher ${group.trailTitle}`
+                        }
+                        className="inline-flex cursor-pointer items-center gap-2 rounded-lg py-1 pr-2 text-left text-xl font-semibold text-[var(--ink)] transition hover:text-[var(--accent)] md:text-2xl"
                       >
                         <ChevronDown
                           className={`h-5 w-5 text-[var(--muted)] transition-transform duration-200 ease-out ${
@@ -1138,10 +1144,10 @@ export function LibraryPage() {
 
                       <Link
                         to={`/grupo/${group.trailId}${formationSuffix}`}
-                        className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-bold tracking-wider text-[var(--muted)] uppercase transition-all duration-200 hover:text-[var(--accent)] ${
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-bold tracking-wider text-[var(--muted)] uppercase transition-all duration-200 hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] ${
                           groupCollapsed
                             ? 'opacity-100 translate-x-0'
-                            : 'opacity-75 md:opacity-0 md:-translate-x-2 md:group-hover/header:opacity-100 md:group-hover/header:translate-x-0'
+                            : 'opacity-100 md:opacity-0 md:-translate-x-1 md:group-hover/parent:opacity-100 md:group-hover/parent:translate-x-0'
                         }`}
                       >
                         <ChevronRight className="h-3.5 w-3.5" />
