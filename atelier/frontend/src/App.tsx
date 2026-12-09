@@ -76,6 +76,14 @@ export function App() {
             }
           />
           <Route
+            path="/grupo/:groupId"
+            element={
+              <RequireAuth>
+                <LibraryPage />
+              </RequireAuth>
+            }
+          />
+          <Route
             path="/curso/:courseId"
             element={
               <RequireAuth>

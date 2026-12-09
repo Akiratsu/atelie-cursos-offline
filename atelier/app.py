@@ -90,7 +90,8 @@ def spa_pages():
 
 @app.get("/")
 @app.get("/trilha/<int:trail_id>")
-def spa_library(trail_id=None):
+@app.get("/grupo/<int:group_id>")
+def spa_library(trail_id=None, group_id=None):
     return _serve_spa()
 
 

@@ -742,6 +742,12 @@ class OfflineFlow(unittest.TestCase):
             lib_vibe = client.get(f"/api/student/library?formation_id={vibe_fid}").get_json()
             self.assertEqual([t["id"] for t in lib_vibe["trails"]], [gt_id])
 
+            # Group / VER TUDO route check (/grupo/<id> & ?group_id=<id> auto-resolves parent formation)
+            self.assertEqual(client.get(f"/grupo/{tid}").status_code, 200)
+            grp_lib = client.get(f"/api/student/library?group_id={tid}").get_json()
+            self.assertEqual(grp_lib["current_formation"]["id"], fid)
+            self.assertIn(cid, [c["id"] for c in grp_lib["courses"]])
+
             # Sequential lock check on /trilha/:id
             gt_lib = client.get(f"/api/student/library?trail_id={gt_id}").get_json()
             self.assertEqual([c["id"] for c in gt_lib["courses"]], [cid, step2_cid])

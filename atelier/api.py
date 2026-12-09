@@ -2653,9 +2653,11 @@ def api_student_library():
     mode = request.args.get("ver", "")
     term = request.args.get("q", "").strip()
     trail_id = request.args.get("trail_id", type=int)
+    group_id = request.args.get("group_id", type=int)
     formation_param = request.args.get("formation_id", type=int)
 
     trail_row = get("trails", trail_id) if trail_id else None
+    group_row = get("trails", group_id) if group_id else None
     lesson_rows = db().execute(
         """SELECT l.id, l.title, c.id AS course_id, c.title AS course, s.position, s.done, s.favorite, s.touched, s.note
            FROM lessons l JOIN courses c ON c.id=l.course
@@ -2709,6 +2711,8 @@ def api_student_library():
             )
         )
         selected = candidate
+    elif group_row:
+        selected = formation_param or group_row["formation"]
     else:
         selected = formation_param or session.get("formation")
     current_formation = next(

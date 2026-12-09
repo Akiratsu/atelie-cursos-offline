@@ -186,6 +186,7 @@ export function TopNav() {
       active:
         (location.pathname === '/' && !searchParams.get('ver')) ||
         location.pathname.startsWith('/trilha') ||
+        location.pathname.startsWith('/grupo') ||
         location.pathname.startsWith('/curso') ||
         location.pathname.startsWith('/aula'),
     },
