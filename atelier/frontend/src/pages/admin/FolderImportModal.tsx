@@ -10,7 +10,14 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
-import type { CourseDetailResponse, ModuleItem, ScannedFolderItem, Trail } from '../../types';
+import type {
+  CourseDetailResponse,
+  FolderScanTreeResponse,
+  ImportScope,
+  ModuleItem,
+  ScannedFolderItem,
+  Trail,
+} from '../../types';
 import { formatDuration } from '../../utils/format';
 
 interface FolderImportModalProps {
@@ -22,7 +29,7 @@ interface FolderImportModalProps {
   defaultTrailId?: number | null;
   trails: Trail[];
   onClose: () => void;
-  onImported: (courseId: number) => void;
+  onImported: (courseId?: number | null, formationId?: number | null) => void;
 }
 
 interface SelectableScanItem extends ScannedFolderItem {
@@ -49,6 +56,8 @@ export function FolderImportModal({
   const [targetModuleId, setTargetModuleId] = useState<number>(0);
   const [newSessionTitle, setNewSessionTitle] = useState('');
   const [nestedMode, setNestedMode] = useState<'internal' | 'split' | 'join'>('internal');
+  const [importScope, setImportScope] = useState<ImportScope>('auto');
+  const [scanTree, setScanTree] = useState<FolderScanTreeResponse | null>(null);
   const [sessionTitle, setSessionTitle] = useState('Aulas');
   const [copyFiles, setCopyFiles] = useState(false);
   const [items, setItems] = useState<SelectableScanItem[]>([]);
@@ -90,6 +99,8 @@ export function FolderImportModal({
       setSessionTitle('Aulas');
     }
     setCopyFiles(false);
+    setImportScope('auto');
+    setScanTree(null);
     setItems([]);
     setError('');
   }, [open, defaultTrailId, trails, existingCourseId, defaultModuleId, defaultCreateNewSession, modulesProp]);
@@ -123,7 +134,8 @@ export function FolderImportModal({
     fallbackTitle?: string,
   ) => {
     const resolvedTitle = (courseTitle.trim() || fallbackTitle || '').trim();
-    if (!existingCourseId && !trailId) {
+    const resolvedScope = existingCourseId ? 'course' : scanTree?.detected_scope || importScope;
+    if (!existingCourseId && resolvedScope === 'course' && !trailId) {
       setError('Selecione uma trilha ativa antes de importar.');
       return;
     }
@@ -145,26 +157,39 @@ export function FolderImportModal({
       const effectiveSessionTitle = resolvedTargetModId
         ? modules.find((m) => m.id === resolvedTargetModId)?.title || 'Sessão'
         : resolvedNewSession || sessionTitle.trim() || 'Aulas';
-      const res = await apiFetch<{ course_id: number; imported: number; module_count?: number }>(
-        '/api/admin/courses/import-folder',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            course_id: existingCourseId || undefined,
-            target_module_id: resolvedTargetModId,
-            new_session_title: resolvedNewSession || undefined,
-            folder: targetItems?.length ? undefined : targetFolder,
-            title: resolvedTitle || undefined,
-            trail_id: trailId,
-            nested_mode: effectiveMode,
-            session_title: effectiveSessionTitle,
-            copy_files: copyFiles,
-            items: targetItems,
-          }),
-        },
-      );
-      notify(`${res.imported} aula(s) importada(s) em ordem natural!`, 'success');
-      onImported(res.course_id);
+      const res = await apiFetch<{
+        scope?: 'course' | 'formation' | 'acervo';
+        course_id?: number | null;
+        formation_id?: number | null;
+        formations_restored?: number;
+        courses_restored?: number;
+        imported: number;
+        module_count?: number;
+      }>('/api/admin/courses/import-folder', {
+        method: 'POST',
+        body: JSON.stringify({
+          course_id: existingCourseId || undefined,
+          target_module_id: resolvedTargetModId,
+          new_session_title: resolvedNewSession || undefined,
+          folder: targetItems?.length ? undefined : targetFolder,
+          scope: resolvedScope,
+          title: resolvedTitle || undefined,
+          trail_id: trailId || undefined,
+          nested_mode: effectiveMode,
+          session_title: effectiveSessionTitle,
+          copy_files: copyFiles,
+          items: resolvedScope === 'course' ? targetItems : undefined,
+        }),
+      });
+      if (res.scope === 'formation' || res.scope === 'acervo') {
+        notify(
+          `${res.formations_restored || 1} formação(ões), ${res.courses_restored || 0} curso(s) e ${res.imported} aula(s) importado(s)!`,
+          'success',
+        );
+      } else {
+        notify(`${res.imported} aula(s) importada(s) em ordem natural!`, 'success');
+      }
+      onImported(res.course_id, res.formation_id);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Erro ao importar pasta.');
     } finally {
@@ -176,6 +201,7 @@ export function FolderImportModal({
     targetFolder: string,
     modeOverride?: 'internal' | 'split' | 'join',
     sessionOverride?: string,
+    scopeOverride?: ImportScope,
   ) => {
     setError('');
     setScanning(true);
@@ -184,6 +210,7 @@ export function FolderImportModal({
       const fallbackName = folderParts[folderParts.length - 1] || 'Nova Sessão';
       const forcedTarget = Boolean(existingCourseId && sessionMode !== 'auto');
       const effectiveMode = forcedTarget ? 'internal' : modeOverride || nestedMode;
+      const effectiveScope = existingCourseId ? 'course' : scopeOverride || importScope;
       const effectiveSession =
         sessionOverride ??
         (existingCourseId && sessionMode === 'existing'
@@ -191,28 +218,32 @@ export function FolderImportModal({
           : existingCourseId && sessionMode === 'new'
             ? newSessionTitle.trim() || fallbackName
             : sessionTitle);
-      const res = await apiFetch<{ root: string; items: ScannedFolderItem[] }>(
+      const res = await apiFetch<FolderScanTreeResponse>(
         '/api/admin/courses/scan-folder',
         {
           method: 'POST',
           body: JSON.stringify({
             folder: targetFolder,
+            scope: effectiveScope,
             nested_mode: effectiveMode,
             session_title: effectiveSession.trim() || 'Aulas',
           }),
         },
       );
       setFolder(res.root);
-      setItems(res.items.map((item) => ({ ...item, selected: true })));
+      setScanTree(res);
+      setItems((res.items || []).map((item) => ({ ...item, selected: true })));
       if (!existingCourseId && !courseTitle.trim()) {
+        const firstTitle = res.formations?.[0]?.courses?.[0]?.title;
         const parts = res.root.split(/[/\\]/).filter(Boolean);
-        setCourseTitle(parts[parts.length - 1] || 'Novo Curso');
+        setCourseTitle(firstTitle || parts[parts.length - 1] || 'Novo Curso');
       }
       if (existingCourseId && sessionMode === 'new' && !newSessionTitle.trim()) {
         const parts = res.root.split(/[/\\]/).filter(Boolean);
         setNewSessionTitle(parts[parts.length - 1] || 'Nova Sessão');
       }
     } catch (err) {
+      setScanTree(null);
       setError(err instanceof ApiError ? err.message : 'Erro ao escanear pasta.');
     } finally {
       setScanning(false);
@@ -225,7 +256,7 @@ export function FolderImportModal({
   };
 
   const handlePickWindowsFolder = async (autoImportNow: boolean) => {
-    if (!existingCourseId && autoImportNow && !trailId) {
+    if (!existingCourseId && autoImportNow && importScope === 'course' && !trailId) {
       setError('Selecione uma trilha ativa primeiro.');
       return;
     }
@@ -260,6 +291,10 @@ export function FolderImportModal({
   };
 
   const handleImport = async () => {
+    if (scanTree && scanTree.detected_scope !== 'course') {
+      await runImportPayload(folder);
+      return;
+    }
     const selectedItems = items.filter((i) => i.selected);
     if (!selectedItems.length) {
       setError('Selecione ao menos um vídeo.');
@@ -416,10 +451,31 @@ export function FolderImportModal({
           )}
 
           {!existingCourseId && (
-            <div className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface-muted)]/40 p-4 sm:grid-cols-2">
+            <div className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface-muted)]/40 p-4 sm:grid-cols-3">
               <label className="block space-y-1">
                 <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                  Trilha de destino *
+                  Tipo de Importação
+                </span>
+                <select
+                  value={importScope}
+                  onChange={(e) => {
+                    const next = e.target.value as ImportScope;
+                    setImportScope(next);
+                    if (folder.trim()) {
+                      void scanPath(folder, undefined, undefined, next);
+                    }
+                  }}
+                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--ink)]"
+                >
+                  <option value="auto">Detectar automaticamente</option>
+                  <option value="course">Curso individual</option>
+                  <option value="formation">Formação completa (vários cursos)</option>
+                  <option value="acervo">Pasta Raiz de Acervo (várias formações)</option>
+                </select>
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                  Trilha de destino (p/ curso) *
                 </span>
                 <select
                   value={trailId}
@@ -435,7 +491,7 @@ export function FolderImportModal({
               </label>
               <label className="block space-y-1">
                 <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                  Nome do curso (auto pelo nome da pasta se vazio)
+                  Nome do curso (auto se vazio)
                 </span>
                 <input
                   type="text"
@@ -589,6 +645,48 @@ export function FolderImportModal({
             </button>
           </form>
 
+          {scanTree && scanTree.detected_scope !== 'course' && (
+            <div className="space-y-3 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/20 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="rounded-lg bg-[var(--accent)] px-2.5 py-1 text-xs font-bold text-white">
+                  {scanTree.detected_scope === 'acervo'
+                    ? 'Acervo Raiz Detectado'
+                    : 'Formação Completa Detectada'}
+                </span>
+                <span className="text-xs text-[var(--muted)]">
+                  <strong className="text-[var(--ink)]">{scanTree.summary.formations}</strong> formação(ões) •{' '}
+                  <strong className="text-[var(--ink)]">{scanTree.summary.courses}</strong> curso(s) •{' '}
+                  <strong className="text-[var(--ink)]">{scanTree.summary.lessons}</strong> aulas •{' '}
+                  <strong className="text-[var(--ink)]">{scanTree.summary.attachments}</strong> anexos
+                </span>
+              </div>
+              <div className="max-h-56 space-y-2 overflow-y-auto">
+                {scanTree.formations.map((f, idx) => (
+                  <div
+                    key={`${f.dir}-${idx}`}
+                    className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3"
+                  >
+                    <p className="text-xs font-bold text-[var(--ink)]">{f.title}</p>
+                    <div className="mt-1.5 grid gap-1.5 sm:grid-cols-2">
+                      {f.courses.map((c, cIdx) => (
+                        <div
+                          key={`${c.dir}-${cIdx}`}
+                          className="rounded-lg bg-[var(--bg)] px-2.5 py-1.5 text-[11px]"
+                        >
+                          <p className="truncate font-semibold text-[var(--ink)]">{c.title}</p>
+                          <p className="text-[10px] text-[var(--muted)]">
+                            {c.stats.lessons} aulas • {c.stats.subtitles} legendas •{' '}
+                            {c.stats.attachments} anexos
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {items.length > 0 && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted)]">
@@ -702,7 +800,11 @@ export function FolderImportModal({
           </button>
           <button
             type="button"
-            disabled={importing || !items.some((i) => i.selected)}
+            disabled={
+              importing ||
+              (!items.some((i) => i.selected) &&
+                !(scanTree && scanTree.detected_scope !== 'course' && scanTree.summary.courses > 0))
+            }
             onClick={() => void handleImport()}
             className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-2 text-sm font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >

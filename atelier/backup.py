@@ -43,7 +43,7 @@ def backup(data, output):
                 if connection_has_table := db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_settings'"
                 ).fetchone():
-                    db.execute("DELETE FROM platform_settings WHERE key='image_api_key'")
+                    db.execute("DELETE FROM platform_settings WHERE key IN ('image_api_key', 'google_translate_api_key')")
                 db.commit()
                 archive.write(snapshot,snapshot.name)
         except BaseException:

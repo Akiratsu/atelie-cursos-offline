@@ -139,6 +139,8 @@ body {
 
 /* Media Chrome LMS Player (github.com/muxinc/media-chrome) */
 media-controller.atelie-player {
+  position: relative;
+  container-type: inline-size;
   display: block;
   width: 100%;
   background: #07070c;
@@ -152,9 +154,9 @@ media-controller.atelie-player {
 }
 
 media-controller.atelie-player video[slot="media"] {
+  display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
-  max-height: 70vh;
   background: #000000;
   object-fit: contain;
 }
@@ -162,27 +164,52 @@ media-controller.atelie-player video[slot="media"] {
 media-controller.atelie-player:fullscreen,
 media-controller.atelie-player:-webkit-full-screen,
 media-controller.atelie-player[mediaisfullscreen] {
-  width: 100vw !important;
-  height: 100vh !important;
-  max-height: 100vh !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-height: 100% !important;
   border-radius: 0 !important;
 }
 
 media-controller.atelie-player:fullscreen video[slot="media"],
 media-controller.atelie-player:-webkit-full-screen video[slot="media"],
 media-controller.atelie-player[mediaisfullscreen] video[slot="media"] {
-  width: 100vw !important;
-  height: 100vh !important;
-  max-height: 100vh !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-height: 100% !important;
   aspect-ratio: auto !important;
   object-fit: contain;
+}
+
+/* Always-visible, container-anchored, adaptive-bottom subtitle overlay */
+media-controller.atelie-player .atelie-subtitle-overlay {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  z-index: 15;
+  display: flex !important;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+  pointer-events: none;
+  opacity: 1 !important;
+  visibility: visible !important;
+  bottom: calc(68px + var(--sub-extra-bottom, 0%));
+  transition: bottom 0.25s ease;
+}
+
+media-controller.atelie-player[userinactive]:not([mediapaused]) .atelie-subtitle-overlay {
+  bottom: calc(24px + var(--sub-extra-bottom, 0%));
+  opacity: 1 !important;
+  visibility: visible !important;
+  display: flex !important;
 }
 
 media-controller.atelie-player video::cue {
   background-color: var(--sub-bg, rgba(8, 8, 16, 0.82));
   color: var(--sub-color, #ffffff);
   font-family: var(--sub-font, var(--font-sans));
-  font-size: var(--sub-size, clamp(15px, 1.6vw, 26px));
+  font-size: var(--sub-size, clamp(15px, 1.9cqw, 28px));
   text-shadow: var(--sub-shadow, 0 1px 4px rgba(0, 0, 0, 0.85));
   line-height: 1.4;
 }

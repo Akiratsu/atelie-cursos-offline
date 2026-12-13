@@ -10,14 +10,18 @@ from pathlib import Path
 from flask import Response, abort, g, jsonify, redirect, request, send_file, session
 
 from api import api_bp
-from app_state import DATA, PORT, ROOT, app, db, fields, get, identity, session_cookie
+from app_state import DATA, MEDIA, PORT, ROOT, app, db, fields, get, identity, session_cookie
+from mcp_http import mcp_bp
 from catalog import named_group
+from fs_sync import flush_course_manifest_sync
 from local_server import STATUS_PATH, run
 from services import allowed, require_course
 from uploads import VIDEO, store_upload
 
 if "api" not in app.blueprints:
     app.register_blueprint(api_bp)
+if "mcp_http" not in app.blueprints:
+    app.register_blueprint(mcp_bp)
 
 SPA_INDEX = ROOT / "static" / "spa" / "index.html"
 
@@ -40,6 +44,8 @@ def _serve_spa():
 def check_session():
     if request.path == STATUS_PATH:
         return identity, 200, {"Cache-Control": "no-store", "Content-Type": "text/plain"}
+    if request.path == "/mcp":
+        return None
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         token = session.get("csrf", "")
         candidate = request.headers.get("X-CSRF-Token") or request.form.get("csrf", "")
@@ -212,6 +218,7 @@ def study(identifier):
             (position, user, identifier),
         )
         connection.execute("INSERT OR IGNORE INTO study_days VALUES(?, date('now', 'localtime'))", (user,))
+        flush_course_manifest_sync(connection, row["course"], media_dir=MEDIA)
     return "", 204
 
 
@@ -274,11 +281,17 @@ def file(kind, identifier):
         formation = get("formations", identifier)
         if formation["archived"]:
             abort(404)
+        uid = g.user["id"]
         if g.user["role"] != "root" and not db().execute(
-            """SELECT 1 FROM enrollments e
-               JOIN courses c ON c.id=e.course JOIN trails t ON t.id=c.trail_id
-               WHERE e.user=? AND t.formation=?""",
-            (g.user["id"], identifier),
+            """SELECT 1 FROM formations f WHERE f.id=? AND (
+                EXISTS(SELECT 1 FROM formation_enrollments fe WHERE fe.user=? AND fe.formation=f.id)
+                OR EXISTS(SELECT 1 FROM category_enrollments ce WHERE ce.user=? AND ce.category=f.category)
+                OR EXISTS(
+                    SELECT 1 FROM enrollments e JOIN courses c ON c.id=e.course
+                    JOIN trails t ON t.id=c.trail_id WHERE e.user=? AND t.formation=f.id
+                )
+            )""",
+            (identifier, uid, uid, uid),
         ).fetchone():
             abort(404)
         if kind == "formacao":
@@ -288,10 +301,24 @@ def file(kind, identifier):
         trail = get("trails", identifier)
         if get("formations", trail["formation"])["archived"]:
             abort(404)
+        uid = g.user["id"]
         if g.user["role"] != "root" and not db().execute(
-            """SELECT 1 FROM enrollments e
-               JOIN courses c ON c.id=e.course WHERE e.user=? AND c.trail_id=?""",
-            (g.user["id"], identifier),
+            """SELECT 1 FROM trails t JOIN formations f ON f.id=t.formation WHERE t.id=? AND (
+                EXISTS(SELECT 1 FROM formation_enrollments fe WHERE fe.user=? AND fe.formation=f.id)
+                OR EXISTS(SELECT 1 FROM category_enrollments ce WHERE ce.user=? AND ce.category=f.category)
+                OR EXISTS(
+                    SELECT 1 FROM formation_trails ft JOIN formations ff ON ff.id=ft.formation_id
+                    WHERE ft.trail_id=t.id AND ff.archived=0 AND (
+                        EXISTS(SELECT 1 FROM formation_enrollments fe2 WHERE fe2.user=? AND fe2.formation=ff.id)
+                        OR EXISTS(SELECT 1 FROM category_enrollments ce2 WHERE ce2.user=? AND ce2.category=ff.category)
+                    )
+                )
+                OR EXISTS(
+                    SELECT 1 FROM enrollments e JOIN courses c ON c.id=e.course
+                    WHERE e.user=? AND c.trail_id=t.id
+                )
+            )""",
+            (identifier, uid, uid, uid, uid, uid),
         ).fetchone():
             abort(404)
         return cover_image(trail["cover"], (1080, 607))
@@ -403,6 +430,10 @@ def configure_instance(port):
         connection.execute(
             """UPDATE media_jobs SET status='erro', detail='Servidor reiniciado. Inicie novamente.'
                WHERE status IN ('na fila', 'executando')"""
+        )
+        connection.execute(
+            """UPDATE subtitle_jobs SET status='error', detail='Servidor reiniciado durante o processamento.'
+               WHERE status='running'"""
         )
 
 

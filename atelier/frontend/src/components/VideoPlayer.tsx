@@ -61,11 +61,11 @@ const DEFAULT_SUB_PREFS: SubtitleStylePrefs = {
 };
 
 const SIZE_OPTIONS: Array<{ id: SubtitleSizeId; label: string; css: string; previewPx: number }> = [
-  { id: '75', label: '75%', css: 'clamp(12px, 1.25vw, 19px)', previewPx: 11 },
-  { id: '100', label: '100%', css: 'clamp(15px, 1.65vw, 26px)', previewPx: 14 },
-  { id: '125', label: '125%', css: 'clamp(19px, 2.05vw, 33px)', previewPx: 17 },
-  { id: '150', label: '150%', css: 'clamp(23px, 2.5vw, 40px)', previewPx: 20 },
-  { id: '200', label: '200%', css: 'clamp(29px, 3.1vw, 52px)', previewPx: 24 },
+  { id: '75', label: '75%', css: 'clamp(12px, 1.45cqw, 20px)', previewPx: 11 },
+  { id: '100', label: '100%', css: 'clamp(15px, 1.9cqw, 28px)', previewPx: 14 },
+  { id: '125', label: '125%', css: 'clamp(19px, 2.35cqw, 36px)', previewPx: 17 },
+  { id: '150', label: '150%', css: 'clamp(23px, 2.85cqw, 44px)', previewPx: 20 },
+  { id: '200', label: '200%', css: 'clamp(28px, 3.5cqw, 56px)', previewPx: 24 },
 ];
 
 const COLOR_OPTIONS = [
@@ -247,20 +247,30 @@ export function VideoPlayer({
     const onEnterPip = () => setInPip(true);
     const onLeavePip = () => setInPip(false);
 
+    const bindTrack = () => {
+      const t = vid.textTracks?.[0];
+      if (!t) return;
+      t.removeEventListener('cuechange', syncCueLines);
+      t.addEventListener('cuechange', syncCueLines);
+      applyMode();
+    };
+
     vid.addEventListener('loadedmetadata', applyMode);
+    vid.addEventListener('loadeddata', applyMode);
     vid.addEventListener('seeked', syncCueLines);
     vid.addEventListener('enterpictureinpicture', onEnterPip);
     vid.addEventListener('leavepictureinpicture', onLeavePip);
-    const track = vid.textTracks?.[0];
-    track?.addEventListener('cuechange', syncCueLines);
+    vid.textTracks?.addEventListener?.('addtrack', bindTrack);
+    bindTrack();
 
-    applyMode();
     return () => {
       vid.removeEventListener('loadedmetadata', applyMode);
+      vid.removeEventListener('loadeddata', applyMode);
       vid.removeEventListener('seeked', syncCueLines);
       vid.removeEventListener('enterpictureinpicture', onEnterPip);
       vid.removeEventListener('leavepictureinpicture', onLeavePip);
-      track?.removeEventListener('cuechange', syncCueLines);
+      vid.textTracks?.removeEventListener?.('addtrack', bindTrack);
+      vid.textTracks?.[0]?.removeEventListener('cuechange', syncCueLines);
     };
   }, [subtitleVttUrl, captionsOn, inPip, src, videoRef]);
 
@@ -313,16 +323,18 @@ export function VideoPlayer({
   const activeBg = BG_OPTIONS.find((b) => b.id === subPrefs.bg) || BG_OPTIONS[0];
   const activeFont = FONT_OPTIONS.find((f) => f.id === subPrefs.font) || FONT_OPTIONS[0];
 
+  const extraBottomPct = Math.max(0, subPrefs.bottomPct - DEFAULT_SUB_PREFS.bottomPct);
   const playerStyle: React.CSSProperties & Record<string, string> = {
     '--sub-size': activeSize.css,
     '--sub-color': subPrefs.color,
     '--sub-bg': activeBg.css,
     '--sub-shadow': activeBg.shadow,
     '--sub-font': activeFont.css,
+    '--sub-extra-bottom': `${extraBottomPct}%`,
   };
 
   return (
-    <div className="relative overflow-hidden rounded-2xl border border-[var(--line)] bg-[#07070c] shadow-lg">
+    <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-[var(--line)] bg-black shadow-sm">
       <MediaController
         ref={(el: unknown) => {
           controllerRef.current = el as HTMLElement | null;
@@ -364,8 +376,8 @@ export function VideoPlayer({
         {subtitleVttUrl && captionsOn && !inPip && activeCueLines.length > 0 && (
           <div
             aria-live="polite"
-            className="pointer-events-none absolute inset-x-4 z-20 flex flex-col items-center gap-1 text-center transition-[bottom] duration-150"
-            style={{ bottom: `${subPrefs.bottomPct}%` }}
+            {...({ noautohide: '' } as Record<string, string>)}
+            className="atelie-subtitle-overlay"
           >
             {activeCueLines.map((line, idx) => (
               <span
@@ -407,7 +419,7 @@ export function VideoPlayer({
             ref={menuRef}
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
-            className="absolute right-3 bottom-14 z-30 max-h-[82vh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl border border-white/15 bg-[#11121c]/95 p-4 text-xs text-white shadow-2xl backdrop-blur-md"
+            className="absolute right-3 bottom-14 z-30 max-h-[calc(100%-4.5rem)] w-80 max-w-[calc(100%-1.5rem)] overflow-y-auto rounded-2xl border border-white/15 bg-[#11121c]/95 p-4 text-xs text-white shadow-2xl backdrop-blur-md"
           >
             <div className="mb-3 flex items-center justify-between border-b border-white/10 pb-2.5">
               <div className="flex items-center gap-2">
@@ -632,7 +644,7 @@ export function VideoPlayer({
           </div>
         )}
 
-        <MediaControlBar className="w-full bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 pt-4 pb-2">
+        <MediaControlBar className="relative z-20 w-full bg-gradient-to-t from-black/95 via-black/75 to-transparent px-3 pt-4 pb-2">
           <MediaPlayButton />
           <MediaSeekBackwardButton seekOffset={10} />
           <MediaSeekForwardButton seekOffset={10} />

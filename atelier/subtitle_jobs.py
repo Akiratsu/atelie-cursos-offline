@@ -1,0 +1,410 @@
+"""Persistent background worker queue for subtitle generation and translation."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from pathlib import Path
+
+from fs_sync import infer_course_source_folder, write_course_manifest
+from subtitle_generator import detect_autosubs_exe, generate_subtitle_for_video
+from subtitle_translator import detect_lesson_subtitle_tracks, translate_lesson_srt
+
+logger = logging.getLogger(__name__)
+
+_STATE_LOCK = threading.Lock()
+_WAKE_COND = threading.Condition(_STATE_LOCK)
+_WORKER_THREAD: threading.Thread | None = None
+_WORKER_DB_PATH: Path | None = None
+_WORKER_MEDIA_DIR: Path | None = None
+_PAUSED = False
+_CANCEL_REQUESTED_IDS: set[int] = set()
+_CANCEL_ACTIVE = False
+_ACTIVE_JOB_ID: int | None = None
+_RECENT_DURATIONS: list[float] = []
+
+
+def get_subtitle_settings(connection, include_secret: bool = False) -> dict:
+    rows = {
+        r["key"]: r["value"]
+        for r in connection.execute("SELECT key, value FROM platform_settings").fetchall()
+    }
+    configured_exe = rows.get("autosubs_exe_path", "").strip()
+    detected_exe = detect_autosubs_exe(configured_exe)
+    provider = rows.get("subtitle_translate_provider", "argos_offline")
+    if provider not in {"argos_offline", "google_free", "google_official"}:
+        provider = "argos_offline"
+    raw_key = rows.get("google_translate_api_key", "")
+    masked = f"••••{raw_key[-4:]}" if len(raw_key) >= 4 else ("••••" if raw_key else "")
+    res = {
+        "autosubs_exe_path": configured_exe,
+        "autosubs_detected_path": detected_exe,
+        "autosubs_available": bool(detected_exe),
+        "autosubs_model": rows.get("autosubs_model", "small") or "small",
+        "autosubs_lang": rows.get("autosubs_lang", "auto") or "auto",
+        "subtitle_translate_provider": provider,
+        "google_translate_api_key_set": bool(raw_key),
+        "google_translate_api_key_hint": masked,
+    }
+    if include_secret:
+        res["google_translate_api_key"] = raw_key
+    return res
+
+
+def save_subtitle_settings(connection, data: dict) -> dict:
+    mapping = {
+        "autosubs_exe_path": str(data.get("autosubs_exe_path") or "").strip(),
+        "autosubs_model": str(data.get("autosubs_model") or "small").strip() or "small",
+        "autosubs_lang": str(data.get("autosubs_lang") or "auto").strip() or "auto",
+        "subtitle_translate_provider": str(data.get("subtitle_translate_provider") or "argos_offline").strip(),
+    }
+    if mapping["subtitle_translate_provider"] not in {"argos_offline", "google_free", "google_official"}:
+        mapping["subtitle_translate_provider"] = "argos_offline"
+    for k, v in mapping.items():
+        if k in data or k == "subtitle_translate_provider":
+            if k in data:
+                connection.execute(
+                    "INSERT INTO platform_settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (k, v),
+                )
+    if data.get("clear_google_translate_api_key"):
+        connection.execute("DELETE FROM platform_settings WHERE key='google_translate_api_key'")
+    elif data.get("google_translate_api_key"):
+        connection.execute(
+            "INSERT INTO platform_settings(key, value) VALUES('google_translate_api_key', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(data["google_translate_api_key"]).strip(),),
+        )
+    return get_subtitle_settings(connection)
+
+
+def _ensure_worker_started(db_path: Path, media_dir: Path) -> None:
+    global _WORKER_THREAD, _WORKER_DB_PATH, _WORKER_MEDIA_DIR
+    with _STATE_LOCK:
+        _WORKER_DB_PATH = Path(db_path)
+        _WORKER_MEDIA_DIR = Path(media_dir)
+        if _WORKER_THREAD is None or not _WORKER_THREAD.is_alive():
+            _WORKER_THREAD = threading.Thread(
+                target=_worker_loop, name="atelie-subtitle-queue", daemon=True
+            )
+            _WORKER_THREAD.start()
+        _WAKE_COND.notify_all()
+
+
+def _should_update_lesson_transcript(lesson_row, course_dir: Path | None, generated_kind: str, target_lang: str) -> bool:
+    if generated_kind == "generate":
+        return True
+    clean_tgt = str(target_lang or "").lower().split("-")[0]
+    if clean_tgt == "pt":
+        return True
+    if not (lesson_row["transcript"] or "").strip():
+        return True
+    tracks = detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir)
+    has_pt = any(t["lang"] == "pt" for t in tracks)
+    return not has_pt
+
+
+def _process_single_job(conn: sqlite3.Connection, job_row: sqlite3.Row, media_dir: Path) -> None:
+    global _ACTIVE_JOB_ID, _CANCEL_ACTIVE
+    job_id = job_row["id"]
+    lesson_row = conn.execute("SELECT * FROM lessons WHERE id=?", (job_row["lesson_id"],)).fetchone()
+    if not lesson_row:
+        raise ValueError("Aula não encontrada no banco.")
+
+    settings = get_subtitle_settings(conn, include_secret=True)
+    course_dir = infer_course_source_folder(conn, job_row["course_id"], media_dir)
+
+    def _is_cancelled() -> bool:
+        with _STATE_LOCK:
+            return _CANCEL_ACTIVE or (job_id in _CANCEL_REQUESTED_IDS)
+
+    def _update_progress(pct: float) -> None:
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE subtitle_jobs SET progress=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (round(float(pct), 1), job_id),
+                )
+        except sqlite3.Error:
+            pass
+
+    if job_row["kind"] == "generate":
+        result = generate_subtitle_for_video(
+            lesson_row["video"],
+            exe_path=settings["autosubs_exe_path"],
+            model=job_row["model"] or settings["autosubs_model"],
+            lang=job_row["source_lang"] or settings["autosubs_lang"],
+            allow_fallback=True,
+            cancel_check=_is_cancelled,
+            progress_cb=_update_progress,
+        )
+    elif job_row["kind"] == "translate":
+        result = translate_lesson_srt(
+            lesson_row,
+            course_dir=course_dir,
+            source_file=job_row["source_file"],
+            source_lang=job_row["source_lang"] or "auto",
+            target_lang=job_row["target_lang"] or "pt",
+            provider=job_row["provider"] or settings["subtitle_translate_provider"],
+            google_api_key=settings.get("google_translate_api_key", ""),
+            cancel_check=_is_cancelled,
+            progress_cb=_update_progress,
+        )
+    else:
+        raise ValueError(f"Tipo de tarefa inválido: {job_row['kind']}")
+
+    if _is_cancelled():
+        raise InterruptedError("Cancelado pelo administrador.")
+
+    with conn:
+        if _should_update_lesson_transcript(lesson_row, course_dir, job_row["kind"], job_row["target_lang"]):
+            conn.execute(
+                "UPDATE lessons SET transcript=? WHERE id=?",
+                (result["content"], lesson_row["id"]),
+            )
+        conn.execute(
+            """UPDATE subtitle_jobs
+               SET status='done', progress=100, output_file=?, detail=?, updated_at=CURRENT_TIMESTAMP
+               WHERE id=?""",
+            (result.get("srt_path", ""), result.get("detail", "Concluído"), job_id),
+        )
+        write_course_manifest(conn, job_row["course_id"], media_dir=media_dir)
+
+
+def _worker_loop() -> None:
+    global _ACTIVE_JOB_ID, _CANCEL_ACTIVE
+    while True:
+        with _STATE_LOCK:
+            while _PAUSED or _WORKER_DB_PATH is None:
+                _WAKE_COND.wait(timeout=1.0)
+            db_path = _WORKER_DB_PATH
+            media_dir = _WORKER_MEDIA_DIR or (db_path.parent / "arquivos")
+
+        if not db_path.is_file():
+            time.sleep(0.5)
+            continue
+
+        job_row = None
+        should_wait_idle = False
+        try:
+            with closing(sqlite3.connect(db_path, timeout=15.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=10000")
+                job_row = conn.execute(
+                    "SELECT * FROM subtitle_jobs WHERE status='queued' ORDER BY id ASC LIMIT 1"
+                ).fetchone()
+                if not job_row:
+                    should_wait_idle = True
+                else:
+                    with _STATE_LOCK:
+                        if _PAUSED or job_row["id"] in _CANCEL_REQUESTED_IDS:
+                            if job_row["id"] in _CANCEL_REQUESTED_IDS:
+                                with conn:
+                                    conn.execute(
+                                        "UPDATE subtitle_jobs SET status='cancelled', detail='Cancelado antes de iniciar.', updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                        (job_row["id"],),
+                                    )
+                                _CANCEL_REQUESTED_IDS.discard(job_row["id"])
+                            should_wait_idle = _PAUSED
+                            job_row = None
+                        else:
+                            _ACTIVE_JOB_ID = job_row["id"]
+                            _CANCEL_ACTIVE = False
+                    if job_row is not None:
+                        with conn:
+                            conn.execute(
+                                "UPDATE subtitle_jobs SET status='running', progress=5, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                (job_row["id"],),
+                            )
+                        t0 = time.monotonic()
+                        try:
+                            _process_single_job(conn, job_row, media_dir)
+                            elapsed = max(0.2, time.monotonic() - t0)
+                            with _STATE_LOCK:
+                                _RECENT_DURATIONS.append(elapsed)
+                                if len(_RECENT_DURATIONS) > 20:
+                                    _RECENT_DURATIONS.pop(0)
+                        except InterruptedError as exc:
+                            with conn:
+                                conn.execute(
+                                    "UPDATE subtitle_jobs SET status='cancelled', detail=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                    (str(exc)[:400], job_row["id"]),
+                                )
+                        except Exception as exc:
+                            logger.exception("Subtitle job %s failed", job_row["id"])
+                            with conn:
+                                conn.execute(
+                                    "UPDATE subtitle_jobs SET status='error', detail=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                    (str(exc)[:500], job_row["id"]),
+                                )
+                        finally:
+                            with _STATE_LOCK:
+                                _ACTIVE_JOB_ID = None
+                                _CANCEL_ACTIVE = False
+                                _CANCEL_REQUESTED_IDS.discard(job_row["id"])
+            if should_wait_idle:
+                with _STATE_LOCK:
+                    _WAKE_COND.wait(timeout=1.0)
+        except Exception:
+            logger.exception("Subtitle worker loop error")
+            time.sleep(1.0)
+
+
+def enqueue_subtitle_jobs(
+    connection: sqlite3.Connection,
+    jobs_spec: list[dict],
+    db_path: Path,
+    media_dir: Path,
+    run_sync_if_testing: bool = False,
+) -> list[int]:
+    created_ids: list[int] = []
+    for spec in jobs_spec:
+        cur = connection.execute(
+            """INSERT INTO subtitle_jobs(
+                   course_id, lesson_id, kind, status, provider, model,
+                   source_lang, target_lang, source_file, detail
+               ) VALUES(?, ?, ?, 'queued', ?, ?, ?, ?, ?, 'Na fila')""",
+            (
+                int(spec["course_id"]),
+                int(spec["lesson_id"]),
+                str(spec["kind"]),
+                str(spec.get("provider") or ""),
+                str(spec.get("model") or ""),
+                str(spec.get("source_lang") or ""),
+                str(spec.get("target_lang") or ""),
+                str(spec.get("source_file") or ""),
+            ),
+        )
+        created_ids.append(cur.lastrowid)
+
+    if run_sync_if_testing:
+        for jid in created_ids:
+            jrow = connection.execute("SELECT * FROM subtitle_jobs WHERE id=?", (jid,)).fetchone()
+            if not jrow:
+                continue
+            connection.execute("UPDATE subtitle_jobs SET status='running', progress=5 WHERE id=?", (jid,))
+            try:
+                _process_single_job(connection, jrow, media_dir)
+            except Exception as exc:
+                connection.execute(
+                    "UPDATE subtitle_jobs SET status='error', detail=? WHERE id=?",
+                    (str(exc)[:500], jid),
+                )
+        return created_ids
+
+    _ensure_worker_started(db_path, media_dir)
+    return created_ids
+
+
+def pause_subtitle_queue() -> None:
+    global _PAUSED
+    with _STATE_LOCK:
+        _PAUSED = True
+        _WAKE_COND.notify_all()
+
+
+def resume_subtitle_queue(db_path: Path, media_dir: Path) -> None:
+    global _PAUSED
+    with _STATE_LOCK:
+        _PAUSED = False
+    _ensure_worker_started(db_path, media_dir)
+
+
+def cancel_subtitle_queue(connection: sqlite3.Connection, job_id: int | None = None) -> int:
+    global _CANCEL_ACTIVE
+    with _STATE_LOCK:
+        if job_id is not None:
+            _CANCEL_REQUESTED_IDS.add(job_id)
+            if _ACTIVE_JOB_ID == job_id:
+                _CANCEL_ACTIVE = True
+        else:
+            _CANCEL_ACTIVE = True
+
+    if job_id is not None:
+        res = connection.execute(
+            "UPDATE subtitle_jobs SET status='cancelled', detail='Cancelado pelo administrador.', updated_at=CURRENT_TIMESTAMP "
+            "WHERE id=? AND status='queued'",
+            (job_id,),
+        )
+        return res.rowcount
+    res = connection.execute(
+        "UPDATE subtitle_jobs SET status='cancelled', detail='Fila cancelada pelo administrador.', updated_at=CURRENT_TIMESTAMP "
+        "WHERE status='queued'"
+    )
+    return res.rowcount
+
+
+def clear_finished_subtitle_jobs(connection: sqlite3.Connection) -> int:
+    res = connection.execute(
+        "DELETE FROM subtitle_jobs WHERE status IN ('done', 'error', 'cancelled')"
+    )
+    return res.rowcount
+
+
+def get_subtitle_queue_status(connection: sqlite3.Connection) -> dict:
+    rows = connection.execute(
+        """SELECT j.*, l.title AS lesson_title, c.title AS course_title
+           FROM subtitle_jobs j
+           LEFT JOIN lessons l ON l.id=j.lesson_id
+           LEFT JOIN courses c ON c.id=j.course_id
+           ORDER BY CASE WHEN j.status='running' THEN 0 WHEN j.status='queued' THEN 1 ELSE 2 END, j.id DESC
+           LIMIT 80"""
+    ).fetchall()
+
+    counts = {
+        r["status"]: r["cnt"]
+        for r in connection.execute(
+            "SELECT status, COUNT(*) AS cnt FROM subtitle_jobs GROUP BY status"
+        ).fetchall()
+    }
+    queued_count = int(counts.get("queued", 0))
+    running_count = int(counts.get("running", 0))
+    done_count = int(counts.get("done", 0))
+    error_count = int(counts.get("error", 0))
+    cancelled_count = int(counts.get("cancelled", 0))
+
+    with _STATE_LOCK:
+        paused = _PAUSED
+        avg_sec = (sum(_RECENT_DURATIONS) / len(_RECENT_DURATIONS)) if _RECENT_DURATIONS else 8.0
+
+    remaining = queued_count + running_count
+    eta_seconds = int(round(remaining * avg_sec)) if remaining > 0 else 0
+
+    serialized = [
+        {
+            "id": r["id"],
+            "course_id": r["course_id"],
+            "course_title": r["course_title"] or f"Curso #{r['course_id']}",
+            "lesson_id": r["lesson_id"],
+            "lesson_title": r["lesson_title"] or f"Aula #{r['lesson_id']}",
+            "kind": r["kind"],
+            "status": r["status"],
+            "provider": r["provider"],
+            "model": r["model"],
+            "source_lang": r["source_lang"],
+            "target_lang": r["target_lang"],
+            "output_file": r["output_file"],
+            "progress": float(r["progress"] or 0),
+            "detail": r["detail"] or "",
+            "created_at": r["created_at"] or "",
+            "updated_at": r["updated_at"] or "",
+        }
+        for r in rows
+    ]
+    active_job = next((j for j in serialized if j["status"] == "running"), None)
+    return {
+        "paused": paused,
+        "active_job": active_job,
+        "queued_count": queued_count,
+        "running_count": running_count,
+        "done_count": done_count,
+        "error_count": error_count,
+        "cancelled_count": cancelled_count,
+        "total_pending": remaining,
+        "eta_seconds": eta_seconds,
+        "jobs": serialized,
+    }

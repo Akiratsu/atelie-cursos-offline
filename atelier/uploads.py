@@ -26,10 +26,51 @@ SUBTITLE_DIR_NAMES = {
     "srt",
     "vtt",
 }
+IGNORED_DIR_NAMES = {
+    "_atelier_assets",
+    "__pycache__",
+    ".git",
+    ".venv",
+    "node_modules",
+}
+LESSON_RESOURCE_FOLDER_SUFFIXES = (
+    " - recursos",
+    " - materiais",
+    " - material",
+    " - anexos",
+    " - resources",
+    " - assets",
+    "_recursos",
+    "_materiais",
+    "_anexos",
+    "_resources",
+)
+META_FILES = {"_curso_meta.json", "_formacao_meta.json"}
 _PT_LANG_HINTS = {"pt", "pt-br", "pt_br", "ptbr", "por", "br", "portuguese", "portugues", "português"}
 _EN_LANG_HINTS = {"en", "en-us", "en_us", "eng", "english", "ingles", "inglês"}
-ATTACHMENT_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".md", ".json", ".excalidraw"}
+ATTACHMENT_EXTENSIONS = {
+    ".rar", ".zip", ".7z", ".tar", ".gz", ".bz2",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".csv", ".rtf",
+    ".txt", ".md", ".markdown", ".json", ".excalidraw",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+    ".psd", ".ai", ".fig", ".sketch", ".xd", ".blend", ".clip", ".kra",
+    ".sql", ".py", ".ts", ".tsx", ".js", ".jsx", ".html", ".css", ".yaml", ".yml", ".xml", ".ipynb",
+}
 TRANSCRIPT_LIMIT = 8 * 1024**2
+_NUMERIC_PREFIX_RE = re.compile(
+    r"^\s*(?:0\d{1,3}|[1-9]\d{0,2})\s*(?:[-–—]+|\.(?=\s)|\)(?=\s)|_(?=\s))\s*(.+)$"
+)
+
+
+def strip_numeric_prefix(name: str) -> str:
+    """Remove leading ordering prefixes such as '01 - ', '1- ', '02. ', '03) '."""
+    raw = str(name or "").strip()
+    match = _NUMERIC_PREFIX_RE.match(raw)
+    if match:
+        cleaned = match.group(1).strip()
+        if cleaned:
+            return cleaned
+    return raw
 
 
 @contextmanager
@@ -205,8 +246,7 @@ def _score_transcript_file(entry: Path, stem_variants, dir_rank: int, extra_lang
     return None
 
 
-def find_matching_transcript(video_path, root=None):
-    """Find matching .vtt/.srt/.txt transcript next to video or in subs/subtitles/legendas subfolders."""
+def _collect_scored_transcripts(video_path, root=None):
     parent = video_path.parent
     stem_cf = video_path.stem.casefold()
     stem_variants = [(0, stem_cf)]
@@ -250,19 +290,139 @@ def find_matching_transcript(video_path, root=None):
                 if hit:
                     scored.append(hit)
 
-    if scored:
-        scored.sort(key=lambda row: row[:5])
-        return scored[0][5]
-    return None
+    scored.sort(key=lambda row: row[:5])
+    return scored
 
 
-def find_matching_attachments(video_path):
-    """Find companion attachments (<stem>.pdf/.png/.zip/.md/.json/.excalidraw) next to video."""
+def find_matching_transcript(video_path, root=None):
+    """Find best matching .vtt/.srt/.txt transcript next to video or in subs/subtitles/legendas subfolders."""
+    scored = _collect_scored_transcripts(video_path, root=root)
+    return scored[0][5] if scored else None
+
+
+def find_all_matching_transcripts(video_path, root=None):
+    """Return all matching .vtt/.srt/.txt subtitle files for a video (used for batch renaming)."""
+    scored = _collect_scored_transcripts(video_path, root=root)
+    seen = set()
+    files = []
+    for row in scored:
+        candidate = row[5]
+        try:
+            key = str(candidate.resolve()).casefold()
+        except OSError:
+            key = str(candidate).casefold()
+        if key not in seen:
+            seen.add(key)
+            files.append(candidate)
+    return files
+
+
+def _stem_matches_video(entry_stem_cf: str, stem_cf: str, all_video_stems: set[str]) -> bool:
+    if entry_stem_cf == stem_cf:
+        return True
+    matched_len = 0
+    for sep in (" - ", ".", "_", "-"):
+        if entry_stem_cf.startswith(f"{stem_cf}{sep}"):
+            matched_len = len(stem_cf)
+            break
+    if not matched_len:
+        return False
+    # Ensure a longer video stem in the same directory doesn't own this file
+    for other_stem in all_video_stems:
+        if len(other_stem) <= matched_len:
+            continue
+        if entry_stem_cf == other_stem:
+            return False
+        for sep in (" - ", ".", "_", "-"):
+            if entry_stem_cf.startswith(f"{other_stem}{sep}"):
+                return False
+    return True
+
+
+def find_matching_resource_dirs(video_path: Path) -> list[Path]:
+    """Find companion resource folders like '01 - Aula - Recursos/' next to video."""
+    parent = video_path.parent
+    stem_cf = video_path.stem.casefold()
     found = []
-    for suffix in (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".zip", ".md", ".json", ".excalidraw"):
-        candidate = video_path.with_suffix(suffix)
-        if candidate.is_file():
-            found.append(candidate)
+    for child in sorted(_collect_dir_transcripts(parent), key=lambda p: natural_sort_key(p.name)):
+        if not child.is_dir():
+            continue
+        cname = child.name.casefold()
+        if cname in SUBTITLE_DIR_NAMES or cname in IGNORED_DIR_NAMES:
+            continue
+        if any(cname == f"{stem_cf}{sfx}" for sfx in LESSON_RESOURCE_FOLDER_SUFFIXES):
+            found.append(child)
+        elif cname == stem_cf:
+            try:
+                has_videos = any(p.is_file() and p.suffix.lower() in VIDEO for p in child.rglob("*"))
+            except OSError:
+                has_videos = False
+            if not has_videos:
+                found.append(child)
+    return found
+
+
+def find_matching_attachments(video_path, matched_transcript=None):
+    """Find companion attachments (.rar/.zip/.7z/.pdf/.txt/docs/images) and '<stem> - Recursos/' files."""
+    parent = video_path.parent
+    stem_cf = video_path.stem.casefold()
+    entries = _collect_dir_transcripts(parent)
+    all_video_stems = {
+        entry.stem.casefold()
+        for entry in entries
+        if entry.is_file() and entry.suffix.lower() in VIDEO
+    }
+    all_video_stems.add(stem_cf)
+
+    transcript_resolved = None
+    if matched_transcript is not None:
+        try:
+            transcript_resolved = Path(matched_transcript).resolve()
+        except OSError:
+            transcript_resolved = None
+
+    found = []
+    seen = set()
+    for entry in sorted(entries, key=lambda p: natural_sort_key(p.name)):
+        if not entry.is_file():
+            continue
+        suffix = entry.suffix.lower()
+        if suffix in VIDEO or suffix in {".vtt", ".srt"} or entry.name in META_FILES:
+            continue
+        if suffix not in ATTACHMENT_EXTENSIONS:
+            continue
+        try:
+            entry_resolved = entry.resolve()
+        except OSError:
+            entry_resolved = entry
+        if transcript_resolved is not None and entry_resolved == transcript_resolved:
+            continue
+        if _stem_matches_video(entry.stem.casefold(), stem_cf, all_video_stems):
+            key = str(entry_resolved).casefold()
+            if key not in seen:
+                seen.add(key)
+                found.append(entry)
+
+    for res_dir in find_matching_resource_dirs(video_path):
+        try:
+            sub_items = sorted(
+                (p for p in res_dir.rglob("*") if p.is_file()),
+                key=lambda p: tuple(natural_sort_key(part) for part in p.relative_to(res_dir).parts),
+            )
+        except OSError:
+            sub_items = []
+        for item in sub_items:
+            if item.suffix.lower() in VIDEO or item.name in META_FILES:
+                continue
+            try:
+                item_resolved = item.resolve()
+            except OSError:
+                item_resolved = item
+            key = str(item_resolved).casefold()
+            if key not in seen:
+                seen.add(key)
+                found.append(item)
+
     return found
 
 
@@ -275,7 +435,15 @@ def scan(folder):
     def order(path):
         return tuple(natural_sort_key(part) for part in path.relative_to(root).parts)
 
-    videos = sorted((path for path in root.rglob("*") if path.suffix.lower() in VIDEO and path.is_file()), key=order)
+    videos = []
+    for path in root.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in VIDEO:
+            continue
+        rel_parts = [part.casefold() for part in path.relative_to(root).parts[:-1]]
+        if any(part in IGNORED_DIR_NAMES for part in rel_parts):
+            continue
+        videos.append(path)
+    videos.sort(key=order)
     if not videos:
         raise ValueError("Nenhum vídeo compatível nesta pasta.")
     return root, videos

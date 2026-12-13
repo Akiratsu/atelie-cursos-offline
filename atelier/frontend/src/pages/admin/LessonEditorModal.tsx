@@ -788,7 +788,9 @@ export function LessonEditorModal({
                   </h3>
                   <button
                     type="button"
-                    onClick={() => setLinks((prev) => [...prev, { title: '', url: 'https://' }])}
+                    onClick={() =>
+                      setLinks((prev) => [...prev, { title: '', url: 'https://', description: '' }])
+                    }
                     className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
                   >
                     <Plus className="h-3.5 w-3.5" />
@@ -798,7 +800,10 @@ export function LessonEditorModal({
 
                 <div className="space-y-2">
                   {links.map((link, idx) => (
-                    <div key={idx} className="grid items-center gap-2 sm:grid-cols-[1fr_1.4fr_auto]">
+                    <div
+                      key={idx}
+                      className="grid items-center gap-2 sm:grid-cols-[0.9fr_1.2fr_1fr_auto]"
+                    >
                       <input
                         type="text"
                         value={link.title}
@@ -819,6 +824,17 @@ export function LessonEditorModal({
                           setLinks(next);
                         }}
                         placeholder="https://exemplo.com"
+                        className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs text-[var(--ink)]"
+                      />
+                      <input
+                        type="text"
+                        value={link.description || ''}
+                        onChange={(e) => {
+                          const next = [...links];
+                          next[idx] = { ...link, description: e.target.value };
+                          setLinks(next);
+                        }}
+                        placeholder="Descrição opcional"
                         className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs text-[var(--ink)]"
                       />
                       <button

@@ -229,6 +229,13 @@ export function LibraryPage() {
     void loadLibrary();
   }, [loadLibrary]);
 
+  useEffect(() => {
+    if (trailId && data?.trail_page && data.trail_page.kind !== 'trilha') {
+      const fid = data.trail_page.linked_formations?.[0]?.id || data.trail_page.formation;
+      navigate(fid ? `/?formacao=${fid}` : '/', { replace: true });
+    }
+  }, [trailId, data, navigate]);
+
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
     const next = new URLSearchParams(searchParams);
@@ -601,7 +608,7 @@ export function LibraryPage() {
       )}
 
       {/* Guided Trail Roadmap View (/trilha/:id — ibe.IA clone) */}
-      {!mode && !queryTerm && trailId && data.trail_page && (() => {
+      {!mode && !queryTerm && trailId && data.trail_page && data.trail_page.kind === 'trilha' && (() => {
         const primaryFormationId =
           data.trail_page.linked_formations?.[0]?.id || data.trail_page.formation;
         const storageKey = `atelie-active-trail-${primaryFormationId}`;

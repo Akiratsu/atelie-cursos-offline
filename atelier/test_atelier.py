@@ -793,3 +793,1129 @@ class OfflineFlow(unittest.TestCase):
             self.assertEqual(client.delete(f"/api/admin/courses/{cid}", headers=headers).status_code, 200)
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class FilesystemTruthFlow(unittest.TestCase):
+    def _make_sample_video_bytes(self, root: Path) -> bytes:
+        frame = Image.new("RGB", (64, 36), "navy")
+        sample = root / "_sample_src.mp4"
+        with av.open(str(sample), "w") as output:
+            stream = output.add_stream("mpeg4", rate=24)
+            stream.width, stream.height, stream.pix_fmt = 64, 36, "yuv420p"
+            output.mux(stream.encode(av.VideoFrame.from_image(frame)))
+            output.mux(stream.encode(None))
+        return sample.read_bytes()
+
+    def _boot_client(self, data: Path):
+        import app_state
+        import catalog
+        import services
+        import uploads
+        import api as api_mod
+        from app import app
+
+        media = data / "arquivos"
+        media.mkdir(parents=True, exist_ok=True)
+        os.environ["ATELIER_DATA"] = str(data)
+        os.environ["ATELIER_DISABLE_DEBOUNCE"] = "1"
+        for mod in (app_state, services, uploads, api_mod):
+            if hasattr(mod, "DATA"):
+                mod.DATA = data
+            if hasattr(mod, "MEDIA"):
+                mod.MEDIA = media
+        with app.app_context():
+            app_state.db().executescript(app_state.SCHEMA)
+            catalog.migrate(app_state.db())
+        app.testing = True
+        client = app.test_client()
+        sess = client.get("/api/auth/session").get_json()
+        headers = {"X-CSRF-Token": sess["csrf"]}
+        login_res = client.post(
+            "/api/auth/login",
+            json={"name": "Root", "password": "fixture-123"},
+            headers=headers,
+        )
+        self.assertEqual(login_res.status_code, 200)
+        return app, client, {"X-CSRF-Token": login_res.get_json()["csrf"]}
+
+    def test_acervo_import_physical_reorders_rollback_and_idempotent_restore(self):
+        from unittest.mock import patch
+        import fs_sync
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            video_bytes = self._make_sample_video_bytes(root)
+
+            # Build realistic Acervo tree on disk
+            acervo = root / "Acervo"
+            f1 = acervo / "01 - Formacao IA"
+            c1 = f1 / "01 - Curso API"
+            c1.mkdir(parents=True)
+            (c1 / "01 - Intro.mp4").write_bytes(video_bytes)
+            (c1 / "01 - Intro.pt.vtt").write_text("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nOla Intro\n", encoding="utf-8")
+            (c1 / "01 - Intro.rar").write_bytes(b"Rar!intro")
+            (c1 / "01 - Intro.zip").write_bytes(b"PKintro")
+            (c1 / "01 - Intro.pdf").write_bytes(b"%PDF-1.4 intro")
+            res_sub = c1 / "01 - Intro - Recursos"
+            res_sub.mkdir()
+            (res_sub / "guia_extra.docx").write_bytes(b"docx-content")
+
+            (c1 / "02 - Setup.mp4").write_bytes(video_bytes)
+            (c1 / "10 - Deploy.mp4").write_bytes(video_bytes)
+            (c1 / "10 - Deploy.pt.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nDeploy leg\n", encoding="utf-8")
+            (c1 / "10 - Deploy.7z").write_bytes(b"7z-deploy")
+
+            c2 = f1 / "02 - Curso Agentes"
+            (c2 / "01 - Modulo Base").mkdir(parents=True)
+            (c2 / "01 - Modulo Base" / "01 - Conceito.mp4").write_bytes(video_bytes)
+            (c2 / "02 - Modulo Avancado").mkdir(parents=True)
+            (c2 / "02 - Modulo Avancado" / "01 - Pratica.mp4").write_bytes(video_bytes)
+
+            f2 = acervo / "02 - Formacao Design"
+            c3 = f2 / "01 - Curso Pintura"
+            c3.mkdir(parents=True)
+            (c3 / "01 - Luz.mp4").write_bytes(video_bytes)
+
+            data1 = root / "data1"
+            data1.mkdir()
+            _app, client, headers = self._boot_client(data1)
+
+            # 1. Scan & import full Acervo (explicit scope for raw unmanifested tree, auto once manifests exist)
+            scan_res = client.post(
+                "/api/admin/courses/scan-folder",
+                json={"folder": str(acervo), "scope": "acervo"},
+                headers=headers,
+            ).get_json()
+            self.assertEqual(scan_res["detected_scope"], "acervo")
+            self.assertEqual(scan_res["summary"]["formations"], 2)
+            self.assertEqual(scan_res["summary"]["courses"], 3)
+            self.assertEqual(scan_res["summary"]["attachments"], 5)
+
+            imp_res = client.post(
+                "/api/admin/courses/import-folder",
+                json={"folder": str(acervo), "scope": "acervo"},
+                headers=headers,
+            )
+            self.assertEqual(imp_res.status_code, 201)
+            self.assertEqual(imp_res.get_json()["formations_restored"], 2)
+            self.assertEqual(imp_res.get_json()["courses_restored"], 3)
+
+            cat = client.get("/api/admin/catalog", headers=headers).get_json()
+            form_titles = [f["title"] for f in cat["formations"] if f["title"] != "Minha biblioteca"]
+            self.assertEqual(form_titles, ["Formacao IA", "Formacao Design"])
+            f1_id = next(f["id"] for f in cat["formations"] if f["title"] == "Formacao IA")
+            f2_id = next(f["id"] for f in cat["formations"] if f["title"] == "Formacao Design")
+
+            c1_id = next(c["id"] for c in cat["courses"] if c["title"] == "Curso API")
+            c2_id = next(c["id"] for c in cat["courses"] if c["title"] == "Curso Agentes")
+
+            c1_detail = client.get(f"/api/admin/courses/{c1_id}", headers=headers).get_json()
+            self.assertEqual([l["title"] for l in c1_detail["lessons"]], ["Intro", "Setup", "Deploy"])
+            intro_lesson = c1_detail["lessons"][0]
+            setup_lesson = c1_detail["lessons"][1]
+            deploy_lesson = c1_detail["lessons"][2]
+            self.assertEqual(
+                {r["title"] for r in intro_lesson["resources"]},
+                {"01 - Intro.rar", "01 - Intro.zip", "01 - Intro.pdf", "guia_extra.docx"},
+            )
+
+            # 2. Edit clean title, links (with description), prompts, manual attachment into lesson folder & student progress
+            self.assertEqual(
+                client.patch(
+                    f"/api/admin/lessons/{intro_lesson['id']}",
+                    data={
+                        "title": "Introdução Completa",
+                        "description": "Resumo da aula",
+                        "prompts": json.dumps([{"id": "p1", "title": "Prompt", "content": "Execute API"}]),
+                        "resource_links": json.dumps([{"title": "Docs", "url": "https://example.com", "description": "Ref oficial"}]),
+                        "tasks": "Testar endpoint",
+                    },
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            add_att = client.post(
+                f"/api/admin/lessons/{intro_lesson['id']}/resources",
+                data={"assets": (io.BytesIO(b"Rar!extra"), "material_extra.rar")},
+                headers=headers,
+            )
+            self.assertEqual(add_att.status_code, 201)
+            self.assertTrue((c1 / "01 - Intro - material_extra.rar").is_file())
+
+            c2_detail = client.get(f"/api/admin/courses/{c2_id}", headers=headers).get_json()
+            c2_m1, c2_m2 = c2_detail["modules"][0], c2_detail["modules"][1]
+            self.assertEqual(
+                client.patch(
+                    f"/api/admin/modules/{c2_m1['id']}",
+                    json={"copilot": "Copiloto Modulo Base", "copilot_subtitle": "Guia IA"},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+
+            self.assertEqual(
+                client.post(
+                    f"/api/student/lessons/{intro_lesson['id']}/study",
+                    json={"action": "done"},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                client.post(
+                    f"/api/student/lessons/{intro_lesson['id']}/study",
+                    json={"action": "position", "position": 42.5},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                client.post(
+                    f"/api/student/lessons/{intro_lesson['id']}/study",
+                    json={"action": "notes", "note": "Anotação importante"},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+
+            # 3. PermissionError rollback check during lesson reorder
+            real_rename = os.rename
+            calls = {"n": 0}
+
+            def failing_rename(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise PermissionError("Locked by player")
+                return real_rename(src, dst)
+
+            with patch("fs_sync.os.rename", side_effect=failing_rename):
+                fail_res = client.post(
+                    "/api/admin/lessons/reorder",
+                    json={
+                        "module_id": c1_detail["modules"][0]["id"],
+                        "ordered_ids": [deploy_lesson["id"], intro_lesson["id"], setup_lesson["id"]],
+                    },
+                    headers=headers,
+                )
+            self.assertEqual(fail_res.status_code, 423)
+            self.assertIn("em uso", fail_res.get_json()["error"])
+            self.assertTrue((c1 / "01 - Intro.mp4").is_file())
+            self.assertTrue((c1 / "10 - Deploy.mp4").is_file())
+
+            # 4. Physical reorder of Lessons ([Deploy, Intro, Setup]) -> siblings renamed!
+            reord_l = client.post(
+                "/api/admin/lessons/reorder",
+                json={
+                    "module_id": c1_detail["modules"][0]["id"],
+                    "ordered_ids": [deploy_lesson["id"], intro_lesson["id"], setup_lesson["id"]],
+                },
+                headers=headers,
+            )
+            self.assertEqual(reord_l.status_code, 200)
+            self.assertTrue((c1 / "01 - Deploy.mp4").is_file())
+            self.assertTrue((c1 / "01 - Deploy.pt.srt").is_file())
+            self.assertTrue((c1 / "01 - Deploy.7z").is_file())
+            self.assertTrue((c1 / "02 - Intro.mp4").is_file())
+            self.assertTrue((c1 / "02 - Intro.pt.vtt").is_file())
+            self.assertTrue((c1 / "02 - Intro.rar").is_file())
+            self.assertTrue((c1 / "02 - Intro.zip").is_file())
+            self.assertTrue((c1 / "02 - Intro.pdf").is_file())
+            self.assertTrue((c1 / "02 - Intro - material_extra.rar").is_file())
+            self.assertTrue((c1 / "02 - Intro - Recursos" / "guia_extra.docx").is_file())
+            self.assertTrue((c1 / "03 - Setup.mp4").is_file())
+
+            # Clean titles preserved!
+            c1_after = client.get(f"/api/admin/courses/{c1_id}", headers=headers).get_json()
+            self.assertEqual(
+                [l["title"] for l in c1_after["lessons"]],
+                ["Deploy", "Introdução Completa", "Setup"],
+            )
+
+            # 5. Physical reorder of Modules, Courses, and Formations
+            self.assertEqual(
+                client.post(
+                    "/api/admin/modules/reorder",
+                    json={"ordered_ids": [c2_m2["id"], c2_m1["id"]]},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertTrue((c2 / "01 - Modulo Avancado" / "01 - Pratica.mp4").is_file())
+            self.assertTrue((c2 / "02 - Modulo Base" / "01 - Conceito.mp4").is_file())
+
+            self.assertEqual(
+                client.post(
+                    "/api/admin/courses/reorder",
+                    json={"ordered_ids": [c2_id, c1_id]},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            c1_new_dir = f1 / "02 - Curso API"
+            c2_new_dir = f1 / "01 - Curso Agentes"
+            self.assertTrue((c1_new_dir / "_curso_meta.json").is_file())
+            self.assertTrue((c2_new_dir / "_curso_meta.json").is_file())
+
+            self.assertEqual(
+                client.post(
+                    "/api/admin/formations/reorder",
+                    json={"ordered_ids": [f2_id, f1_id]},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            f2_new_dir = acervo / "01 - Formacao Design"
+            f1_new_dir = acervo / "02 - Formacao IA"
+            self.assertTrue((f2_new_dir / "_formacao_meta.json").is_file())
+            self.assertTrue((f1_new_dir / "_formacao_meta.json").is_file())
+
+            # Drop a new sibling file manually and force sync manifests
+            (f1_new_dir / "02 - Curso API" / "03 - Setup.rar").write_bytes(b"Rar!setup")
+            sync_res = client.post("/api/admin/backup/sync-manifests", json={}, headers=headers)
+            self.assertEqual(sync_res.status_code, 200)
+            self.assertGreaterEqual(sync_res.get_json()["attachments_paired"], 1)
+
+            # 6. Wipe DB (brand new empty data2) & Idempotent Restore From Zero
+            data2 = root / "data2"
+            data2.mkdir()
+            _app2, client2, headers2 = self._boot_client(data2)
+
+            preview = client2.post(
+                "/api/admin/backup/scan-restore",
+                json={"folder": str(acervo), "scope": "auto"},
+                headers=headers2,
+            )
+            self.assertEqual(preview.status_code, 200)
+            prev_json = preview.get_json()
+            self.assertEqual(prev_json["detected_scope"], "acervo")
+            self.assertEqual(prev_json["summary"]["formations"], 2)
+            self.assertEqual(prev_json["summary"]["courses"], 3)
+            self.assertEqual(prev_json["summary"]["links"], 1)
+            self.assertGreaterEqual(prev_json["summary"]["attachments"], 7)
+
+            restored1 = client2.post(
+                "/api/admin/backup/restore",
+                json={"folder": str(acervo), "scope": "auto"},
+                headers=headers2,
+            )
+            self.assertEqual(restored1.status_code, 201)
+
+            cat2 = client2.get("/api/admin/catalog", headers=headers2).get_json()
+            self.assertEqual(
+                [f["title"] for f in cat2["formations"] if f["title"] != "Minha biblioteca"],
+                ["Formacao Design", "Formacao IA"],
+            )
+            rc1_id = next(c["id"] for c in cat2["courses"] if c["title"] == "Curso API")
+            rc1_detail = client2.get(f"/api/admin/courses/{rc1_id}", headers=headers2).get_json()
+            self.assertEqual(
+                [l["title"] for l in rc1_detail["lessons"]],
+                ["Deploy", "Introdução Completa", "Setup"],
+            )
+            r_intro = rc1_detail["lessons"][1]
+            self.assertEqual(r_intro["resource_links"][0]["description"], "Ref oficial")
+            self.assertEqual(len(r_intro["resources"]), 5)
+            st_intro = client2.get(f"/api/student/lessons/{r_intro['id']}").get_json()
+            self.assertTrue(st_intro["study"]["done"])
+            self.assertAlmostEqual(st_intro["study"]["position"], 42.5)
+            self.assertEqual(st_intro["study"]["note"], "Anotação importante")
+
+            # Run restore a 2nd time -> 0 duplicates!
+            restored2 = client2.post(
+                "/api/admin/backup/restore",
+                json={"folder": str(acervo), "scope": "auto"},
+                headers=headers2,
+            )
+            self.assertEqual(restored2.status_code, 201)
+            with closing(sqlite3.connect(data2 / "biblioteca.sqlite")) as db2:
+                self.assertEqual(db2.execute("SELECT COUNT(*) FROM courses").fetchone()[0], 3)
+                self.assertEqual(db2.execute("SELECT COUNT(*) FROM lessons").fetchone()[0], 6)
+                self.assertEqual(db2.execute("SELECT COUNT(*) FROM resources").fetchone()[0], 7)
+
+            # 7. Inner topic physical reorder + Guided Trail manifest round-trip
+            topic_course = root / "Curso Topicos"
+            (topic_course / "01 - Fundamentos").mkdir(parents=True)
+            (topic_course / "01 - Fundamentos" / "01 - Base.mp4").write_bytes(video_bytes)
+            (topic_course / "02 - Pratica").mkdir(parents=True)
+            (topic_course / "02 - Pratica" / "01 - Exercicio.mp4").write_bytes(video_bytes)
+
+            f_gt_id = next(f["id"] for f in cat2["formations"] if f["title"] == "Formacao IA")
+            f_gt_trail = next(
+                t["id"]
+                for t in cat2["trails"]
+                if t["formation"] == f_gt_id and t.get("kind", "catalog") == "catalog"
+            )
+            tc_imp = client2.post(
+                "/api/admin/courses/import-folder",
+                json={
+                    "folder": str(topic_course),
+                    "scope": "course",
+                    "trail_id": f_gt_trail,
+                    "nested_mode": "internal",
+                    "session_title": "Aulas",
+                },
+                headers=headers2,
+            )
+            self.assertEqual(tc_imp.status_code, 201)
+            tc_id = tc_imp.get_json()["course_id"]
+            tc_detail = client2.get(f"/api/admin/courses/{tc_id}", headers=headers2).get_json()
+            tc_mod_id = tc_detail["modules"][0]["id"]
+            self.assertEqual(tc_detail["modules"][0]["topics"], ["Fundamentos", "Pratica"])
+
+            # Reorder inner topics -> folders rename on disk!
+            t_reord = client2.post(
+                f"/api/admin/modules/{tc_mod_id}/topics",
+                json={"action": "reorder", "topics": ["Pratica", "Fundamentos"]},
+                headers=headers2,
+            )
+            self.assertEqual(t_reord.status_code, 200)
+            self.assertTrue((topic_course / "01 - Pratica" / "01 - Exercicio.mp4").is_file())
+            self.assertTrue((topic_course / "02 - Fundamentos" / "01 - Base.mp4").is_file())
+
+            # Guided trail linked to Formacao IA -> saved in _formacao_meta.json -> restored on empty DB!
+            gt_create = client2.post(
+                "/api/admin/trails",
+                json={
+                    "title": "Trilha SaaS IA",
+                    "kind": "trilha",
+                    "lock_progression": True,
+                    "formation_ids": [f_gt_id],
+                },
+                headers=headers2,
+            )
+            self.assertEqual(gt_create.status_code, 201)
+            gt_tid = gt_create.get_json()["id"]
+            sec_r = client2.post(
+                "/api/admin/trail-sections",
+                json={"trail_id": gt_tid, "title": "Fase 1"},
+                headers=headers2,
+            )
+            self.assertEqual(sec_r.status_code, 201)
+            self.assertEqual(
+                client2.post(
+                    f"/api/admin/trails/{gt_tid}/courses",
+                    json={"action": "add", "course_id": rc1_id, "section_id": sec_r.get_json()["id"]},
+                    headers=headers2,
+                ).status_code,
+                201,
+            )
+            # Sync formation manifest and restore into data3
+            self.assertEqual(
+                client2.post("/api/admin/backup/sync-manifests", json={}, headers=headers2).status_code,
+                200,
+            )
+            data3 = root / "data3"
+            data3.mkdir()
+            _app3, client3, headers3 = self._boot_client(data3)
+            r3 = client3.post(
+                "/api/admin/backup/restore",
+                json={"folder": str(f1_new_dir), "scope": "auto"},
+                headers=headers3,
+            )
+            self.assertEqual(r3.status_code, 201)
+            cat3 = client3.get("/api/admin/catalog", headers=headers3).get_json()
+            restored_gt = next(t for t in cat3["trails"] if t["title"] == "Trilha SaaS IA")
+            self.assertEqual(restored_gt["kind"], "trilha")
+            self.assertTrue(restored_gt["lock_progression"])
+            self.assertTrue(any(s["title"] == "Fase 1" and s["trail_id"] == restored_gt["id"] for s in cat3["trail_sections"]))
+            self.assertTrue(any(tc["trail_id"] == restored_gt["id"] for tc in cat3["trail_courses"]))
+
+            # 8. Windows long path helper sanity check
+            if os.name == "nt":
+                self.assertTrue(fs_sync.win_long_path(r"C:\test\a.mp4").startswith("\\\\?\\"))
+                self.assertTrue(fs_sync.win_long_path(r"\\server\share\a.mp4").startswith("\\\\?\\UNC\\"))
+
+    def test_reversible_reactions_and_inherited_enrollments(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir()
+            _app, client, headers = self._boot_client(data)
+
+            # Create custom category, 2 formations, trails, courses, lessons
+            cat_res = client.post("/api/admin/categories", json={"label": "Vibe Coding"}, headers=headers)
+            self.assertEqual(cat_res.status_code, 201)
+            cat_slug = cat_res.get_json()["slug"]
+
+            f1 = client.post(
+                "/api/admin/formations",
+                json={"title": "Formacao Vibe", "category": cat_slug},
+                headers=headers,
+            ).get_json()["id"]
+            f2 = client.post(
+                "/api/admin/formations",
+                json={"title": "Formacao Extra", "category": "formacao"},
+                headers=headers,
+            ).get_json()["id"]
+            t1 = client.post(
+                "/api/admin/trails",
+                json={"formation_id": f1, "title": "Base"},
+                headers=headers,
+            ).get_json()["id"]
+            t2 = client.post(
+                "/api/admin/trails",
+                json={"formation_id": f2, "title": "Modulo Extra"},
+                headers=headers,
+            ).get_json()["id"]
+            c1 = client.post(
+                "/api/admin/courses",
+                json={"title": "Curso 1", "trail_id": t1},
+                headers=headers,
+            ).get_json()["id"]
+            l1 = client.post(
+                f"/api/admin/courses/{c1}/lessons",
+                data={"title": "Aula Teste"},
+                headers=headers,
+            ).get_json()["id"]
+
+            # Create student account
+            st_id = client.post(
+                "/api/admin/users",
+                json={"name": "AlunoTeste", "password": "fixture-password-1"},
+                headers=headers,
+            ).get_json()["id"]
+            st_client = _app.test_client()
+            st_sess = st_client.get("/api/auth/session").get_json()
+            st_login = st_client.post(
+                "/api/auth/login",
+                json={"name": "AlunoTeste", "password": "fixture-password-1"},
+                headers={"X-CSRF-Token": st_sess["csrf"]},
+            )
+            self.assertEqual(st_login.status_code, 200)
+            st_headers = {"X-CSRF-Token": st_login.get_json()["csrf"]}
+
+            # Initially no access
+            self.assertEqual(st_client.get(f"/api/student/lessons/{l1}").status_code, 404)
+
+            # Enroll student in Formation f2 -> access to future course added to f2
+            self.assertEqual(
+                client.post(
+                    "/api/admin/enrollments",
+                    json={"user_id": st_id, "formation_id": f2, "enrolled": True},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            c2 = client.post(
+                "/api/admin/courses",
+                json={"title": "Curso Futuro em f2", "trail_id": t2},
+                headers=headers,
+            ).get_json()["id"]
+            l2 = client.post(
+                f"/api/admin/courses/{c2}/lessons",
+                data={"title": "Aula Futura"},
+                headers=headers,
+            ).get_json()["id"]
+            self.assertEqual(st_client.get(f"/api/student/lessons/{l2}").status_code, 200)
+            self.assertEqual(st_client.get(f"/api/student/lessons/{l1}").status_code, 404)
+
+            # Enroll student in Category `cat_slug` -> automatically unlocks f1 & c1 & any new course in f1
+            self.assertEqual(
+                client.post(
+                    "/api/admin/enrollments",
+                    json={"user_id": st_id, "category": cat_slug, "enrolled": True},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(st_client.get(f"/api/student/lessons/{l1}").status_code, 200)
+            c1_new = client.post(
+                "/api/admin/courses",
+                json={"title": "Novo Curso na Categoria", "trail_id": t1},
+                headers=headers,
+            ).get_json()["id"]
+            l1_new = client.post(
+                f"/api/admin/courses/{c1_new}/lessons",
+                data={"title": "Nova Aula"},
+                headers=headers,
+            ).get_json()["id"]
+            l1_new_resp = st_client.get(f"/api/student/lessons/{l1_new}")
+            self.assertEqual(l1_new_resp.status_code, 200)
+            self.assertEqual(l1_new_resp.get_json()["trail"]["kind"], "catalog")
+            c1_new_resp = st_client.get(f"/api/student/courses/{c1_new}")
+            self.assertEqual(c1_new_resp.status_code, 200)
+            self.assertEqual(c1_new_resp.get_json()["trail"]["kind"], "catalog")
+
+            # Verify admin users endpoint returns enrolled_formations & enrolled_categories
+            users_list = client.get("/api/admin/users", headers=headers).get_json()["users"]
+            st_row = next(u for u in users_list if u["id"] == st_id)
+            self.assertIn(f2, st_row["enrolled_formations"])
+            self.assertIn(cat_slug, st_row["enrolled_categories"])
+
+            # Reversible Like / Dislike toggle & Done / Undone
+            r1 = st_client.post(
+                f"/api/student/lessons/{l1}/study",
+                json={"action": "like"},
+                headers=st_headers,
+            ).get_json()
+            self.assertEqual(r1["reaction"], 1)
+            r2 = st_client.post(
+                f"/api/student/lessons/{l1}/study",
+                json={"action": "like"},
+                headers=st_headers,
+            ).get_json()
+            self.assertEqual(r2["reaction"], 0)
+            r3 = st_client.post(
+                f"/api/student/lessons/{l1}/study",
+                json={"action": "dislike"},
+                headers=st_headers,
+            ).get_json()
+            self.assertEqual(r3["reaction"], -1)
+            r4 = st_client.post(
+                f"/api/student/lessons/{l1}/study",
+                json={"action": "like"},
+                headers=st_headers,
+            ).get_json()
+            self.assertEqual(r4["reaction"], 1)
+            r5 = st_client.post(
+                f"/api/student/lessons/{l1}/study",
+                json={"action": "dislike"},
+                headers=st_headers,
+            ).get_json()
+            self.assertEqual(r5["reaction"], -1)
+            r6 = st_client.post(
+                f"/api/student/lessons/{l1}/study",
+                json={"action": "dislike"},
+                headers=st_headers,
+            ).get_json()
+            self.assertEqual(r6["reaction"], 0)
+
+            d1 = st_client.post(
+                f"/api/student/lessons/{l1}/study",
+                json={"action": "done"},
+                headers=st_headers,
+            ).get_json()
+            self.assertTrue(d1["done"])
+            self.assertEqual(d1["stats"]["xp"], 20)
+            d2 = st_client.post(
+                f"/api/student/lessons/{l1}/study",
+                json={"action": "undone"},
+                headers=st_headers,
+            ).get_json()
+            self.assertFalse(d2["done"])
+            self.assertEqual(d2["stats"]["xp"], 0)
+
+            # Revoke category -> access removed
+            self.assertEqual(
+                client.post(
+                    "/api/admin/enrollments",
+                    json={"user_id": st_id, "category": cat_slug, "enrolled": False},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(st_client.get(f"/api/student/lessons/{l1}").status_code, 404)
+
+            with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class SubtitleStudioFlow(unittest.TestCase):
+    def _sample_video_bytes(self, root: Path) -> bytes:
+        frame = Image.new("RGB", (64, 36), "navy")
+        sample = root / "_sample_sub_src.mp4"
+        with av.open(str(sample), "w") as output:
+            stream = output.add_stream("mpeg4", rate=24)
+            stream.width, stream.height, stream.pix_fmt = 64, 36, "yuv420p"
+            output.mux(stream.encode(av.VideoFrame.from_image(frame)))
+            output.mux(stream.encode(None))
+        return sample.read_bytes()
+
+    def _boot_client(self, data: Path):
+        import app_state
+        import catalog
+        import services
+        import uploads
+        import api as api_mod
+        from app import app
+
+        media = data / "arquivos"
+        media.mkdir(parents=True, exist_ok=True)
+        os.environ["ATELIER_DATA"] = str(data)
+        os.environ["ATELIER_DISABLE_DEBOUNCE"] = "1"
+        for mod in (app_state, services, uploads, api_mod):
+            if hasattr(mod, "DATA"):
+                mod.DATA = data
+            if hasattr(mod, "MEDIA"):
+                mod.MEDIA = media
+        with app.app_context():
+            app_state.db().executescript(app_state.SCHEMA)
+            catalog.migrate(app_state.db())
+        app.testing = True
+        client = app.test_client()
+        sess = client.get("/api/auth/session").get_json()
+        headers = {"X-CSRF-Token": sess["csrf"]}
+        login_res = client.post(
+            "/api/auth/login",
+            json={"name": "Root", "password": "fixture-123"},
+            headers=headers,
+        )
+        self.assertEqual(login_res.status_code, 200)
+        return app, client, {"X-CSRF-Token": login_res.get_json()["csrf"]}
+
+    def test_srt_translators_preserve_timings_and_argos_packages(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import subtitle_translator as st
+
+        sample_srt = (
+            "1\n"
+            "00:00:01,250 --> 00:00:04,500\n"
+            "Hello world!\n\n"
+            "2\n"
+            "00:00:05,000 --> 00:00:08,125\n"
+            "Welcome to Atelier\nLine two.\n"
+        )
+        blocks = st.parse_srt_blocks(sample_srt)
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(blocks[0]["timing"], "00:00:01,250 --> 00:00:04,500")
+        self.assertEqual(blocks[1]["timing"], "00:00:05,000 --> 00:00:08,125")
+
+        # 1) Google Free (deep-translator)
+        class FakeGoogleTranslator:
+            def __init__(self, source="auto", target="pt"):
+                self.source = source
+                self.target = target
+
+            def translate(self, text: str) -> str:
+                return text.replace("Hello world!", "Olá mundo!").replace("Welcome to Atelier", "Bem-vindo ao Atelier")
+
+        with patch("deep_translator.GoogleTranslator", FakeGoogleTranslator):
+            out_free, count = st.translate_srt_content(
+                sample_srt, source_lang="en", target_lang="pt", provider="google_free"
+            )
+        self.assertEqual(count, 2)
+        parsed_free = st.parse_srt_blocks(out_free)
+        self.assertEqual([b["index"] for b in parsed_free], ["1", "2"])
+        self.assertEqual([b["timing"] for b in parsed_free], [b["timing"] for b in blocks])
+        self.assertIn("Olá mundo!", parsed_free[0]["text"])
+
+        # 2) Google Cloud API (Official)
+        class FakeResp:
+            def __init__(self, payload: dict):
+                self._payload = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=30):
+            body = json.loads(req.data.decode("utf-8"))
+            return FakeResp({"data": {"translations": [{"translatedText": f"[GO]{q}"} for q in body["q"]]}})
+
+        with patch.object(st, "urlopen", side_effect=fake_urlopen):
+            out_go, _ = st.translate_srt_content(
+                sample_srt,
+                source_lang="en",
+                target_lang="pt",
+                provider="google_official",
+                google_api_key="fake-api-key",
+            )
+        parsed_go = st.parse_srt_blocks(out_go)
+        self.assertEqual([b["timing"] for b in parsed_go], [b["timing"] for b in blocks])
+        self.assertTrue(parsed_go[0]["text"].startswith("[GO]"))
+
+        # 3) Argos Translate (100% offline) + package discovery/install
+        class FakeArgosTranslation:
+            def translate(self, txt: str) -> str:
+                return f"[ARGOS]{txt}"
+
+        fake_en = SimpleNamespace(code="en", name="English", get_translation=lambda to: FakeArgosTranslation() if to.code == "pt" else None)
+        fake_pt = SimpleNamespace(code="pt", name="Portuguese", get_translation=lambda to: None)
+        installed_pkgs = [SimpleNamespace(from_code="en", to_code="es", from_name="English", to_name="Spanish")]
+        downloaded_flags = {"installed": False}
+
+        class FakePkg:
+            from_code = "en"
+            to_code = "pt"
+            from_name = "English"
+            to_name = "Portuguese"
+
+            def download(self):
+                return "fake.argosmodel"
+
+        fake_pkg_mod = SimpleNamespace(
+            update_package_index=lambda: None,
+            get_installed_packages=lambda: list(installed_pkgs),
+            get_available_packages=lambda: [FakePkg()],
+            install_from_path=lambda p: installed_pkgs.append(FakePkg()) or downloaded_flags.update(installed=True),
+        )
+        fake_tr_mod = SimpleNamespace(get_installed_languages=lambda: [fake_en, fake_pt])
+        fake_argos = SimpleNamespace(package=fake_pkg_mod, translate=fake_tr_mod)
+
+        with patch.dict(sys.modules, {"argostranslate": fake_argos, "argostranslate.package": fake_pkg_mod, "argostranslate.translate": fake_tr_mod}):
+            avail = st.list_argos_available_packages(refresh=True)
+            self.assertEqual(len(avail), 1)
+            self.assertFalse(avail[0]["installed"])
+            pkg_res = st.install_argos_package("en", "pt")
+            self.assertTrue(pkg_res["installed"])
+            self.assertTrue(downloaded_flags["installed"])
+
+            out_argos, _ = st.translate_srt_content(
+                sample_srt, source_lang="en", target_lang="pt", provider="argos_offline"
+            )
+        parsed_argos = st.parse_srt_blocks(out_argos)
+        self.assertEqual([b["timing"] for b in parsed_argos], [b["timing"] for b in blocks])
+        self.assertTrue(parsed_argos[1]["text"].startswith("[ARGOS]"))
+
+    def test_subtitle_studio_endpoints_generation_fallback_and_queue(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import subtitle_generator as sg
+        import subtitle_jobs as sj
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            _, client, headers = self._boot_client(data)
+
+            vid_bytes = self._sample_video_bytes(root)
+            fake_exe = root / "AutoSubs.exe"
+            fake_exe.write_text("stub", encoding="utf-8")
+
+            course_root = root / "Acervo" / "Formação IA" / "Curso Prompting"
+            mod_dir = course_root / "01 - Fundamentos"
+            mod_dir.mkdir(parents=True, exist_ok=True)
+            v1 = mod_dir / "01 - Intro.mp4"
+            v2 = mod_dir / "02 - Prática.mp4"
+            v1.write_bytes(vid_bytes)
+            v2.write_bytes(vid_bytes)
+
+            imp = client.post(
+                "/api/admin/courses/import-folder",
+                json={"folder": str(root / "Acervo" / "Formação IA"), "scope": "formation"},
+                headers=headers,
+            )
+            self.assertEqual(imp.status_code, 201)
+            cat = client.get("/api/admin/catalog", headers=headers).get_json()
+            course_id = next(c["id"] for c in cat["courses"] if c["title"] == "Curso Prompting")
+            formation_id = next(f["id"] for f in cat["formations"] if f["title"] == "Formação IA")
+
+            # Settings GET & PATCH
+            patch_res = client.patch(
+                "/api/admin/subtitles/settings",
+                json={
+                    "autosubs_exe_path": str(fake_exe),
+                    "autosubs_model": "small",
+                    "autosubs_lang": "en",
+                    "subtitle_translate_provider": "google_free",
+                    "google_translate_api_key": "secret-xyz-1234",
+                },
+                headers=headers,
+            )
+            self.assertEqual(patch_res.status_code, 200)
+            st_data = client.get("/api/admin/subtitles/settings").get_json()["settings"]
+            self.assertTrue(st_data["autosubs_available"])
+            self.assertEqual(st_data["google_translate_api_key_hint"], "••••1234")
+            self.assertNotIn("google_translate_api_key", st_data)
+
+            # Test AutoSubs --version endpoint
+            with patch.object(
+                sg.subprocess,
+                "run",
+                return_value=SimpleNamespace(returncode=0, stdout="AutoSubs CLI 3.1.0", stderr=""),
+            ):
+                chk = client.post("/api/admin/subtitles/test-autosubs", json={"exe_path": str(fake_exe)}, headers=headers).get_json()
+                self.assertTrue(chk["ok"])
+                self.assertIn("3.1.0", chk["version"])
+
+            # Course status starts as 'none' for both lessons
+            tree0 = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
+            self.assertEqual([l["status_badge"] for l in tree0["lessons"]], ["none", "none"])
+            lesson1_id = tree0["lessons"][0]["id"]
+
+            # Enqueue batch generation (lesson 1 succeeds via AutoSubs; lesson 2 triggers faster-whisper fallback)
+            def fake_gen_subprocess(cmd, *args, **kwargs):
+                cmd_str = " ".join(str(x) for x in cmd)
+                if str(fake_exe) in str(cmd[0]) or "AutoSubs" in str(cmd[0]):
+                    if "01 - Intro.mp4" in cmd_str:
+                        out_arg = Path(cmd[cmd.index("-o") + 1])
+                        out_arg.write_text("1\n00:00:00,000 --> 00:00:02,000\nWelcome lesson one.\n", encoding="utf-8")
+                        return SimpleNamespace(returncode=0, stdout="", stderr="")
+                    return SimpleNamespace(returncode=1, stdout="", stderr='{"error": "simulated autosubs failure"}')
+                # ffmpeg fallback PCM output (1 second of silence float32 little-endian)
+                import numpy as np
+                pcm = np.zeros(1600, dtype="<f4").tobytes()
+                return SimpleNamespace(returncode=0, stdout=pcm, stderr=b"")
+
+            class FakeWhisperModel:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def transcribe(self, audio, vad_filter=True, language=None):
+                    return [SimpleNamespace(start=0.0, end=2.2, text="Practice lesson two.")], None
+
+            fake_fw = SimpleNamespace(WhisperModel=FakeWhisperModel)
+            with patch.object(sg.subprocess, "run", side_effect=fake_gen_subprocess), patch.dict(
+                sys.modules, {"faster_whisper": fake_fw}
+            ):
+                gen_res = client.post(
+                    "/api/admin/subtitles/enqueue",
+                    json={"kind": "generate", "course_id": course_id, "model": "small", "source_lang": "en", "skip_existing": True, "sync": True},
+                    headers=headers,
+                )
+            self.assertEqual(gen_res.status_code, 201)
+            self.assertEqual(gen_res.get_json()["enqueued"], 2)
+            self.assertTrue((mod_dir / "01 - Intro.en.srt").is_file())
+            self.assertTrue((mod_dir / "02 - Prática.en.srt").is_file())
+
+            tree1 = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
+            self.assertEqual([l["status_badge"] for l in tree1["lessons"]], ["original", "original"])
+
+            # Batch translate formation to PT via google_free (mocked)
+            class FakeGT:
+                def __init__(self, source="auto", target="pt"):
+                    pass
+
+                def translate(self, txt: str) -> str:
+                    return f"PT: {txt}"
+
+            with patch("deep_translator.GoogleTranslator", FakeGT):
+                tr_res = client.post(
+                    "/api/admin/subtitles/enqueue",
+                    json={
+                        "kind": "translate",
+                        "formation_id": formation_id,
+                        "provider": "google_free",
+                        "source_lang": "en",
+                        "target_lang": "pt",
+                        "skip_existing": True,
+                        "sync": True,
+                    },
+                    headers=headers,
+                )
+            self.assertEqual(tr_res.status_code, 201)
+            self.assertEqual(tr_res.get_json()["enqueued"], 2)
+            self.assertTrue((mod_dir / "01 - Intro.pt.srt").is_file())
+            self.assertTrue((mod_dir / "02 - Prática.pt.srt").is_file())
+            pt_text = (mod_dir / "01 - Intro.pt.srt").read_text(encoding="utf-8")
+            self.assertIn("00:00:00,000 --> 00:00:02,000", pt_text)
+            self.assertIn("PT: Welcome lesson one.", pt_text)
+
+            tree2 = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
+            self.assertEqual([l["status_badge"] for l in tree2["lessons"]], ["translated", "translated"])
+
+            # Manifest updated with generated/translated subtitle files
+            meta = json.loads((course_root / "_curso_meta.json").read_text(encoding="utf-8"))
+            all_meta_subs = []
+            for les in meta.get("aulas", []):
+                if les.get("legenda_rel_path"):
+                    all_meta_subs.append(les["legenda_rel_path"])
+                all_meta_subs.extend(les.get("legendas_rel_paths", []))
+            self.assertTrue(any("01 - Intro.en.srt" in s for s in all_meta_subs))
+            self.assertTrue(any("01 - Intro.pt.srt" in s for s in all_meta_subs))
+
+            # Skip already translated when skip_existing=True
+            dup_tr = client.post(
+                "/api/admin/subtitles/enqueue",
+                json={
+                    "kind": "translate",
+                    "course_id": course_id,
+                    "provider": "google_free",
+                    "source_lang": "en",
+                    "target_lang": "pt",
+                    "skip_existing": True,
+                    "sync": True,
+                },
+                headers=headers,
+            ).get_json()
+            self.assertEqual(dup_tr["enqueued"], 0)
+            self.assertEqual(dup_tr["skipped"], 2)
+
+            # Queue pause / enqueue / cancel / clear / resume lifecycle
+            try:
+                self.assertEqual(client.post("/api/admin/subtitles/queue/pause", headers=headers).status_code, 200)
+                q_enq = client.post(
+                    "/api/admin/subtitles/enqueue",
+                    json={"kind": "generate", "lesson_id": lesson1_id, "skip_existing": False},
+                    headers=headers,
+                )
+                self.assertEqual(q_enq.status_code, 201)
+                q_state = client.get("/api/admin/subtitles/queue").get_json()
+                self.assertTrue(q_state["paused"])
+                self.assertGreaterEqual(q_state["queued_count"], 1)
+
+                c_res = client.post("/api/admin/subtitles/queue/cancel", json={}, headers=headers).get_json()
+                self.assertGreaterEqual(c_res["cancelled"], 1)
+                clr = client.post("/api/admin/subtitles/queue/clear", headers=headers).get_json()
+                self.assertGreaterEqual(clr["cleared"], 1)
+            finally:
+                client.post("/api/admin/subtitles/queue/resume", headers=headers)
+                self.assertFalse(client.get("/api/admin/subtitles/queue").get_json()["paused"])
+                with sj._STATE_LOCK:
+                    sj._PAUSED = False
+                    sj._WORKER_DB_PATH = None
+                    sj._WAKE_COND.notify_all()
+                import time
+                time.sleep(0.1)
+
+            with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class McpEqualizationFlow(unittest.TestCase):
+    def test_mcp_streamable_http_dynamic_all_courses_and_test_endpoint(self):
+        import threading
+        import httpx
+        from werkzeug.serving import make_server
+        from mcp.client.streamable_http import streamable_http_client
+        import app_state
+        import catalog
+        import services
+        import uploads
+        import api as api_mod
+        from app import app
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            media = data / "arquivos"
+            media.mkdir(exist_ok=True)
+            os.environ["ATELIER_DATA"] = str(data)
+            for mod in (app_state, services, uploads, api_mod):
+                if hasattr(mod, "DATA"):
+                    mod.DATA = data
+                if hasattr(mod, "MEDIA"):
+                    mod.MEDIA = media
+            with app.app_context():
+                app_state.db().executescript(app_state.SCHEMA)
+                catalog.migrate(app_state.db())
+            app.testing = True
+            client = app.test_client()
+
+            sess = client.get("/api/auth/session").get_json()
+            headers = {"X-CSRF-Token": sess["csrf"]}
+            login = client.post(
+                "/api/auth/login",
+                json={"name": "Root", "password": "fixture-123"},
+                headers=headers,
+            )
+            self.assertEqual(login.status_code, 200)
+            headers = {"X-CSRF-Token": login.get_json()["csrf"]}
+
+            # Create formation + trail + first course + lesson
+            f_res = client.post(
+                "/api/admin/formations",
+                data={"title": "Formação Vibe Coding", "category": "formacao"},
+                headers=headers,
+            )
+            fid = f_res.get_json()["id"]
+            t_res = client.post(
+                "/api/admin/trails",
+                json={"formation_id": fid, "title": "Base"},
+                headers=headers,
+            )
+            tid = t_res.get_json()["id"]
+            c1 = client.post(
+                "/api/admin/courses",
+                json={"title": "Lovable Iniciantes", "trail_id": tid, "copilot": "Use React 19"},
+                headers=headers,
+            ).get_json()["id"]
+            l1 = client.post(
+                f"/api/admin/courses/{c1}/lessons",
+                data={"title": "O que vamos desenvolver", "transcript": "00:00:01,000 --> 00:00:04,000\nClone da plataforma ibe.IA"},
+                headers=headers,
+            ).get_json()["id"]
+
+            # Create dynamic all_courses=True connection (no explicit course_ids needed)
+            prof = client.post(
+                "/api/student/profile",
+                json={"all_courses": True},
+                headers=headers,
+            )
+            self.assertEqual(prof.status_code, 200)
+            prof_json = prof.get_json()
+            token = prof_json["token"]
+            self.assertTrue(token)
+            self.assertIn("/mcp", prof_json["mcp_meta"]["http_url"])
+            self.assertIsNotNone(prof_json["http_config"])
+            self.assertTrue(prof_json["connections"][0]["all_courses"])
+            conn_id = prof_json["connections"][0]["id"]
+
+            # Add a SECOND course AFTER creating the all_courses connection -> should appear dynamically!
+            c2 = client.post(
+                "/api/admin/courses",
+                json={"title": "Curso Futuro Dinâmico", "trail_id": tid},
+                headers=headers,
+            ).get_json()["id"]
+
+            # Test UI verification endpoint
+            test_res = client.post(
+                "/api/student/profile/test-mcp",
+                json={"connection_id": conn_id},
+                headers=headers,
+            )
+            self.assertEqual(test_res.status_code, 200)
+            test_json = test_res.get_json()
+            self.assertTrue(test_json["ok"])
+            self.assertEqual(test_json["tools_count"], 9)
+            self.assertGreaterEqual(test_json["courses_count"], 2)
+
+            # Unauthenticated POST /mcp must fail with 401
+            unauth = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+            self.assertEqual(unauth.status_code, 401)
+
+            # Real Streamable HTTP MCP client verification against live local Flask server
+            server = make_server("127.0.0.1", 0, app)
+            srv_port = server.server_port
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                async def verify_http_mcp():
+                    http_client = httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"})
+                    async with http_client:
+                        async with streamable_http_client(
+                            f"http://127.0.0.1:{srv_port}/mcp",
+                            http_client=http_client,
+                        ) as (read_stream, write_stream, _):
+                            async with ClientSession(read_stream, write_stream) as session:
+                                await session.initialize()
+                                tools = await session.list_tools()
+                                self.assertIn("listar_cursos", [t.name for t in tools.tools])
+                                self.assertIn("obter_copiloto", [t.name for t in tools.tools])
+                                cursos = await session.call_tool("listar_cursos", {})
+                                self.assertFalse(cursos.isError)
+                                cursos_txt = str(cursos)
+                                self.assertIn("Lovable Iniciantes", cursos_txt)
+                                self.assertIn("Curso Futuro Dinâmico", cursos_txt)
+
+                                busca = await session.call_tool("buscar_conteudo", {"pergunta": "ibe.IA"})
+                                self.assertFalse(busca.isError)
+                                self.assertIn("O que vamos desenvolver", str(busca))
+
+                                aula = await session.call_tool("ler_aula", {"aula": l1})
+                                self.assertFalse(aula.isError)
+                                self.assertIn("Use React 19", str(aula))
+
+                asyncio.run(verify_http_mcp())
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            # Revoke connection -> HTTP /mcp rejects with 401
+            self.assertEqual(
+                client.post(
+                    "/api/student/profile",
+                    json={"action": "revoke", "id": conn_id},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            revoked_http = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(revoked_http.status_code, 401)
+
+            with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])

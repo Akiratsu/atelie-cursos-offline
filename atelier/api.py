@@ -32,6 +32,7 @@ from cover_generator import (
     save_generated_cover_webp,
 )
 from knowledge import search
+from mcp_server import MCP_TOOL_SPECS, course_ids as mcp_course_ids
 from media_jobs import inspect_video
 from services import (
     account_stats,
@@ -47,6 +48,43 @@ from services import (
     parse_prompts,
     serialize_prompts,
 )
+from fs_sync import (
+    FileInUseError,
+    flush_course_manifest_sync,
+    infer_course_source_folder,
+    reorder_courses_physically,
+    reorder_formations_physically,
+    reorder_inner_topics_physically,
+    reorder_lessons_physically,
+    reorder_modules_physically,
+    reorder_trails_physically,
+    restore_from_folder,
+    scan_folder_tree,
+    schedule_course_manifest_sync,
+    store_lesson_attachment_in_course_folder,
+    sync_all_manifests,
+    write_course_manifest,
+    write_formation_manifest,
+)
+from subtitle_generator import AUTOSUBS_MODELS, AUTOSUBS_RELEASES_URL, test_autosubs_exe
+from subtitle_jobs import (
+    cancel_subtitle_queue,
+    clear_finished_subtitle_jobs,
+    enqueue_subtitle_jobs,
+    get_subtitle_queue_status,
+    get_subtitle_settings,
+    pause_subtitle_queue,
+    resume_subtitle_queue,
+    save_subtitle_settings,
+)
+from subtitle_translator import (
+    ARGOS_REPO_URL,
+    SUPPORTED_LANGUAGES,
+    detect_lesson_subtitle_tracks,
+    install_argos_package,
+    list_argos_available_packages,
+    list_argos_installed_packages,
+)
 from uploads import (
     TRANSCRIPT_EXTENSIONS,
     VIDEO,
@@ -60,6 +98,7 @@ from uploads import (
     scan,
     staged_uploads,
     store_upload,
+    strip_numeric_prefix,
     track_upload,
 )
 
@@ -131,7 +170,11 @@ def _parse_links_input(raw):
                 valid = False
             if not (title and valid) or re.search(r"[\s\\]", url):
                 raise ValueError("Informe cada link com título válido e URL http:// ou https://.")
-            links.append({"title": title[:200], "url": url})
+            desc = str(item.get("description") or "").strip()[:400]
+            link_obj = {"title": title[:200], "url": url}
+            if desc:
+                link_obj["description"] = desc
+            links.append(link_obj)
         return links
     if isinstance(raw, str):
         stripped = raw.strip()
@@ -552,7 +595,7 @@ def post_logout():
 @api_root_only
 def admin_catalog():
     categories = _portal_categories()
-    formations = db().execute("SELECT * FROM formations ORDER BY id").fetchall()
+    formations = db().execute("SELECT * FROM formations ORDER BY position, id").fetchall()
     trails = db().execute(
         """SELECT t.*, f.archived, f.title AS formation_title
            FROM trails t JOIN formations f ON f.id=t.formation
@@ -591,6 +634,8 @@ def admin_catalog():
                 "category": f["category"] or "formacao",
                 "description": f["description"] or "",
                 "cover_alt": f["cover_alt"] or "",
+                "position": f["position"] if "position" in f.keys() else f["id"],
+                "source_folder": (f["source_folder"] if "source_folder" in f.keys() else "") or "",
                 "archived": bool(f["archived"]),
                 "has_cover": bool(f["cover"]),
                 "has_mobile_cover": bool(f["mobile_cover"]),
@@ -651,6 +696,7 @@ def admin_catalog():
                 "trail_id": c["trail_id"],
                 "trail_section_id": c["trail_section_id"],
                 "position": c["position"],
+                "source_folder": (c["source_folder"] if "source_folder" in c.keys() else "") or "",
                 "direct": bool(c["direct"]),
                 "display_mode": c["display_mode"] or "auto",
                 "level": c["level"] or "",
@@ -1043,6 +1089,7 @@ def api_delete_category(cat_id):
         connection.execute(
             "UPDATE formations SET category='formacao' WHERE category=?", (row["slug"],)
         )
+        connection.execute("DELETE FROM category_enrollments WHERE category=?", (row["slug"],))
         connection.execute("DELETE FROM portal_categories WHERE id=?", (cat_id,))
     return jsonify(ok=True)
 
@@ -1065,9 +1112,9 @@ def api_create_formation():
             cover = save_upload("formation_cover", IMAGE_EXTENSIONS)
             mobile = save_upload("formation_mobile", IMAGE_EXTENSIONS)
             cursor = connection.execute(
-                """INSERT INTO formations(title, cover, mobile_cover, cover_alt, description, category)
-                   VALUES(?, ?, ?, ?, ?, ?)""",
-                (title, cover, mobile, cover_alt, description, category),
+                """INSERT INTO formations(title, cover, mobile_cover, cover_alt, description, category, position, uid)
+                   SELECT ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1, ? FROM formations""",
+                (title, cover, mobile, cover_alt, description, category, uuid4().hex),
             )
             formation_id = cursor.lastrowid
         return jsonify(ok=True, id=formation_id), 201
@@ -1102,10 +1149,28 @@ def api_update_formation(formation_id):
                 (title, new_cover, new_mobile, cover_alt, description, category, formation_id),
             )
             cleanup_orphaned_media(connection, [row["cover"], row["mobile_cover"]])
+            write_formation_manifest(connection, formation_id, media_dir=MEDIA)
         return jsonify(ok=True, id=formation_id)
     except (OSError, ValueError, sqlite3.IntegrityError) as exc:
         msg = "Já existe uma formação com este nome." if isinstance(exc, sqlite3.IntegrityError) else str(exc)
         return jsonify(error=msg), 400
+
+
+@api_bp.post("/admin/formations/reorder")
+@api_root_only
+def api_reorder_formations():
+    data = _payload()
+    ordered_ids = [int(fid) for fid in (data.get("ordered_ids") or []) if str(fid).isdigit()]
+    if not ordered_ids:
+        return jsonify(error="Lista de formações inválida."), 400
+    try:
+        with db() as connection:
+            reorder_formations_physically(connection, ordered_ids, MEDIA)
+        return jsonify(ok=True)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
+    except (FileExistsError, OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 409
 
 
 @api_bp.post("/admin/formations/<int:formation_id>/<any(archive,restore):mode>")
@@ -1117,6 +1182,7 @@ def api_archive_formation(formation_id, mode):
             "UPDATE formations SET archived=? WHERE id=?",
             (1 if mode == "archive" else 0, formation_id),
         )
+        write_formation_manifest(connection, formation_id, media_dir=MEDIA)
     return jsonify(ok=True)
 
 
@@ -1127,6 +1193,7 @@ def api_delete_formation(formation_id):
     candidates = [row["cover"], row["mobile_cover"]]
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM formation_enrollments WHERE formation=?", (formation_id,))
         connection.execute("DELETE FROM formation_trails WHERE formation_id=?", (formation_id,))
         for trail_row in connection.execute(
             "SELECT * FROM trails WHERE formation=?", (formation_id,)
@@ -1195,8 +1262,8 @@ def api_create_trail():
             trail_id = append_group(connection, "trails", "formation", owner_formation_id, title)
             cover = save_upload("trail_cover", IMAGE_EXTENSIONS)
             connection.execute(
-                "UPDATE trails SET cover=?, description=?, icon=?, kind=?, lock_progression=? WHERE id=?",
-                (cover, description, icon, kind, lock_progression, trail_id),
+                "UPDATE trails SET cover=?, description=?, icon=?, kind=?, lock_progression=?, uid=? WHERE id=?",
+                (cover, description, icon, kind, lock_progression, uuid4().hex, trail_id),
             )
             link_ids = formation_ids if kind == "trilha" else [owner_formation_id]
             for pos, fid in enumerate(link_ids, 1):
@@ -1204,6 +1271,8 @@ def api_create_trail():
                     "INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position) VALUES(?, ?, ?)",
                     (fid, trail_id, pos),
                 )
+            for fid in link_ids:
+                write_formation_manifest(connection, fid, media_dir=MEDIA)
         return jsonify(ok=True, id=trail_id), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -1267,6 +1336,10 @@ def api_update_trail(trail_id):
                     (trail_id,),
                 )
             cleanup_orphaned_media(connection, [row["cover"]])
+            write_formation_manifest(connection, formation_id, media_dir=MEDIA)
+            for fid in (formation_ids or []):
+                if fid != formation_id:
+                    write_formation_manifest(connection, fid, media_dir=MEDIA)
         return jsonify(ok=True, id=trail_id)
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -1283,27 +1356,19 @@ def api_manage_trail_courses(trail_id):
             ordered_ids = _parse_int_list(data.get("ordered_ids"))
             section_id = _int_or_none(data.get("section_id"))
             has_section = "section_id" in data
-            for idx, cid in enumerate(ordered_ids, 1):
-                if has_section:
-                    connection.execute(
-                        """INSERT INTO trail_courses(trail_id, course_id, section_id, position)
-                           VALUES(?, ?, ?, ?)
-                           ON CONFLICT(trail_id, course_id) DO UPDATE SET section_id=excluded.section_id, position=excluded.position""",
-                        (trail_id, cid, section_id, idx),
-                    )
-                    connection.execute(
-                        "UPDATE courses SET position=?, trail_section_id=? WHERE id=? AND trail_id=?",
-                        (idx, section_id, cid, trail_id),
-                    )
-                else:
-                    connection.execute(
-                        "UPDATE trail_courses SET position=? WHERE trail_id=? AND course_id=?",
-                        (idx, trail_id, cid),
-                    )
-                    connection.execute(
-                        "UPDATE courses SET position=? WHERE id=? AND trail_id=?",
-                        (idx, cid, trail_id),
-                    )
+            try:
+                reorder_courses_physically(
+                    connection,
+                    ordered_ids,
+                    MEDIA,
+                    trail_id=trail_id,
+                    has_section=has_section,
+                    section_id=section_id,
+                )
+            except FileInUseError as exc:
+                return jsonify(error=exc.message, locked_path=exc.file_path), 423
+            except (FileExistsError, OSError, ValueError) as exc:
+                return jsonify(error=str(exc)), 409
             return jsonify(ok=True)
 
         course_id = _int_or_none(data.get("course_id"))
@@ -1333,13 +1398,15 @@ def api_manage_trail_courses(trail_id):
 @api_root_only
 def api_reorder_trails():
     data = _payload()
-    ordered_ids = data.get("ordered_ids") or []
-    with db() as connection:
-        connection.executemany(
-            "UPDATE trails SET position=? WHERE id=?",
-            ((idx, int(tid)) for idx, tid in enumerate(ordered_ids, 1)),
-        )
-    return jsonify(ok=True)
+    ordered_ids = [int(tid) for tid in (data.get("ordered_ids") or []) if str(tid).isdigit()]
+    try:
+        with db() as connection:
+            reorder_trails_physically(connection, ordered_ids, MEDIA)
+        return jsonify(ok=True)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
+    except (FileExistsError, OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 409
 
 
 @api_bp.delete("/admin/trails/<int:trail_id>")
@@ -1451,8 +1518,8 @@ def api_create_course():
             cursor = connection.execute(
                 """INSERT INTO courses(title, trail, description, copilot, copilot_subtitle, copilot_video,
                                        trail_id, cover, horizontal_cover, cover_alt, cover_focus, direct,
-                                       display_mode, level, badge, trail_section_id, position)
-                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
+                                       display_mode, level, badge, trail_section_id, uid, position)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
                    FROM courses WHERE trail_id=?""",
                 (
                     title,
@@ -1471,6 +1538,7 @@ def api_create_course():
                     level,
                     badge,
                     section_id,
+                    uuid4().hex,
                     trail_id,
                 ),
             )
@@ -1481,6 +1549,7 @@ def api_create_course():
                        SELECT ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM trail_courses WHERE trail_id=?""",
                     (trail_id, course_id, section_id, trail_id),
                 )
+            write_formation_manifest(connection, trail_row["formation"], media_dir=MEDIA)
         return jsonify(ok=True, id=course_id), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -1562,6 +1631,8 @@ def api_update_course(course_id):
                     (trail_id, course_id, section_id, trail_id),
                 )
             cleanup_orphaned_media(connection, [row["cover"], row["horizontal_cover"], row["copilot_video"]])
+            write_course_manifest(connection, course_id, media_dir=MEDIA)
+            write_formation_manifest(connection, trail_row["formation"], media_dir=MEDIA)
         return jsonify(ok=True, id=course_id)
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -1571,35 +1642,38 @@ def api_update_course(course_id):
 @api_root_only
 def api_reorder_courses():
     data = _payload()
-    ordered_ids = data.get("ordered_ids") or []
+    ordered_ids = [int(cid) for cid in (data.get("ordered_ids") or []) if str(cid).isdigit()]
     trail_id = _int_or_none(data.get("trail_id"))
     has_section = "trail_section_id" in data
     section_id = _int_or_none(data.get("trail_section_id"))
-    with db() as connection:
-        for idx, cid in enumerate(ordered_ids, 1):
-            if trail_id and has_section:
-                connection.execute(
-                    "UPDATE courses SET position=?, trail_id=?, trail_section_id=? WHERE id=?",
-                    (idx, trail_id, section_id, int(cid)),
-                )
-                connection.execute(
-                    """UPDATE trail_courses SET position=?, section_id=?
-                       WHERE trail_id=? AND course_id=?""",
-                    (idx, section_id, trail_id, int(cid)),
-                )
-            else:
-                connection.execute("UPDATE courses SET position=? WHERE id=?", (idx, int(cid)))
-    return jsonify(ok=True)
+    try:
+        with db() as connection:
+            reorder_courses_physically(
+                connection,
+                ordered_ids,
+                MEDIA,
+                trail_id=trail_id,
+                has_section=has_section,
+                section_id=section_id,
+            )
+        return jsonify(ok=True)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
+    except (FileExistsError, OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 409
 
 
 @api_bp.delete("/admin/courses/<int:course_id>")
 @api_root_only
 def api_delete_course(course_id):
-    get("courses", course_id)
+    row = get("courses", course_id)
+    trail_row = db().execute("SELECT formation FROM trails WHERE id=?", (row["trail_id"],)).fetchone()
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         candidates = delete_course_records(connection, course_id)
         cleanup_orphaned_media(connection, candidates)
+        if trail_row:
+            write_formation_manifest(connection, trail_row["formation"], media_dir=MEDIA)
     return jsonify(ok=True)
 
 
@@ -1614,7 +1688,7 @@ def _build_scanned_folder_items(
     items = []
     for path in videos:
         parent = path.parent.relative_to(root)
-        parts = parent.parts
+        parts = [strip_numeric_prefix(part) for part in parent.parts]
         topic_name = ""
         if mode == "internal":
             module_name = container_name
@@ -1631,12 +1705,12 @@ def _build_scanned_folder_items(
         except ValueError:
             duration = 0
         transcript_file = find_matching_transcript(path, root=root)
-        attachments = [p.name for p in find_matching_attachments(path)]
+        attachments = [p.name for p in find_matching_attachments(path, matched_transcript=transcript_file)]
         items.append(
             {
                 "relative_path": str(path.relative_to(root)),
                 "video_path": str(path.resolve()),
-                "title": path.stem,
+                "title": strip_numeric_prefix(path.stem),
                 "module": module_name,
                 "topic": topic_name,
                 "duration": float(duration),
@@ -1687,15 +1761,21 @@ def api_pick_folder():
 def api_scan_folder():
     data = _payload()
     folder = _field(data, "folder")
+    scope = _field(data, "scope") or "auto"
     nested_mode = _field(data, "nested_mode") or "split"
     session_title = _field(data, "session_title") or "Aulas"
     try:
-        root, items = _build_scanned_folder_items(
-            folder, nested_mode=nested_mode, session_title=session_title
-        )
+        tree = scan_folder_tree(folder, scope=scope, nested_mode=nested_mode, session_title=session_title)
+        if tree["detected_scope"] == "course":
+            root, items = _build_scanned_folder_items(
+                folder, nested_mode=nested_mode, session_title=session_title
+            )
+            tree["root"] = str(root)
+            tree["items"] = items
+            return jsonify(tree)
+        return jsonify(tree)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
-    return jsonify(root=str(root), items=items)
 
 
 @api_bp.post("/admin/courses/import-folder")
@@ -1706,11 +1786,36 @@ def api_import_folder():
     target_module_id = _int_or_none(data.get("target_module_id"))
     new_session_title = _field(data, "new_session_title")[:255]
     folder_input = _field(data, "folder")
+    scope = _field(data, "scope") or "auto"
     nested_mode = _field(data, "nested_mode") or "split"
     session_title = _field(data, "session_title") or "Aulas"
     copy_files = bool(data.get("copy_files"))
     items = data.get("items") or []
     try:
+        if not course_id and not items and folder_input:
+            tree = scan_folder_tree(
+                folder_input, scope=scope, nested_mode=nested_mode, session_title=session_title
+            )
+            if tree["detected_scope"] in {"formation", "acervo"} and not copy_files:
+                with db() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    res = restore_from_folder(
+                        connection,
+                        folder_input,
+                        MEDIA,
+                        scope=tree["detected_scope"],
+                        nested_mode=nested_mode,
+                    )
+                return jsonify(
+                    ok=True,
+                    scope=res["scope"],
+                    formations_restored=res["formations_restored"],
+                    courses_restored=res["courses_restored"],
+                    imported=res["lessons_restored"],
+                    course_id=(res["course_ids"][0] if res["course_ids"] else None),
+                    formation_id=(res["formation_ids"][0] if res["formation_ids"] else None),
+                ), 201
+
         root_hint = Path(folder_input).expanduser() if folder_input else None
         effective_mode = "internal" if (target_module_id or new_session_title) else nested_mode
         if new_session_title and not session_title:
@@ -1725,7 +1830,8 @@ def api_import_folder():
             fixed_module_id = None
             fixed_module_title = ""
             if course_id:
-                get("courses", course_id)
+                c_row = get("courses", course_id)
+                trail_id = c_row["trail_id"]
                 if target_module_id:
                     mod_row = get("modules", target_module_id)
                     if mod_row["course"] != course_id:
@@ -1738,7 +1844,8 @@ def api_import_folder():
                     )
                     fixed_module_title = new_session_title
             else:
-                title = _field(data, "title") or (root_hint.name if root_hint else "")
+                raw_folder_name = strip_numeric_prefix(root_hint.name) if root_hint else ""
+                title = _field(data, "title") or raw_folder_name
                 trail_id = _int_or_none(data.get("trail_id"))
                 if not title or not trail_id:
                     return jsonify(error="Informe o título do curso e a trilha."), 400
@@ -1746,15 +1853,20 @@ def api_import_folder():
                 if not _trail_has_active_formation(trail_row):
                     return jsonify(error="Escolha uma trilha de uma formação ativa."), 400
                 section_id = _int_or_none(data.get("trail_section_id"))
+                source_folder_val = str(root_hint.resolve()) if (root_hint and not copy_files and root_hint.is_dir()) else ""
                 course_id = connection.execute(
-                    """INSERT INTO courses(title, trail, description, copilot, trail_id, direct, trail_section_id, position)
-                       SELECT ?, ?, ?, '', ?, 1, ?, COALESCE(MAX(position), 0)+1 FROM courses WHERE trail_id=?""",
+                    """INSERT INTO courses(title, trail, description, copilot, trail_id, direct, trail_section_id,
+                                           source_folder, nested_mode, uid, position)
+                       SELECT ?, ?, ?, '', ?, 1, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM courses WHERE trail_id=?""",
                     (
                         title,
                         trail_row["title"],
                         _field(data, "description"),
                         trail_id,
                         section_id,
+                        source_folder_val,
+                        effective_mode,
+                        uuid4().hex,
                         trail_id,
                     ),
                 ).lastrowid
@@ -1771,13 +1883,17 @@ def api_import_folder():
                 video_path = Path(str(item.get("video_path") or "")).expanduser()
                 if not video_path.is_absolute() or not video_path.is_file():
                     continue
-                lesson_title = str(item.get("title") or video_path.stem).strip()[:300]
+                lesson_title = str(item.get("title") or strip_numeric_prefix(video_path.stem)).strip()[:300]
                 if fixed_module_id:
                     module_id = fixed_module_id
                     module_name = fixed_module_title
                 else:
                     module_name = str(item.get("module") or "Aulas").strip()[:255] or "Aulas"
                     module_id = named_group(connection, "modules", "course", course_id, module_name)
+                connection.execute(
+                    "UPDATE modules SET uid=? WHERE id=? AND (uid='' OR uid IS NULL)",
+                    (uuid4().hex, module_id),
+                )
                 topic_name = str(item.get("topic") or "").strip()[:160]
                 touched_modules.add(module_id)
                 if topic_name:
@@ -1810,8 +1926,8 @@ def api_import_folder():
 
                 lesson_id = connection.execute(
                     """INSERT INTO lessons(course, section, title, video, transcript, prompt, tasks,
-                                           module_id, topic, duration, position)
-                       SELECT ?, ?, ?, ?, ?, '', '', ?, ?, ?, COALESCE(MAX(position), 0)+1
+                                           module_id, topic, duration, aula_uid, position)
+                       SELECT ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
                        FROM lessons WHERE module_id=?""",
                     (
                         course_id,
@@ -1822,21 +1938,29 @@ def api_import_folder():
                         module_id,
                         topic_name,
                         duration,
+                        uuid4().hex,
                         module_id,
                     ),
                 ).lastrowid
-                for asset in find_matching_attachments(video_path):
+                for asset in find_matching_attachments(video_path, matched_transcript=transcript_candidate):
                     asset_dest = str(asset.resolve())
                     if copy_files:
                         copied_asset = MEDIA / uuid4().hex
                         shutil.copy2(asset, copied_asset)
                         asset_dest = str(track_upload(copied_asset).resolve())
                     connection.execute(
-                        "INSERT INTO resources(lesson, title, path) VALUES(?, ?, ?)",
-                        (lesson_id, asset.name, asset_dest),
+                        "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
+                        (lesson_id, asset.name, asset_dest, uuid4().hex),
                     )
                 imported += 1
-        return jsonify(ok=True, course_id=course_id, imported=imported, module_count=len(touched_modules)), 201
+
+            if not copy_files:
+                write_course_manifest(connection, course_id, media_dir=MEDIA)
+                t_row = connection.execute("SELECT formation FROM trails WHERE id=?", (trail_id,)).fetchone()
+                if t_row:
+                    write_formation_manifest(connection, t_row["formation"], media_dir=MEDIA)
+
+        return jsonify(ok=True, scope="course", course_id=course_id, imported=imported, module_count=len(touched_modules)), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 
@@ -1864,9 +1988,10 @@ def api_create_module():
             cover = save_upload("module_cover", IMAGE_EXTENSIONS)
             copilot_video = save_upload("copilot_video", VIDEO)
             connection.execute(
-                "UPDATE modules SET description=?, copilot=?, copilot_subtitle=?, cover=?, copilot_video=? WHERE id=?",
-                (description, copilot, copilot_subtitle, cover, copilot_video, module_id),
+                "UPDATE modules SET description=?, copilot=?, copilot_subtitle=?, cover=?, copilot_video=?, uid=? WHERE id=?",
+                (description, copilot, copilot_subtitle, cover, copilot_video, uuid4().hex, module_id),
             )
+            write_course_manifest(connection, course_id, media_dir=MEDIA)
         return jsonify(ok=True, id=module_id), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -1898,6 +2023,7 @@ def api_update_module(module_id):
             )
             connection.execute("UPDATE lessons SET section=? WHERE module_id=?", (title, module_id))
             cleanup_orphaned_media(connection, [row["cover"], row["copilot_video"]])
+            write_course_manifest(connection, row["course"], media_dir=MEDIA)
         return jsonify(ok=True)
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -1909,13 +2035,15 @@ def api_update_module(module_id):
 @api_root_only
 def api_reorder_modules():
     data = _payload()
-    ordered_ids = data.get("ordered_ids") or []
-    with db() as connection:
-        connection.executemany(
-            "UPDATE modules SET position=? WHERE id=?",
-            ((idx, int(mid)) for idx, mid in enumerate(ordered_ids, 1)),
-        )
-    return jsonify(ok=True)
+    ordered_ids = [int(mid) for mid in (data.get("ordered_ids") or []) if str(mid).isdigit()]
+    try:
+        with db() as connection:
+            reorder_modules_physically(connection, ordered_ids, MEDIA)
+        return jsonify(ok=True)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
+    except (FileExistsError, OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 409
 
 
 @api_bp.post("/admin/modules/<int:module_id>/rename-topic")
@@ -1944,6 +2072,7 @@ def api_rename_module_topic(module_id):
             "UPDATE modules SET topics_json=? WHERE id=?",
             (json.dumps(updated_topics, ensure_ascii=False), module_id),
         )
+        write_course_manifest(connection, row["course"], media_dir=MEDIA)
     return jsonify(ok=True, topics=updated_topics)
 
 
@@ -1970,6 +2099,7 @@ def api_manage_module_topics(module_id):
                 "UPDATE modules SET topics_json=? WHERE id=?",
                 (json.dumps(merged, ensure_ascii=False), module_id),
             )
+            write_course_manifest(connection, row["course"], media_dir=MEDIA)
             return jsonify(ok=True, topics=merged), 201
         if action == "delete":
             title = _field(data, "title")
@@ -1982,6 +2112,7 @@ def api_manage_module_topics(module_id):
                 "UPDATE modules SET topics_json=? WHERE id=?",
                 (json.dumps(merged, ensure_ascii=False), module_id),
             )
+            write_course_manifest(connection, row["course"], media_dir=MEDIA)
             return jsonify(ok=True, topics=merged)
         if action == "reorder":
             raw_list = data.get("topics") or []
@@ -1996,10 +2127,12 @@ def api_manage_module_topics(module_id):
                 if item not in seen:
                     seen.add(item)
                     ordered.append(item)
-            connection.execute(
-                "UPDATE modules SET topics_json=? WHERE id=?",
-                (json.dumps(ordered, ensure_ascii=False), module_id),
-            )
+            try:
+                reorder_inner_topics_physically(connection, module_id, ordered, MEDIA)
+            except FileInUseError as exc:
+                return jsonify(error=exc.message, locked_path=exc.file_path), 423
+            except (FileExistsError, OSError, ValueError) as exc:
+                return jsonify(error=str(exc)), 409
             return jsonify(ok=True, topics=ordered)
     return jsonify(error="Ação inválida."), 400
 
@@ -2013,17 +2146,19 @@ def api_update_lesson_topic(lesson_id):
     with db() as connection:
         connection.execute("UPDATE lessons SET topic=? WHERE id=?", (topic, lesson_id))
         _ensure_module_topic(connection, row["module_id"], topic)
+        write_course_manifest(connection, row["course"], media_dir=MEDIA)
     return jsonify(ok=True)
 
 
 @api_bp.delete("/admin/modules/<int:module_id>")
 @api_root_only
 def api_delete_module(module_id):
-    get("modules", module_id)
+    row = get("modules", module_id)
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         candidates = delete_module_records(connection, module_id)
         cleanup_orphaned_media(connection, candidates)
+        write_course_manifest(connection, row["course"], media_dir=MEDIA)
     return jsonify(ok=True)
 
 
@@ -2078,8 +2213,8 @@ def api_create_lesson(course_id):
             duration = (minutes * 60) if (minutes is not None and minutes > 0) else measured
             cursor = connection.execute(
                 """INSERT INTO lessons(course, section, topic, title, video, transcript, prompt, prompts_json,
-                                       tasks, module_id, duration, description, resource_links, position)
-                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
+                                       tasks, module_id, duration, description, resource_links, aula_uid, position)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
                    FROM lessons WHERE module_id=?""",
                 (
                     course_id,
@@ -2095,18 +2230,27 @@ def api_create_lesson(course_id):
                     duration,
                     description,
                     json.dumps(links, ensure_ascii=False),
+                    uuid4().hex,
                     module_id,
                 ),
             )
             lesson_id = cursor.lastrowid
             _ensure_module_topic(connection, module_id, topic)
+            lesson_row_new = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+            course_row_cur = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
             for item in request.files.getlist("assets"):
                 if item and item.filename:
-                    target = save_attachment(item)
-                    connection.execute(
-                        "INSERT INTO resources(lesson, title, path) VALUES(?, ?, ?)",
-                        (lesson_id, Path(item.filename).name, target),
+                    target, res_title = store_lesson_attachment_in_course_folder(
+                        item, lesson_row_new, course_row_cur, MEDIA
                     )
+                    if not target:
+                        target = save_attachment(item)
+                        res_title = Path(item.filename).name
+                    connection.execute(
+                        "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
+                        (lesson_id, res_title, target, uuid4().hex),
+                    )
+            write_course_manifest(connection, course_id, media_dir=MEDIA)
         return jsonify(ok=True, id=lesson_id), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -2170,8 +2314,8 @@ def api_upload_queue(course_id):
                 raise ValueError("Escolha um módulo de destino.")
             lesson_id = connection.execute(
                 """INSERT INTO lessons(course, section, topic, title, video, transcript, prompt, prompts_json,
-                                       tasks, module_id, duration, description, position)
-                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
+                                       tasks, module_id, duration, description, aula_uid, position)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
                    FROM lessons WHERE module_id=?""",
                 (
                     course_id,
@@ -2186,11 +2330,13 @@ def api_upload_queue(course_id):
                     module_id,
                     duration,
                     description,
+                    uuid4().hex,
                     module_id,
                 ),
             ).lastrowid
             _ensure_module_topic(connection, module_id, topic)
             connection.execute("INSERT INTO lesson_uploads VALUES(?, ?, ?)", (*key, lesson_id))
+            write_course_manifest(connection, course_id, media_dir=MEDIA)
         committed = True
         return jsonify(lesson=lesson_id), 201
     except ValueError as exc:
@@ -2288,26 +2434,41 @@ def api_update_lesson(lesson_id):
             )
             _ensure_module_topic(connection, module_id, topic)
 
+            lesson_row_cur = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+            course_row_cur = connection.execute("SELECT * FROM courses WHERE id=?", (row["course"],)).fetchone()
             for item in request.files.getlist("assets"):
                 if item and item.filename:
-                    target = save_attachment(item)
+                    target, res_title = store_lesson_attachment_in_course_folder(
+                        item, lesson_row_cur, course_row_cur, MEDIA
+                    )
+                    if not target:
+                        target = save_attachment(item)
+                        res_title = Path(item.filename).name
                     connection.execute(
-                        "INSERT INTO resources(lesson, title, path) VALUES(?, ?, ?)",
-                        (lesson_id, Path(item.filename).name, target),
+                        "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
+                        (lesson_id, res_title, target, uuid4().hex),
                     )
             for value in _field(data, "assets_path").splitlines():
                 if not value.strip():
                     continue
                 path = local_file(value)
                 with path.open("rb") as stream:
-                    target = save_attachment(FileStorage(stream, filename=path.name))
+                    fs = FileStorage(stream, filename=path.name)
+                    target, res_title = store_lesson_attachment_in_course_folder(
+                        fs, lesson_row_cur, course_row_cur, MEDIA
+                    )
+                    if not target:
+                        stream.seek(0)
+                        target = save_attachment(FileStorage(stream, filename=path.name))
+                        res_title = path.name
                 connection.execute(
-                    "INSERT INTO resources(lesson, title, path) VALUES(?, ?, ?)",
-                    (lesson_id, path.name, target),
+                    "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
+                    (lesson_id, res_title, target, uuid4().hex),
                 )
 
             if new_video != row["video"]:
                 cleanup_orphaned_media(connection, [row["video"]])
+            write_course_manifest(connection, row["course"], media_dir=MEDIA)
 
         return jsonify(ok=True, id=lesson_id)
     except (OSError, ValueError) as exc:
@@ -2319,46 +2480,55 @@ def api_update_lesson(lesson_id):
 def api_reorder_lessons():
     data = _payload()
     module_id = _int_or_none(data.get("module_id"))
-    ordered_ids = data.get("ordered_ids") or []
+    ordered_ids = [int(lid) for lid in (data.get("ordered_ids") or []) if str(lid).isdigit()]
     if not module_id:
         return jsonify(error="Módulo obrigatório."), 400
-    mod = get("modules", module_id)
-    with db() as connection:
-        for idx, lid in enumerate(ordered_ids, 1):
-            connection.execute(
-                "UPDATE lessons SET module_id=?, section=?, position=? WHERE id=? AND course=?",
-                (module_id, mod["title"], idx, int(lid), mod["course"]),
-            )
-    return jsonify(ok=True)
+    get("modules", module_id)
+    try:
+        with db() as connection:
+            reorder_lessons_physically(connection, module_id, ordered_ids, MEDIA)
+        return jsonify(ok=True)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
+    except (FileExistsError, OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 409
 
 
 @api_bp.delete("/admin/lessons/<int:lesson_id>")
 @api_root_only
 def api_delete_lesson(lesson_id):
-    get("lessons", lesson_id)
+    row = get("lessons", lesson_id)
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         candidates = delete_lesson_records(connection, lesson_id)
         cleanup_orphaned_media(connection, candidates)
+        write_course_manifest(connection, row["course"], media_dir=MEDIA)
     return jsonify(ok=True)
 
 
 @api_bp.post("/admin/lessons/<int:lesson_id>/resources")
 @api_root_only
 def api_add_lesson_resources(lesson_id):
-    get("lessons", lesson_id)
+    lesson_row = get("lessons", lesson_id)
+    course_row = get("courses", lesson_row["course"])
     files = [item for item in request.files.getlist("assets") if item and item.filename]
     if not files:
         return jsonify(error="Selecione ao menos um arquivo."), 400
     created = []
     with staged_uploads(), db() as connection:
         for item in files:
-            target = save_attachment(item)
+            target, res_title = store_lesson_attachment_in_course_folder(
+                item, lesson_row, course_row, MEDIA
+            )
+            if not target:
+                target = save_attachment(item)
+                res_title = Path(item.filename).name
             res_id = connection.execute(
-                "INSERT INTO resources(lesson, title, path) VALUES(?, ?, ?)",
-                (lesson_id, Path(item.filename).name, target),
+                "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
+                (lesson_id, res_title, target, uuid4().hex),
             ).lastrowid
-            created.append({"id": res_id, "title": Path(item.filename).name})
+            created.append({"id": res_id, "title": res_title})
+        write_course_manifest(connection, lesson_row["course"], media_dir=MEDIA)
     return jsonify(ok=True, resources=created), 201
 
 
@@ -2366,9 +2536,12 @@ def api_add_lesson_resources(lesson_id):
 @api_root_only
 def api_delete_resource(resource_id):
     row = get("resources", resource_id)
+    lesson_row = db().execute("SELECT course FROM lessons WHERE id=?", (row["lesson"],)).fetchone()
     with db() as connection:
         connection.execute("DELETE FROM resources WHERE id=?", (resource_id,))
         cleanup_orphaned_media(connection, [row["path"]])
+        if lesson_row:
+            write_course_manifest(connection, lesson_row["course"], media_dir=MEDIA)
     return jsonify(ok=True)
 
 
@@ -2419,9 +2592,17 @@ def api_course_jobs(course_id):
 def api_list_users():
     users = db().execute("SELECT id, name, role, active FROM users ORDER BY id").fetchall()
     enrollments = db().execute("SELECT user, course FROM enrollments").fetchall()
+    f_enrollments = db().execute("SELECT user, formation FROM formation_enrollments").fetchall()
+    c_enrollments = db().execute("SELECT user, category FROM category_enrollments").fetchall()
     by_user = {}
+    by_user_f = {}
+    by_user_c = {}
     for row in enrollments:
         by_user.setdefault(row["user"], []).append(row["course"])
+    for row in f_enrollments:
+        by_user_f.setdefault(row["user"], []).append(row["formation"])
+    for row in c_enrollments:
+        by_user_c.setdefault(row["user"], []).append(row["category"])
     return jsonify(
         users=[
             {
@@ -2430,6 +2611,8 @@ def api_list_users():
                 "role": u["role"],
                 "active": bool(u["active"]),
                 "enrolled_courses": by_user.get(u["id"], []),
+                "enrolled_formations": by_user_f.get(u["id"], []),
+                "enrolled_categories": by_user_c.get(u["id"], []),
             }
             for u in users
         ]
@@ -2496,7 +2679,7 @@ def api_delete_user(user_id):
                 f"DELETE FROM {table} WHERE connection IN (SELECT id FROM connections WHERE user=?)",
                 (user_id,),
             )
-        for table in ("connections", "enrollments", "agenda", "questions", "xp", "study_days", "study"):
+        for table in ("connections", "enrollments", "formation_enrollments", "category_enrollments", "agenda", "questions", "xp", "study_days", "study"):
             connection.execute(f"DELETE FROM {table} WHERE user=?", (user_id,))
         connection.execute("DELETE FROM users WHERE id=?", (user_id,))
     return jsonify(ok=True)
@@ -2559,18 +2742,47 @@ def api_set_enrollment():
     data = _payload()
     user_id = _int_or_none(data.get("user_id"))
     course_id = _int_or_none(data.get("course_id"))
+    formation_id = _int_or_none(data.get("formation_id"))
+    category = _field(data, "category")
     enrolled = bool(data.get("enrolled", True))
-    if not user_id or not course_id:
-        return jsonify(error="Informe aluno e curso."), 400
+    if not user_id or not (course_id or formation_id or category):
+        return jsonify(error="Informe aluno e o curso, formação ou categoria."), 400
     student = get("users", user_id)
-    get("courses", course_id)
     if student["role"] != "aluno":
         return jsonify(error="Apenas contas de aluno precisam de matrícula."), 400
     with db() as connection:
-        if enrolled:
-            connection.execute("INSERT OR IGNORE INTO enrollments VALUES(?, ?)", (user_id, course_id))
+        if formation_id:
+            get("formations", formation_id)
+            if enrolled:
+                connection.execute(
+                    "INSERT OR IGNORE INTO formation_enrollments VALUES(?, ?)",
+                    (user_id, formation_id),
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM formation_enrollments WHERE user=? AND formation=?",
+                    (user_id, formation_id),
+                )
+        elif category:
+            valid_slugs = {c["slug"] for c in _portal_categories(connection)}
+            if category not in valid_slugs:
+                return jsonify(error="Categoria inválida."), 400
+            if enrolled:
+                connection.execute(
+                    "INSERT OR IGNORE INTO category_enrollments VALUES(?, ?)",
+                    (user_id, category),
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM category_enrollments WHERE user=? AND category=?",
+                    (user_id, category),
+                )
         else:
-            connection.execute("DELETE FROM enrollments WHERE user=? AND course=?", (user_id, course_id))
+            get("courses", course_id)
+            if enrolled:
+                connection.execute("INSERT OR IGNORE INTO enrollments VALUES(?, ?)", (user_id, course_id))
+            else:
+                connection.execute("DELETE FROM enrollments WHERE user=? AND course=?", (user_id, course_id))
     return jsonify(ok=True)
 
 
@@ -2975,7 +3187,12 @@ def api_student_course(course_id):
             if course_row["copilot_video"]
             else None,
         },
-        trail={"id": trail["id"], "title": trail["title"], "position": trail["position"]},
+        trail={
+            "id": trail["id"],
+            "title": trail["title"],
+            "position": trail["position"],
+            "kind": (trail["kind"] if "kind" in trail.keys() else "catalog") or "catalog",
+        },
         formation={"id": formation["id"], "title": formation["title"]},
         resume_lesson_id=resume["id"] if resume else None,
         resume_lesson_title=resume["title"] if resume else None,
@@ -3096,7 +3313,12 @@ def api_student_lesson(lesson_id):
             "module_count": modules_count,
         },
         module_topics=_parse_topics_json(module["topics_json"] if "topics_json" in module.keys() else "[]"),
-        trail={"id": trail["id"], "title": trail["title"], "position": trail["position"]},
+        trail={
+            "id": trail["id"],
+            "title": trail["title"],
+            "position": trail["position"],
+            "kind": (trail["kind"] if "kind" in trail.keys() else "catalog") or "catalog",
+        },
         formation={"id": formation["id"], "title": formation["title"]},
         copilot="\n\n".join(copilot_parts),
         copilot_modal=copilot_modal,
@@ -3186,9 +3408,16 @@ def api_student_study(lesson_id):
                 "UPDATE study SET favorite=1-favorite WHERE user=? AND lesson=?", (user, lesson_id)
             )
         elif action in {"like", "dislike"}:
+            target_reaction = 1 if action == "like" else -1
+            cur_row = connection.execute(
+                "SELECT reaction FROM study WHERE user=? AND lesson=?",
+                (user, lesson_id),
+            ).fetchone()
+            cur_reaction = int(cur_row["reaction"] or 0) if cur_row else 0
+            next_reaction = 0 if cur_reaction == target_reaction else target_reaction
             connection.execute(
                 "UPDATE study SET reaction=? WHERE user=? AND lesson=?",
-                (1 if action == "like" else -1, user, lesson_id),
+                (next_reaction, user, lesson_id),
             )
         elif action in {"done", "next"}:
             connection.execute(
@@ -3209,8 +3438,42 @@ def api_student_study(lesson_id):
         else:
             return jsonify(error="Ação inválida."), 400
 
-    done_row = db().execute("SELECT done FROM study WHERE user=? AND lesson=?", (user, lesson_id)).fetchone()
-    return jsonify(ok=True, done=bool(done_row and done_row["done"]), stats=account_stats(user))
+    study_row = db().execute("SELECT * FROM study WHERE user=? AND lesson=?", (user, lesson_id)).fetchone()
+    questions_rows = (
+        db().execute(
+            "SELECT id, body, resolved FROM questions WHERE user=? AND lesson=? ORDER BY id DESC",
+            (user, lesson_id),
+        ).fetchall()
+        if action in {"question", "resolve"}
+        else None
+    )
+    if action == "position":
+        from flask import current_app
+        schedule_course_manifest_sync(
+            row["course"],
+            DATA / "biblioteca.sqlite",
+            MEDIA,
+            delay=12.0,
+            immediate=bool(current_app.testing),
+        )
+    else:
+        with db() as connection:
+            flush_course_manifest_sync(connection, row["course"], media_dir=MEDIA)
+    payload = {
+        "ok": True,
+        "done": bool(study_row and study_row["done"]),
+        "favorite": bool(study_row and study_row["favorite"]),
+        "reaction": int(study_row["reaction"] or 0) if study_row else 0,
+        "tasks": [t for t in ((study_row["tasks"] or "") if study_row else "").split(",") if t],
+        "note": (study_row["note"] or "") if study_row else "",
+        "stats": account_stats(user),
+    }
+    if questions_rows is not None:
+        payload["questions"] = [
+            {"id": q["id"], "body": q["body"], "resolved": bool(q["resolved"])}
+            for q in questions_rows
+        ]
+    return jsonify(**payload)
 
 
 @api_bp.get("/student/progress")
@@ -3347,6 +3610,7 @@ def api_student_profile():
         if allowed(g.user, row["id"])
     ]
     config = None
+    http_config = None
     created_token = None
     if request.method == "POST":
         data = _payload()
@@ -3356,20 +3620,26 @@ def api_student_profile():
                 cid = _int_or_none(data.get("id"))
                 connection.execute("UPDATE connections SET revoked=1 WHERE id=? AND user=?", (cid, user))
                 return jsonify(ok=True)
-            name = _field(data, "name")
-            selected_ids = {c["id"] for c in courses} & {int(x) for x in (data.get("course_ids") or [])}
-            if not name or not selected_ids:
+            all_courses = bool(data.get("all_courses", False))
+            name = _field(data, "name") or ("Conector Ateliê" if all_courses else "")
+            selected_ids = (
+                {c["id"] for c in courses}
+                if all_courses
+                else ({c["id"] for c in courses} & {int(x) for x in (data.get("course_ids") or [])})
+            )
+            if not name or (not all_courses and not selected_ids):
                 return jsonify(error="Escolha um nome e ao menos um curso."), 400
             token = secrets.token_urlsafe(32)
             created_token = token
             cursor = connection.execute(
-                "INSERT INTO connections(user, name, digest) VALUES(?, ?, ?)",
-                (user, name, hashlib.sha256(token.encode()).hexdigest()),
+                "INSERT INTO connections(user, name, digest, all_courses) VALUES(?, ?, ?, ?)",
+                (user, name, hashlib.sha256(token.encode()).hexdigest(), 1 if all_courses else 0),
             )
-            connection.executemany(
-                "INSERT INTO connection_courses VALUES(?, ?)",
-                ((cursor.lastrowid, cid) for cid in selected_ids),
-            )
+            if not all_courses and selected_ids:
+                connection.executemany(
+                    "INSERT INTO connection_courses VALUES(?, ?)",
+                    ((cursor.lastrowid, cid) for cid in selected_ids),
+                )
             config = json.dumps(
                 {
                     "mcpServers": {
@@ -3387,34 +3657,106 @@ def api_student_profile():
                 ensure_ascii=False,
                 indent=2,
             )
+            http_url = f"{request.host_url.rstrip('/')}/mcp"
+            http_config = json.dumps(
+                {
+                    "mcpServers": {
+                        "atelie": {
+                            "url": http_url,
+                            "headers": {"Authorization": f"Bearer {token}"},
+                        }
+                    }
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
 
     rows = db().execute(
-        """SELECT c.*, COUNT(r.lesson) AS today
+        """SELECT c.*, COUNT(DISTINCT r.lesson) AS today,
+                  (SELECT COUNT(*) FROM connection_courses cc WHERE cc.connection=c.id) AS course_count
            FROM connections c
            LEFT JOIN connection_reads r ON r.connection=c.id AND r.day=date('now', 'localtime')
            WHERE c.user=? GROUP BY c.id ORDER BY c.id DESC""",
         (user,),
     ).fetchall()
+    http_url = f"{request.host_url.rstrip('/')}/mcp"
+    today_total_reads = db().execute(
+        """SELECT COUNT(DISTINCT r.lesson) FROM connection_reads r
+           JOIN connections c ON c.id=r.connection
+           WHERE c.user=? AND r.day=date('now', 'localtime')""",
+        (user,),
+    ).fetchone()[0]
     return jsonify(
         courses=courses,
         config=config,
+        http_config=http_config,
         token=created_token,
+        today_total_reads=int(today_total_reads or 0),
         mcp_meta={
             "python": sys.executable,
             "script": str(ROOT / "mcp_server.py"),
             "data": str(DATA),
             "port": str(PORT),
+            "http_url": http_url,
+            "tools_count": len(MCP_TOOL_SPECS),
         },
         connections=[
             {
                 "id": r["id"],
                 "name": r["name"],
                 "today": r["today"],
+                "created": r["created"] or "",
                 "last_used": r["last_used"],
                 "revoked": bool(r["revoked"]),
+                "all_courses": bool(r["all_courses"]) if "all_courses" in r.keys() else False,
+                "course_count": len(courses)
+                if ("all_courses" in r.keys() and r["all_courses"])
+                else int(r["course_count"] or 0),
             }
             for r in rows
         ],
+    )
+
+
+@api_bp.post("/student/profile/test-mcp")
+@api_signed_in
+def api_student_profile_test_mcp():
+    data = _payload()
+    conn_id = _int_or_none(data.get("connection_id"))
+    database = db()
+    if conn_id:
+        row = database.execute(
+            """SELECT c.*, u.role FROM connections c JOIN users u ON u.id=c.user
+               WHERE c.id=? AND c.user=?""",
+            (conn_id, g.user["id"]),
+        ).fetchone()
+        if not row:
+            return jsonify(error="Conexão não encontrada."), 404
+        if row["revoked"]:
+            return jsonify(error="Esta conexão foi revogada."), 400
+        authorized_ids = mcp_course_ids(database, row)
+        conn_name = row["name"]
+        scope_label = "Todos os cursos (dinâmico)" if row["all_courses"] else f"{len(authorized_ids)} curso(s)"
+    else:
+        authorized_ids = {
+            row["id"]
+            for row in database.execute(
+                """SELECT c.id FROM courses c JOIN trails t ON t.id=c.trail_id JOIN formations f ON f.id=t.formation
+                   WHERE f.archived=0"""
+            )
+            if allowed(g.user, row["id"])
+        }
+        conn_name = "Servidor MCP Local"
+        scope_label = f"{len(authorized_ids)} cursos autorizados"
+
+    return jsonify(
+        ok=True,
+        connection_name=conn_name,
+        scope=scope_label,
+        courses_count=len(authorized_ids),
+        tools_count=len(MCP_TOOL_SPECS),
+        tools=[t["name"] for t in MCP_TOOL_SPECS],
+        http_url=f"{request.host_url.rstrip('/')}/mcp",
     )
 
 
@@ -3632,3 +3974,329 @@ def api_delete_platform_resource(item_id):
         connection.execute("DELETE FROM platform_resources WHERE id=?", (item_id,))
         cleanup_orphaned_media(connection, [row["file_path"]])
     return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Admin: Self-Contained Filesystem Backup & Restoration
+# ---------------------------------------------------------------------------
+
+
+@api_bp.post("/admin/backup/sync-manifests")
+@api_root_only
+def api_backup_sync_manifests():
+    try:
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            result = sync_all_manifests(connection, MEDIA)
+        return jsonify(ok=True, **result)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/backup/scan-restore")
+@api_root_only
+def api_backup_scan_restore():
+    data = _payload()
+    folder = _field(data, "folder")
+    scope = _field(data, "scope") or "auto"
+    nested_mode = _field(data, "nested_mode") or "split"
+    try:
+        tree = scan_folder_tree(folder, scope=scope, nested_mode=nested_mode)
+        return jsonify(ok=True, **tree)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/backup/restore")
+@api_root_only
+def api_backup_restore():
+    data = _payload()
+    folder = _field(data, "folder")
+    scope = _field(data, "scope") or "auto"
+    nested_mode = _field(data, "nested_mode") or "split"
+    target_formation_id = _int_or_none(data.get("target_formation_id"))
+    target_trail_id = _int_or_none(data.get("target_trail_id"))
+    try:
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            result = restore_from_folder(
+                connection,
+                folder,
+                MEDIA,
+                scope=scope,
+                nested_mode=nested_mode,
+                target_formation_id=target_formation_id,
+                target_trail_id=target_trail_id,
+            )
+        return jsonify(ok=True, **result), 201
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+# ---------------------------------------------------------------------------
+# Admin: Subtitles & Translation Studio (AutoSubs CLI + Argos + Google)
+# ---------------------------------------------------------------------------
+
+
+@api_bp.route("/admin/subtitles/settings", methods=["GET", "PATCH"])
+@api_root_only
+def api_subtitle_settings():
+    if request.method == "PATCH":
+        data = _payload()
+        with db() as connection:
+            updated = save_subtitle_settings(connection, data)
+        return jsonify(ok=True, settings=updated)
+
+    settings = get_subtitle_settings(db())
+    try:
+        argos_installed = list_argos_installed_packages()
+    except Exception:
+        argos_installed = []
+    return jsonify(
+        settings=settings,
+        autosubs_models=AUTOSUBS_MODELS,
+        languages=SUPPORTED_LANGUAGES,
+        autosubs_releases_url=AUTOSUBS_RELEASES_URL,
+        argos_repo_url=ARGOS_REPO_URL,
+        argos_installed=argos_installed,
+    )
+
+
+@api_bp.post("/admin/subtitles/test-autosubs")
+@api_root_only
+def api_subtitle_test_autosubs():
+    data = _payload()
+    exe_path = _field(data, "exe_path") or get_subtitle_settings(db())["autosubs_exe_path"]
+    return jsonify(test_autosubs_exe(exe_path))
+
+
+@api_bp.get("/admin/subtitles/argos/packages")
+@api_root_only
+def api_subtitle_argos_packages():
+    refresh = request.args.get("refresh") == "1"
+    try:
+        installed = list_argos_installed_packages()
+        available = list_argos_available_packages(refresh=refresh)
+        return jsonify(ok=True, installed=installed, available=available)
+    except Exception as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/subtitles/argos/install")
+@api_root_only
+def api_subtitle_argos_install():
+    data = _payload()
+    from_code = _field(data, "from_code")
+    to_code = _field(data, "to_code")
+    if not from_code or not to_code:
+        return jsonify(error="Informe idioma de origem e destino."), 400
+    try:
+        pkg = install_argos_package(from_code, to_code)
+        installed = list_argos_installed_packages()
+        return jsonify(ok=True, package=pkg, installed=installed), 201
+    except Exception as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.get("/admin/subtitles/course/<int:course_id>")
+@api_root_only
+def api_subtitle_course_tree(course_id):
+    course_row = get("courses", course_id)
+    course_dir = infer_course_source_folder(db(), course_id, MEDIA)
+    modules = db().execute(
+        "SELECT id, title, position FROM modules WHERE course=? ORDER BY position, id",
+        (course_id,),
+    ).fetchall()
+    lessons = db().execute(
+        """SELECT l.* FROM lessons l JOIN modules m ON m.id=l.module_id
+           WHERE l.course=? ORDER BY m.position, m.id, l.position, l.id""",
+        (course_id,),
+    ).fetchall()
+
+    lessons_out = []
+    for l in lessons:
+        vpath = (l["video"] or "").strip()
+        video_exists = bool(vpath and Path(vpath).is_file())
+        tracks = detect_lesson_subtitle_tracks(l, course_dir=course_dir)
+        timed_tracks = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
+        has_timed_db = bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", l["transcript"] or ""))
+        langs = sorted({t["lang"] for t in timed_tracks if t["lang"]})
+        if len(timed_tracks) >= 2 or any(lg == "pt" for lg in langs) and len(timed_tracks) >= 1 and len(langs) >= 1 and (len(timed_tracks) > 1 or langs == ["pt"]):
+            badge = "translated" if (len(timed_tracks) >= 2 or "pt" in langs) else "original"
+        elif timed_tracks or has_timed_db:
+            badge = "original"
+        else:
+            badge = "none"
+        lessons_out.append(
+            {
+                "id": l["id"],
+                "module_id": l["module_id"],
+                "title": l["title"],
+                "topic": (l["topic"] if "topic" in l.keys() else "") or "",
+                "has_video": bool(vpath),
+                "video_exists": video_exists,
+                "video_name": Path(vpath).name if vpath else "",
+                "has_timed_transcript": has_timed_db or bool(timed_tracks),
+                "tracks": tracks,
+                "languages": langs,
+                "status_badge": badge,
+            }
+        )
+
+    return jsonify(
+        course={"id": course_row["id"], "title": course_row["title"]},
+        modules=[{"id": m["id"], "title": m["title"], "position": m["position"]} for m in modules],
+        lessons=lessons_out,
+    )
+
+
+@api_bp.post("/admin/subtitles/enqueue")
+@api_root_only
+def api_subtitle_enqueue():
+    data = _payload()
+    kind = _field(data, "kind")
+    if kind not in {"generate", "translate"}:
+        return jsonify(error="Tipo de tarefa inválido ('generate' ou 'translate')."), 400
+
+    lesson_id = _int_or_none(data.get("lesson_id"))
+    course_id = _int_or_none(data.get("course_id"))
+    formation_id = _int_or_none(data.get("formation_id"))
+    skip_existing = bool(data.get("skip_existing", True))
+    model = _field(data, "model")
+    provider = _field(data, "provider")
+    source_lang = _field(data, "source_lang") or "auto"
+    target_lang = (_field(data, "target_lang") or "pt").strip().lower()
+    source_file = _field(data, "source_file")
+    run_sync = bool(data.get("sync"))
+
+    if not (lesson_id or course_id or formation_id):
+        return jsonify(error="Informe aula, curso ou formação para processar."), 400
+
+    conn = db()
+    target_lessons = []
+    if lesson_id:
+        target_lessons = [get("lessons", lesson_id)]
+    elif course_id:
+        get("courses", course_id)
+        target_lessons = conn.execute(
+            """SELECT l.* FROM lessons l JOIN modules m ON m.id=l.module_id
+               WHERE l.course=? ORDER BY m.position, m.id, l.position, l.id""",
+            (course_id,),
+        ).fetchall()
+    else:
+        get("formations", formation_id)
+        target_lessons = conn.execute(
+            """SELECT l.* FROM lessons l
+               JOIN courses c ON c.id=l.course
+               JOIN trails t ON t.id=c.trail_id
+               JOIN modules m ON m.id=l.module_id
+               WHERE t.formation=?
+               ORDER BY t.position, c.position, c.id, m.position, m.id, l.position, l.id""",
+            (formation_id,),
+        ).fetchall()
+
+    course_dirs: dict[int, Path | None] = {}
+    jobs_spec: list[dict] = []
+    skipped = 0
+
+    for l in target_lessons:
+        cid = l["course"]
+        if cid not in course_dirs:
+            course_dirs[cid] = infer_course_source_folder(conn, cid, MEDIA)
+        cdir = course_dirs[cid]
+        tracks = detect_lesson_subtitle_tracks(l, course_dir=cdir)
+        timed_tracks = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
+        has_timed_db = bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", l["transcript"] or ""))
+
+        if kind == "generate":
+            vpath = (l["video"] or "").strip()
+            if not vpath or not Path(vpath).is_file():
+                skipped += 1
+                continue
+            if skip_existing and (timed_tracks or has_timed_db):
+                skipped += 1
+                continue
+            jobs_spec.append(
+                {
+                    "course_id": cid,
+                    "lesson_id": l["id"],
+                    "kind": "generate",
+                    "model": model,
+                    "source_lang": source_lang,
+                }
+            )
+        else:
+            if not timed_tracks and not has_timed_db and not source_file:
+                skipped += 1
+                continue
+            clean_tgt = target_lang.split("-")[0]
+            if skip_existing and any(t["lang"] == clean_tgt for t in timed_tracks):
+                skipped += 1
+                continue
+            jobs_spec.append(
+                {
+                    "course_id": cid,
+                    "lesson_id": l["id"],
+                    "kind": "translate",
+                    "provider": provider,
+                    "source_lang": source_lang,
+                    "target_lang": target_lang,
+                    "source_file": source_file if lesson_id else "",
+                }
+            )
+
+    if not jobs_spec:
+        return jsonify(
+            ok=True,
+            enqueued=0,
+            skipped=skipped,
+            message="Nenhuma aula elegível para enfileirar (todas já processadas ou sem mídia/legenda de origem).",
+        )
+
+    with conn:
+        job_ids = enqueue_subtitle_jobs(
+            conn,
+            jobs_spec,
+            DATA / "biblioteca.sqlite",
+            MEDIA,
+            run_sync_if_testing=run_sync,
+        )
+    return jsonify(ok=True, enqueued=len(job_ids), skipped=skipped, job_ids=job_ids), 201
+
+
+@api_bp.get("/admin/subtitles/queue")
+@api_root_only
+def api_subtitle_queue():
+    return jsonify(get_subtitle_queue_status(db()))
+
+
+@api_bp.post("/admin/subtitles/queue/pause")
+@api_root_only
+def api_subtitle_queue_pause():
+    pause_subtitle_queue()
+    return jsonify(ok=True, paused=True)
+
+
+@api_bp.post("/admin/subtitles/queue/resume")
+@api_root_only
+def api_subtitle_queue_resume():
+    resume_subtitle_queue(DATA / "biblioteca.sqlite", MEDIA)
+    return jsonify(ok=True, paused=False)
+
+
+@api_bp.post("/admin/subtitles/queue/cancel")
+@api_root_only
+def api_subtitle_queue_cancel():
+    data = _payload()
+    job_id = _int_or_none(data.get("job_id"))
+    with db() as connection:
+        cancelled = cancel_subtitle_queue(connection, job_id=job_id)
+    return jsonify(ok=True, cancelled=cancelled)
+
+
+@api_bp.post("/admin/subtitles/queue/clear")
+@api_root_only
+def api_subtitle_queue_clear():
+    with db() as connection:
+        cleared = clear_finished_subtitle_jobs(connection)
+    return jsonify(ok=True, cleared=cleared)

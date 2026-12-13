@@ -1,0 +1,2573 @@
+"""Windows File System Single Source of Truth, safe renaming, and self-contained manifests."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import threading
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from catalog import named_group
+from media_jobs import inspect_video
+from uploads import (
+    IGNORED_DIR_NAMES,
+    META_FILES,
+    SUBTITLE_DIR_NAMES,
+    VIDEO,
+    find_all_matching_transcripts,
+    find_matching_attachments,
+    find_matching_resource_dirs,
+    find_matching_transcript,
+    natural_sort_key,
+    read_transcript,
+    strip_numeric_prefix,
+)
+
+logger = logging.getLogger(__name__)
+ASSETS_DIR_NAME = "_atelier_assets"
+
+_DEBOUNCE_LOCK = threading.Lock()
+_DEBOUNCE_TIMERS: dict[int, threading.Timer] = {}
+
+
+class FileInUseError(OSError):
+    """Raised when a file or folder is locked in Windows during physical rename."""
+
+    def __init__(self, file_path: Path | str, message: str = ""):
+        self.file_path = str(file_path)
+        self.message = message or (
+            f"O arquivo ou pasta '{Path(self.file_path).name}' está aberto ou em uso no Windows "
+            f"({self.file_path}). Feche-o e tente novamente."
+        )
+        super().__init__(self.message)
+
+
+def win_long_path(path: Path | str) -> str:
+    """Return a Windows extended-length path (\\\\?\\...) when running on Windows."""
+    raw = str(path)
+    if os.name != "nt":
+        return raw
+    if raw.startswith("\\\\?\\"):
+        return raw
+    abs_path = os.path.abspath(raw)
+    if abs_path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_path[2:]
+    return "\\\\?\\" + abs_path
+
+
+def strip_win_long_prefix(path: str) -> str:
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def norm_path_key(path: Path | str) -> str:
+    if not path:
+        return ""
+    return os.path.normcase(os.path.abspath(strip_win_long_prefix(str(path))))
+
+
+def is_under_dir(path: Path | str, root_dir: Path | str) -> bool:
+    if not path or not root_dir:
+        return False
+    try:
+        p = Path(os.path.abspath(strip_win_long_prefix(str(path))))
+        r = Path(os.path.abspath(strip_win_long_prefix(str(root_dir))))
+        return p.is_relative_to(r)
+    except (OSError, ValueError):
+        return False
+
+
+def format_order_prefix(index: int, total: int) -> str:
+    width = max(2, len(str(max(total, 1))))
+    return f"{index:0{width}d} - "
+
+
+def prefixed_name(name: str, index: int, total: int) -> str:
+    clean = strip_numeric_prefix(name)
+    return f"{format_order_prefix(index, total)}{clean or name}"
+
+
+def extract_numeric_prefix(name: str) -> str:
+    raw = str(name or "")
+    cleaned = strip_numeric_prefix(raw)
+    if cleaned != raw.strip() and len(raw) > len(cleaned):
+        idx = raw.find(cleaned)
+        if idx > 0:
+            return raw[:idx]
+    return ""
+
+
+def atomic_two_phase_rename(pairs: list[tuple[Path, Path]]) -> list[tuple[Path, Path]]:
+    """Safely rename files/folders in two phases (__tmp__ -> target) with rollback on lock/error."""
+    deduped: list[tuple[Path, Path]] = []
+    seen_src: set[str] = set()
+    for src, dst in pairs:
+        src_clean = Path(os.path.abspath(strip_win_long_prefix(str(src))))
+        dst_clean = Path(os.path.abspath(strip_win_long_prefix(str(dst))))
+        skey = norm_path_key(src_clean)
+        if skey in seen_src:
+            continue
+        seen_src.add(skey)
+        if str(src_clean) == str(dst_clean):
+            continue
+        if not os.path.exists(win_long_path(src_clean)):
+            continue
+        deduped.append((src_clean, dst_clean))
+
+    if not deduped:
+        return []
+
+    source_keys = {norm_path_key(s) for s, _ in deduped}
+    seen_dst: set[str] = set()
+    for _src, dst in deduped:
+        dkey = norm_path_key(dst)
+        if dkey in seen_dst:
+            raise FileExistsError(f"Conflito de destino duplicado ao renomear: {dst.name}")
+        seen_dst.add(dkey)
+        if dkey not in source_keys and os.path.exists(win_long_path(dst)):
+            raise FileExistsError(f"Já existe um item com o nome de destino: {dst.name} ({dst})")
+
+    stage1_done: list[tuple[Path, Path, Path]] = []
+    for src, dst in deduped:
+        tmp = src.parent / f"__tmp__{uuid4().hex[:8]}_{src.name}"
+        try:
+            os.rename(win_long_path(src), win_long_path(tmp))
+            stage1_done.append((src, tmp, dst))
+        except (PermissionError, OSError) as exc:
+            for orig_src, orig_tmp, _ in reversed(stage1_done):
+                try:
+                    os.rename(win_long_path(orig_tmp), win_long_path(orig_src))
+                except OSError:
+                    logger.exception("Rollback stage 1 failed for %s", orig_src)
+            raise FileInUseError(src) from exc
+
+    stage2_done: list[tuple[Path, Path, Path]] = []
+    for src, tmp, dst in stage1_done:
+        try:
+            os.makedirs(win_long_path(dst.parent), exist_ok=True)
+            os.rename(win_long_path(tmp), win_long_path(dst))
+            stage2_done.append((src, tmp, dst))
+        except (PermissionError, OSError) as exc:
+            for s2_src, s2_tmp, s2_dst in reversed(stage2_done):
+                try:
+                    os.rename(win_long_path(s2_dst), win_long_path(s2_tmp))
+                except OSError:
+                    logger.exception("Rollback stage 2 (dst->tmp) failed for %s", s2_dst)
+            for s1_src, s1_tmp, _ in reversed(stage1_done):
+                try:
+                    if os.path.exists(win_long_path(s1_tmp)):
+                        os.rename(win_long_path(s1_tmp), win_long_path(s1_src))
+                except OSError:
+                    logger.exception("Rollback stage 2 (tmp->src) failed for %s", s1_src)
+            raise FileInUseError(dst) from exc
+
+    return [(src, dst) for src, _tmp, dst in stage2_done]
+
+
+def rollback_completed_renames(completed: list[tuple[Path, Path]]) -> None:
+    """Best-effort rollback if DB commit fails after physical renames."""
+    if not completed:
+        return
+    try:
+        atomic_two_phase_rename([(dst, src) for src, dst in reversed(completed)])
+    except OSError:
+        logger.exception("Failed to rollback completed renames after DB error")
+
+
+def _atomic_write_json(target: Path, payload: dict) -> None:
+    os.makedirs(win_long_path(target.parent), exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid4().hex[:8]}.tmp")
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    with open(win_long_path(tmp), "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(win_long_path(tmp), win_long_path(target))
+
+
+def _read_json_file(target: Path) -> dict | None:
+    if not os.path.isfile(win_long_path(target)):
+        return None
+    try:
+        with open(win_long_path(target), "r", encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _safe_rel_path(target: str | Path, base: Path) -> str:
+    if not target:
+        return ""
+    try:
+        t = Path(os.path.abspath(strip_win_long_prefix(str(target))))
+        b = Path(os.path.abspath(strip_win_long_prefix(str(base))))
+        return str(t.relative_to(b)).replace("\\", "/")
+    except (OSError, ValueError):
+        return ""
+
+
+def _resolve_rel_path(base: Path, rel: str) -> Path | None:
+    cleaned = str(rel or "").strip().replace("\\", "/")
+    if not cleaned:
+        return None
+    candidate = (base / Path(*[p for p in cleaned.split("/") if p and p not in {".", ".."}]))
+    return candidate
+
+
+def _export_asset_to_folder(src_path: str, folder: Path, asset_name: str, media_dir: Path) -> str:
+    """Copy a small cover/asset into <folder>/_atelier_assets/ and return relative path."""
+    if not src_path:
+        return ""
+    src = Path(strip_win_long_prefix(src_path))
+    if not os.path.isfile(win_long_path(src)):
+        return ""
+    rel_existing = _safe_rel_path(src, folder)
+    if rel_existing:
+        return rel_existing
+    assets_dir = folder / ASSETS_DIR_NAME
+    os.makedirs(win_long_path(assets_dir), exist_ok=True)
+    ext = src.suffix.lower() or ".webp"
+    dest = assets_dir / f"{asset_name}{ext}"
+    if norm_path_key(src) != norm_path_key(dest):
+        with open(win_long_path(src), "rb") as rf, open(win_long_path(dest), "wb") as wf:
+            shutil.copyfileobj(rf, wf)
+    return f"{ASSETS_DIR_NAME}/{dest.name}"
+
+
+# ---------------------------------------------------------------------------
+# Source folder inference & DB path rewriting
+# ---------------------------------------------------------------------------
+
+
+def infer_course_source_folder(connection, course_id: int, media_dir: Path) -> Path | None:
+    row = connection.execute(
+        "SELECT source_folder, nested_mode FROM courses WHERE id=?", (course_id,)
+    ).fetchone()
+    if not row:
+        return None
+    sf = (row["source_folder"] or "").strip()
+    if sf and os.path.isdir(win_long_path(sf)) and not is_under_dir(sf, media_dir):
+        return Path(os.path.abspath(strip_win_long_prefix(sf)))
+
+    videos = [
+        Path(os.path.abspath(strip_win_long_prefix(r["video"])))
+        for r in connection.execute("SELECT video FROM lessons WHERE course=? AND video<>''", (course_id,)).fetchall()
+        if r["video"] and not is_under_dir(r["video"], media_dir) and os.path.isfile(win_long_path(r["video"]))
+    ]
+    if not videos:
+        return None
+    parents = [str(v.parent) for v in videos]
+    try:
+        common = Path(os.path.commonpath(parents))
+    except ValueError:
+        return None
+
+    # Check if all videos happen to sit inside a single subfolder that matches module or topic
+    mod_rows = connection.execute(
+        "SELECT title, topics_json FROM modules WHERE course=?", (course_id,)
+    ).fetchall()
+    topic_rows = connection.execute(
+        "SELECT DISTINCT topic FROM lessons WHERE course=? AND topic<>''", (course_id,)
+    ).fetchall()
+    known_subnames = {r["title"].casefold() for r in mod_rows}
+    for r in topic_rows:
+        for part in str(r["topic"]).split("/"):
+            known_subnames.add(part.strip().casefold())
+    if len(parents) > 0 and all(p == parents[0] for p in parents):
+        # Single folder containing all videos; walk up if its name is a module/topic subfolder
+        cur = common
+        for _ in range(2):
+            if cur.name.casefold() in known_subnames or strip_numeric_prefix(cur.name).casefold() in known_subnames:
+                if cur.parent != cur:
+                    cur = cur.parent
+                    continue
+            break
+        common = cur
+
+    if os.path.isdir(win_long_path(common)) and not is_under_dir(common, media_dir):
+        connection.execute("UPDATE courses SET source_folder=? WHERE id=?", (str(common), course_id))
+        return common
+    return None
+
+
+def infer_formation_source_folder(connection, formation_id: int, media_dir: Path) -> Path | None:
+    row = connection.execute("SELECT source_folder FROM formations WHERE id=?", (formation_id,)).fetchone()
+    if not row:
+        return None
+    sf = (row["source_folder"] or "").strip()
+    if sf and os.path.isdir(win_long_path(sf)) and not is_under_dir(sf, media_dir):
+        return Path(os.path.abspath(strip_win_long_prefix(sf)))
+
+    course_rows = connection.execute(
+        """SELECT c.id FROM courses c
+           JOIN trails t ON t.id=c.trail_id
+           WHERE t.formation=? AND t.kind='catalog'""",
+        (formation_id,),
+    ).fetchall()
+    folders = []
+    for cr in course_rows:
+        cf = infer_course_source_folder(connection, cr["id"], media_dir)
+        if cf:
+            folders.append(cf)
+    if not folders:
+        return None
+    if len(folders) == 1:
+        # Check if parent is a trail/group folder inside formation
+        trail = connection.execute(
+            """SELECT t.source_folder, t.title FROM courses c JOIN trails t ON t.id=c.trail_id
+               WHERE c.id=?""",
+            (course_rows[0]["id"],),
+        ).fetchone()
+        candidate = folders[0].parent
+        if trail and trail["source_folder"] and norm_path_key(trail["source_folder"]) == norm_path_key(candidate):
+            candidate = candidate.parent
+        return None if candidate == folders[0] else candidate
+    try:
+        common = Path(os.path.commonpath([str(f) for f in folders]))
+    except ValueError:
+        return None
+    # Don't accidentally claim a drive root like D:\
+    if common.parent == common:
+        return None
+    if os.path.isdir(win_long_path(common)) and not is_under_dir(common, media_dir):
+        connection.execute("UPDATE formations SET source_folder=? WHERE id=?", (str(common), formation_id))
+        return common
+    return None
+
+
+def _rewrite_path_prefix_in_db(connection, old_dir: Path, new_dir: Path) -> None:
+    """Update all stored paths in SQLite that live inside old_dir to point into new_dir."""
+    old_abs = Path(os.path.abspath(strip_win_long_prefix(str(old_dir))))
+    new_abs = Path(os.path.abspath(strip_win_long_prefix(str(new_dir))))
+    old_key = norm_path_key(old_abs)
+
+    def _remap(val: str) -> str:
+        if not val:
+            return val
+        clean = Path(os.path.abspath(strip_win_long_prefix(val)))
+        if norm_path_key(clean) == old_key:
+            return str(new_abs)
+        if is_under_dir(clean, old_abs):
+            rel = clean.relative_to(old_abs)
+            return str(new_abs / rel)
+        return val
+
+    for table, cols in (
+        ("formations", ("source_folder", "cover", "mobile_cover")),
+        ("trails", ("source_folder", "cover")),
+        ("courses", ("source_folder", "cover", "horizontal_cover", "copilot_video")),
+        ("modules", ("source_folder", "cover", "copilot_video")),
+        ("lessons", ("video",)),
+        ("resources", ("path",)),
+    ):
+        col_list = ", ".join(cols)
+        for row in connection.execute(f"SELECT id, {col_list} FROM {table}").fetchall():
+            updates = {}
+            for col in cols:
+                cur_val = row[col] or ""
+                if not cur_val:
+                    continue
+                nxt_val = _remap(cur_val)
+                if nxt_val != cur_val:
+                    updates[col] = nxt_val
+            if updates:
+                set_clause = ", ".join(f"{k}=?" for k in updates)
+                connection.execute(
+                    f"UPDATE {table} SET {set_clause} WHERE id=?",
+                    (*updates.values(), row["id"]),
+                )
+
+
+# ---------------------------------------------------------------------------
+# Physical Reordering Helpers (Formations, Trails, Courses, Modules, Topics, Lessons)
+# ---------------------------------------------------------------------------
+
+
+def reorder_formations_physically(connection, ordered_ids: list[int], media_dir: Path) -> None:
+    rows = [
+        connection.execute("SELECT * FROM formations WHERE id=?", (int(fid),)).fetchone()
+        for fid in ordered_ids
+    ]
+    rows = [r for r in rows if r is not None]
+    if not rows:
+        return
+
+    # Group folders that share the same parent directory on disk
+    by_parent: dict[str, list[sqlite3.Row]] = {}
+    for r in rows:
+        sf = (r["source_folder"] or "").strip()
+        if sf and os.path.isdir(win_long_path(sf)) and not is_under_dir(sf, media_dir):
+            p = Path(os.path.abspath(strip_win_long_prefix(sf)))
+            if p.parent != p:
+                by_parent.setdefault(norm_path_key(p.parent), []).append(r)
+
+    rename_pairs: list[tuple[Path, Path]] = []
+    for _pkey, group_rows in by_parent.items():
+        if len(group_rows) < 2:
+            continue
+        total = len(group_rows)
+        for idx, r in enumerate(group_rows, 1):
+            old_dir = Path(os.path.abspath(strip_win_long_prefix(r["source_folder"])))
+            new_dir = old_dir.with_name(prefixed_name(old_dir.name, idx, total))
+            rename_pairs.append((old_dir, new_dir))
+
+    completed = atomic_two_phase_rename(rename_pairs)
+    try:
+        for idx, fid in enumerate(ordered_ids, 1):
+            connection.execute("UPDATE formations SET position=? WHERE id=?", (idx, int(fid)))
+        for old_dir, new_dir in completed:
+            _rewrite_path_prefix_in_db(connection, old_dir, new_dir)
+    except Exception:
+        rollback_completed_renames(completed)
+        raise
+
+    for fid in ordered_ids:
+        write_formation_manifest(connection, int(fid), media_dir=media_dir)
+
+
+def reorder_trails_physically(connection, ordered_ids: list[int], media_dir: Path) -> None:
+    rows = [
+        connection.execute("SELECT * FROM trails WHERE id=?", (int(tid),)).fetchone()
+        for tid in ordered_ids
+    ]
+    rows = [r for r in rows if r is not None]
+    if not rows:
+        return
+
+    by_parent: dict[str, list[sqlite3.Row]] = {}
+    for r in rows:
+        sf = (r["source_folder"] or "").strip()
+        if sf and os.path.isdir(win_long_path(sf)) and not is_under_dir(sf, media_dir):
+            p = Path(os.path.abspath(strip_win_long_prefix(sf)))
+            if p.parent != p:
+                by_parent.setdefault(norm_path_key(p.parent), []).append(r)
+
+    rename_pairs: list[tuple[Path, Path]] = []
+    for _pkey, group_rows in by_parent.items():
+        total = len(group_rows)
+        for idx, r in enumerate(group_rows, 1):
+            old_dir = Path(os.path.abspath(strip_win_long_prefix(r["source_folder"])))
+            new_dir = old_dir.with_name(prefixed_name(old_dir.name, idx, total))
+            rename_pairs.append((old_dir, new_dir))
+
+    completed = atomic_two_phase_rename(rename_pairs)
+    try:
+        for idx, tid in enumerate(ordered_ids, 1):
+            connection.execute("UPDATE trails SET position=? WHERE id=?", (idx, int(tid)))
+        for old_dir, new_dir in completed:
+            _rewrite_path_prefix_in_db(connection, old_dir, new_dir)
+    except Exception:
+        rollback_completed_renames(completed)
+        raise
+
+    touched_formations = {r["formation"] for r in rows}
+    for fid in touched_formations:
+        write_formation_manifest(connection, fid, media_dir=media_dir)
+
+
+def reorder_courses_physically(
+    connection,
+    ordered_ids: list[int],
+    media_dir: Path,
+    trail_id: int | None = None,
+    has_section: bool = False,
+    section_id: int | None = None,
+) -> None:
+    rows = [
+        connection.execute("SELECT * FROM courses WHERE id=?", (int(cid),)).fetchone()
+        for cid in ordered_ids
+    ]
+    rows = [r for r in rows if r is not None]
+    if not rows:
+        return
+
+    # Only rename physical folders when reordering catalog courses (not guided trilha cross-links)
+    is_guided = False
+    if trail_id:
+        trow = connection.execute("SELECT kind FROM trails WHERE id=?", (trail_id,)).fetchone()
+        if trow and (trow["kind"] or "catalog") == "trilha":
+            is_guided = True
+
+    rename_pairs: list[tuple[Path, Path]] = []
+    if not is_guided:
+        by_parent: dict[str, list[sqlite3.Row]] = {}
+        for r in rows:
+            sf = infer_course_source_folder(connection, r["id"], media_dir)
+            if sf and os.path.isdir(win_long_path(sf)) and sf.parent != sf:
+                by_parent.setdefault(norm_path_key(sf.parent), []).append((r, sf))
+
+        for _pkey, items in by_parent.items():
+            total = len(items)
+            for idx, (_r, old_dir) in enumerate(items, 1):
+                new_dir = old_dir.with_name(prefixed_name(old_dir.name, idx, total))
+                rename_pairs.append((old_dir, new_dir))
+
+    completed = atomic_two_phase_rename(rename_pairs)
+    try:
+        for idx, cid in enumerate(ordered_ids, 1):
+            if trail_id and has_section:
+                connection.execute(
+                    "UPDATE courses SET position=?, trail_id=?, trail_section_id=? WHERE id=?",
+                    (idx, trail_id, section_id, int(cid)),
+                )
+                connection.execute(
+                    "UPDATE trail_courses SET position=?, section_id=? WHERE trail_id=? AND course_id=?",
+                    (idx, section_id, trail_id, int(cid)),
+                )
+            else:
+                connection.execute("UPDATE courses SET position=? WHERE id=?", (idx, int(cid)))
+        for old_dir, new_dir in completed:
+            _rewrite_path_prefix_in_db(connection, old_dir, new_dir)
+    except Exception:
+        rollback_completed_renames(completed)
+        raise
+
+    touched_formations = set()
+    for r in rows:
+        tr = connection.execute("SELECT formation FROM trails WHERE id=?", (r["trail_id"],)).fetchone()
+        if tr:
+            touched_formations.add(tr["formation"])
+        write_course_manifest(connection, r["id"], media_dir=media_dir)
+    for fid in touched_formations:
+        write_formation_manifest(connection, fid, media_dir=media_dir)
+
+
+def reorder_modules_physically(connection, ordered_ids: list[int], media_dir: Path) -> None:
+    rows = [
+        connection.execute("SELECT * FROM modules WHERE id=?", (int(mid),)).fetchone()
+        for mid in ordered_ids
+    ]
+    rows = [r for r in rows if r is not None]
+    if not rows:
+        return
+
+    course_id = rows[0]["course"]
+    course_dir = infer_course_source_folder(connection, course_id, media_dir)
+
+    # Identify dedicated physical module subfolders inside course_dir
+    mod_dirs: list[tuple[sqlite3.Row, Path]] = []
+    if course_dir:
+        course_key = norm_path_key(course_dir)
+        for r in rows:
+            msf = (r["source_folder"] or "").strip()
+            candidate: Path | None = None
+            if msf and os.path.isdir(win_long_path(msf)) and norm_path_key(msf) != course_key:
+                candidate = Path(os.path.abspath(strip_win_long_prefix(msf)))
+            else:
+                # Try matching 1st-level folder under course_dir if lessons live inside it
+                vpaths = [
+                    Path(os.path.abspath(strip_win_long_prefix(vr["video"])))
+                    for vr in connection.execute(
+                        "SELECT video FROM lessons WHERE module_id=? AND video<>''", (r["id"],)
+                    ).fetchall()
+                    if vr["video"] and is_under_dir(vr["video"], course_dir)
+                ]
+                if vpaths:
+                    rel_firsts = {vp.relative_to(course_dir).parts[0] for vp in vpaths if len(vp.relative_to(course_dir).parts) >= 2}
+                    if len(rel_firsts) == 1:
+                        only_sub = course_dir / next(iter(rel_firsts))
+                        # Only claim this subfolder as the module's dedicated folder if no other module uses it
+                        other_hits = connection.execute(
+                            "SELECT video FROM lessons WHERE course=? AND module_id<>? AND video<>''",
+                            (course_id, r["id"]),
+                        ).fetchall()
+                        shared = any(is_under_dir(oh["video"], only_sub) for oh in other_hits)
+                        if not shared and os.path.isdir(win_long_path(only_sub)):
+                            candidate = only_sub
+            if candidate and candidate.parent != candidate and norm_path_key(candidate.parent) == course_key:
+                mod_dirs.append((r, candidate))
+
+    rename_pairs: list[tuple[Path, Path]] = []
+    if len(mod_dirs) >= 1:
+        # Only rename if at least 2 modules have distinct folders or folder already has numeric prefix / matches module
+        if len(mod_dirs) == len(rows) or len(mod_dirs) >= 2:
+            total = len(mod_dirs)
+            for idx, (r, old_dir) in enumerate(mod_dirs, 1):
+                new_dir = old_dir.with_name(prefixed_name(old_dir.name, idx, total))
+                rename_pairs.append((old_dir, new_dir))
+                connection.execute("UPDATE modules SET source_folder=? WHERE id=?", (str(old_dir), r["id"]))
+
+    completed = atomic_two_phase_rename(rename_pairs)
+    try:
+        for idx, mid in enumerate(ordered_ids, 1):
+            connection.execute("UPDATE modules SET position=? WHERE id=?", (idx, int(mid)))
+        for old_dir, new_dir in completed:
+            _rewrite_path_prefix_in_db(connection, old_dir, new_dir)
+    except Exception:
+        rollback_completed_renames(completed)
+        raise
+
+    write_course_manifest(connection, course_id, media_dir=media_dir)
+
+
+def reorder_inner_topics_physically(
+    connection, module_id: int, ordered_topics: list[str], media_dir: Path
+) -> None:
+    mod = connection.execute("SELECT * FROM modules WHERE id=?", (module_id,)).fetchone()
+    if not mod:
+        return
+    course_id = mod["course"]
+    course_dir = infer_course_source_folder(connection, course_id, media_dir)
+
+    rename_pairs: list[tuple[Path, Path]] = []
+    if course_dir:
+        base_dir = (
+            Path(os.path.abspath(strip_win_long_prefix(mod["source_folder"])))
+            if (mod["source_folder"] or "").strip() and os.path.isdir(win_long_path(mod["source_folder"]))
+            else course_dir
+        )
+        # Map each topic that has lessons pointing to a common immediate subfolder of base_dir
+        topic_dirs: list[tuple[str, Path]] = []
+        seen_dirs: set[str] = set()
+        for topic in ordered_topics:
+            vrows = connection.execute(
+                "SELECT video FROM lessons WHERE module_id=? AND topic=? AND video<>''",
+                (module_id, topic),
+            ).fetchall()
+            subfolders: set[Path] = set()
+            for vr in vrows:
+                vp = Path(os.path.abspath(strip_win_long_prefix(vr["video"])))
+                if is_under_dir(vp, base_dir):
+                    parts = vp.relative_to(base_dir).parts
+                    if len(parts) >= 2:
+                        subfolders.add(base_dir / parts[0])
+            if len(subfolders) == 1:
+                only_dir = next(iter(subfolders))
+                dkey = norm_path_key(only_dir)
+                if dkey not in seen_dirs and os.path.isdir(win_long_path(only_dir)):
+                    # Check it's not shared by lessons of another topic
+                    other = connection.execute(
+                        "SELECT video FROM lessons WHERE module_id=? AND topic<>? AND video<>''",
+                        (module_id, topic),
+                    ).fetchall()
+                    if not any(is_under_dir(o["video"], only_dir) for o in other):
+                        seen_dirs.add(dkey)
+                        topic_dirs.append((topic, only_dir))
+
+        if len(topic_dirs) >= 2:
+            total = len(topic_dirs)
+            for idx, (_topic, old_dir) in enumerate(topic_dirs, 1):
+                new_dir = old_dir.with_name(prefixed_name(old_dir.name, idx, total))
+                rename_pairs.append((old_dir, new_dir))
+
+    completed = atomic_two_phase_rename(rename_pairs)
+    try:
+        connection.execute(
+            "UPDATE modules SET topics_json=? WHERE id=?",
+            (json.dumps(ordered_topics, ensure_ascii=False), module_id),
+        )
+        for old_dir, new_dir in completed:
+            _rewrite_path_prefix_in_db(connection, old_dir, new_dir)
+    except Exception:
+        rollback_completed_renames(completed)
+        raise
+
+    write_course_manifest(connection, course_id, media_dir=media_dir)
+
+
+def reorder_lessons_physically(
+    connection, module_id: int, ordered_ids: list[int], media_dir: Path
+) -> None:
+    mod = connection.execute("SELECT * FROM modules WHERE id=?", (module_id,)).fetchone()
+    if not mod:
+        return
+    course_id = mod["course"]
+    course_dir = infer_course_source_folder(connection, course_id, media_dir)
+
+    lessons = [
+        connection.execute("SELECT * FROM lessons WHERE id=? AND course=?", (int(lid), course_id)).fetchone()
+        for lid in ordered_ids
+    ]
+    lessons = [l for l in lessons if l is not None]
+    if not lessons:
+        return
+
+    # Group physical video files by their containing folder so each folder gets 01..N prefixes
+    by_parent: dict[str, list[tuple[sqlite3.Row, Path]]] = {}
+    for l in lessons:
+        vpath_str = (l["video"] or "").strip()
+        if not vpath_str or is_under_dir(vpath_str, media_dir):
+            continue
+        vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
+        if os.path.isfile(win_long_path(vp)):
+            by_parent.setdefault(norm_path_key(vp.parent), []).append((l, vp))
+
+    rename_pairs: list[tuple[Path, Path]] = []
+    lesson_new_video: dict[int, Path] = {}
+    resource_updates: list[tuple[int, str, str]] = []  # (res_id, new_path, new_title)
+    res_dir_renames: list[tuple[Path, Path]] = []
+
+    for _pkey, dir_items in by_parent.items():
+        total = len(dir_items)
+        for idx, (lrow, old_video) in enumerate(dir_items, 1):
+            old_stem = old_video.stem
+            new_stem = prefixed_name(old_stem, idx, total)
+            new_video = old_video.with_name(f"{new_stem}{old_video.suffix}")
+            lesson_new_video[lrow["id"]] = new_video
+            if str(old_video) != str(new_video):
+                rename_pairs.append((old_video, new_video))
+
+            # 1. All matching subtitles (same folder + subs/ subfolders)
+            for sub in find_all_matching_transcripts(old_video, root=course_dir):
+                sub_abs = Path(os.path.abspath(strip_win_long_prefix(str(sub))))
+                if sub_abs.stem.casefold().startswith(old_stem.casefold()):
+                    tail = sub_abs.name[len(old_stem):]
+                    new_sub = sub_abs.with_name(f"{new_stem}{tail}")
+                    rename_pairs.append((sub_abs, new_sub))
+
+            # 2. Companion resource folders (e.g. "03 - API - Recursos/")
+            res_dirs = find_matching_resource_dirs(old_video)
+            for rdir in res_dirs:
+                rdir_abs = Path(os.path.abspath(strip_win_long_prefix(str(rdir))))
+                if rdir_abs.name.casefold().startswith(old_stem.casefold()):
+                    tail = rdir_abs.name[len(old_stem):]
+                    new_rdir = rdir_abs.with_name(f"{new_stem}{tail}")
+                    rename_pairs.append((rdir_abs, new_rdir))
+                    res_dir_renames.append((rdir_abs, new_rdir))
+
+            # 3. Companion sibling files on disk + DB resources rows
+            db_res_rows = connection.execute(
+                "SELECT id, title, path FROM resources WHERE lesson=?", (lrow["id"],)
+            ).fetchall()
+            db_res_by_key = {
+                norm_path_key(r["path"]): r for r in db_res_rows if r["path"]
+            }
+
+            sibling_files = find_matching_attachments(old_video)
+            candidate_files: dict[str, Path] = {}
+            for sf in sibling_files:
+                sf_abs = Path(os.path.abspath(strip_win_long_prefix(str(sf))))
+                # Skip files inside a resource folder (the folder itself is renamed!)
+                if any(is_under_dir(sf_abs, rd) for rd in res_dirs):
+                    continue
+                candidate_files[norm_path_key(sf_abs)] = sf_abs
+            for dkey, drow in db_res_by_key.items():
+                p = Path(os.path.abspath(strip_win_long_prefix(drow["path"])))
+                if any(is_under_dir(p, rd) for rd in res_dirs):
+                    continue
+                if norm_path_key(p.parent) == norm_path_key(old_video.parent) and os.path.isfile(win_long_path(p)):
+                    if p.stem.casefold().startswith(old_stem.casefold()):
+                        candidate_files[dkey] = p
+
+            for ckey, sib in candidate_files.items():
+                if sib.stem.casefold().startswith(old_stem.casefold()):
+                    tail = sib.name[len(old_stem):]
+                    new_sib = sib.with_name(f"{new_stem}{tail}")
+                    rename_pairs.append((sib, new_sib))
+                    if ckey in db_res_by_key:
+                        drow = db_res_by_key[ckey]
+                        new_title = new_sib.name if drow["title"] == sib.name else drow["title"]
+                        resource_updates.append((drow["id"], str(new_sib), new_title))
+
+            # Update DB resources inside renamed resource folders
+            for drow in db_res_rows:
+                if not drow["path"]:
+                    continue
+                p = Path(os.path.abspath(strip_win_long_prefix(drow["path"])))
+                for old_rd, new_rd in res_dir_renames:
+                    if is_under_dir(p, old_rd):
+                        rel = p.relative_to(old_rd)
+                        resource_updates.append((drow["id"], str(new_rd / rel), drow["title"]))
+                        break
+
+    completed = atomic_two_phase_rename(rename_pairs)
+    try:
+        for idx, lid in enumerate(ordered_ids, 1):
+            lid_int = int(lid)
+            if lid_int in lesson_new_video:
+                connection.execute(
+                    "UPDATE lessons SET module_id=?, section=?, position=?, video=? WHERE id=? AND course=?",
+                    (module_id, mod["title"], idx, str(lesson_new_video[lid_int]), lid_int, course_id),
+                )
+            else:
+                connection.execute(
+                    "UPDATE lessons SET module_id=?, section=?, position=? WHERE id=? AND course=?",
+                    (module_id, mod["title"], idx, lid_int, course_id),
+                )
+        for res_id, new_path, new_title in resource_updates:
+            connection.execute(
+                "UPDATE resources SET path=?, title=? WHERE id=?",
+                (new_path, new_title, res_id),
+            )
+    except Exception:
+        rollback_completed_renames(completed)
+        raise
+
+    write_course_manifest(connection, course_id, media_dir=media_dir)
+
+
+# ---------------------------------------------------------------------------
+# Manual Attachment Storage inside Course/Lesson Folder
+# ---------------------------------------------------------------------------
+
+
+def store_lesson_attachment_in_course_folder(
+    file_storage,
+    lesson_row,
+    course_row,
+    media_dir: Path,
+) -> tuple[str, str]:
+    """Save an uploaded attachment directly next to the lesson's video if folder-backed.
+
+    Returns (stored_path, display_title). Returns ('', '') if no course folder is linked.
+    """
+    raw_name = Path(file_storage.filename or "anexo").name
+    clean_orig = re.sub(r'[<>:"/\\|?*]', "_", raw_name).strip(". ") or "anexo"
+    orig_stem = Path(clean_orig).stem
+    orig_suffix = Path(clean_orig).suffix
+
+    video_path_str = (lesson_row["video"] or "").strip() if lesson_row else ""
+    course_sf = (course_row["source_folder"] or "").strip() if course_row else ""
+
+    target_dir: Path | None = None
+    lesson_stem = ""
+    prefix = ""
+
+    if video_path_str and not is_under_dir(video_path_str, media_dir):
+        vp = Path(os.path.abspath(strip_win_long_prefix(video_path_str)))
+        if os.path.isdir(win_long_path(vp.parent)):
+            target_dir = vp.parent
+            lesson_stem = vp.stem
+            prefix = extract_numeric_prefix(lesson_stem)
+    if target_dir is None and course_sf and not is_under_dir(course_sf, media_dir):
+        cf = Path(os.path.abspath(strip_win_long_prefix(course_sf)))
+        if os.path.isdir(win_long_path(cf)):
+            target_dir = cf
+            pos = int(lesson_row["position"] or 1) if lesson_row else 1
+            prefix = f"{pos:02d} - "
+
+    if target_dir is None:
+        return "", ""
+
+    if lesson_stem:
+        if orig_stem.casefold().startswith(lesson_stem.casefold()):
+            candidate_name = clean_orig
+        elif prefix and clean_orig.casefold().startswith(prefix.casefold()):
+            candidate_name = clean_orig
+        else:
+            # Pair seamlessly with video stem while keeping descriptive attachment name
+            clean_desc = strip_numeric_prefix(orig_stem)
+            if clean_desc.casefold() == strip_numeric_prefix(lesson_stem).casefold():
+                candidate_name = f"{lesson_stem}{orig_suffix}"
+            else:
+                candidate_name = f"{lesson_stem} - {clean_desc}{orig_suffix}"
+    else:
+        candidate_name = clean_orig if (prefix and clean_orig.startswith(prefix)) else f"{prefix}{clean_orig}"
+
+    dest = target_dir / candidate_name
+    counter = 2
+    while os.path.exists(win_long_path(dest)):
+        dest = target_dir / f"{Path(candidate_name).stem} ({counter}){orig_suffix}"
+        counter += 1
+
+    os.makedirs(win_long_path(dest.parent), exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{uuid4().hex[:8]}.part")
+    try:
+        file_storage.save(win_long_path(tmp))
+        os.replace(win_long_path(tmp), win_long_path(dest))
+    finally:
+        if os.path.exists(win_long_path(tmp)):
+            try:
+                os.unlink(win_long_path(tmp))
+            except OSError:
+                pass
+
+    return str(dest), dest.name
+
+
+# ---------------------------------------------------------------------------
+# Manifest Writers (_formacao_meta.json & _curso_meta.json) + Debounce
+# ---------------------------------------------------------------------------
+
+
+def write_course_manifest(connection, course_id: int, media_dir: Path | None = None) -> Path | None:
+    from app_state import MEDIA
+    from services import parse_prompts
+
+    resolved_media = media_dir or MEDIA
+    course_row = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
+    if not course_row:
+        return None
+    course_dir = infer_course_source_folder(connection, course_id, resolved_media)
+    if not course_dir:
+        return None
+
+    trail_row = connection.execute("SELECT * FROM trails WHERE id=?", (course_row["trail_id"],)).fetchone()
+    modules = connection.execute(
+        "SELECT * FROM modules WHERE course=? ORDER BY position, id", (course_id,)
+    ).fetchall()
+    lessons = connection.execute(
+        """SELECT l.*, m.uid AS module_uid, m.title AS module_title
+           FROM lessons l JOIN modules m ON m.id=l.module_id
+           WHERE l.course=? ORDER BY m.position, m.id, l.position, l.id""",
+        (course_id,),
+    ).fetchall()
+    res_rows = connection.execute(
+        """SELECT r.*, l.aula_uid FROM resources r JOIN lessons l ON l.id=r.lesson
+           WHERE l.course=? ORDER BY r.id""",
+        (course_id,),
+    ).fetchall()
+    res_by_lesson: dict[int, list[dict]] = {}
+    for rr in res_rows:
+        rpath = (rr["path"] or "").strip()
+        rel = _safe_rel_path(rpath, course_dir)
+        res_by_lesson.setdefault(rr["lesson"], []).append(
+            {
+                "uid": rr["uid"] or uuid4().hex,
+                "title": rr["title"],
+                "rel_path": rel,
+                "abs_path": rpath if not rel else "",
+            }
+        )
+
+    cover_rel = _export_asset_to_folder(course_row["cover"], course_dir, "course_cover", resolved_media)
+    hcover_rel = _export_asset_to_folder(course_row["horizontal_cover"], course_dir, "course_hcover", resolved_media)
+
+    sessoes_data = []
+    for m in modules:
+        try:
+            topics = json.loads(m["topics_json"] or "[]")
+            if not isinstance(topics, list):
+                topics = []
+        except ValueError:
+            topics = []
+        m_cover_rel = _export_asset_to_folder(m["cover"], course_dir, f"module_{m['id']}_cover", resolved_media)
+        m_folder_rel = _safe_rel_path(m["source_folder"], course_dir)
+        sessoes_data.append(
+            {
+                "uid": m["uid"] or uuid4().hex,
+                "titulo_original": m["title"],
+                "pasta_fisica": m_folder_rel,
+                "ordem": m["position"],
+                "descricao": m["description"] or "",
+                "capa": m_cover_rel,
+                "copiloto_ia": {
+                    "prompt": m["copilot"] or "",
+                    "subtitulo": m["copilot_subtitle"] or "",
+                    "video_rel_path": _safe_rel_path(m["copilot_video"], course_dir),
+                },
+                "modulos_internos": [
+                    {"titulo_original": str(t), "ordem": idx}
+                    for idx, t in enumerate(topics, 1)
+                    if str(t).strip()
+                ],
+            }
+        )
+
+    aulas_data = []
+    lesson_id_to_uid: dict[int, str] = {}
+    for l in lessons:
+        auid = l["aula_uid"] or uuid4().hex
+        lesson_id_to_uid[l["id"]] = auid
+        vpath = (l["video"] or "").strip()
+        arquivo_fisico = _safe_rel_path(vpath, course_dir)
+        legenda_rel = ""
+        legendas_rels: list[str] = []
+        if vpath and os.path.isfile(win_long_path(vpath)):
+            vp_clean = Path(strip_win_long_prefix(vpath))
+            best_sub = find_matching_transcript(vp_clean, root=course_dir)
+            if best_sub:
+                legenda_rel = _safe_rel_path(best_sub, course_dir)
+            for sub_p in find_all_matching_transcripts(vp_clean, root=course_dir):
+                rel_p = _safe_rel_path(sub_p, course_dir)
+                if rel_p and rel_p not in legendas_rels:
+                    legendas_rels.append(rel_p)
+        try:
+            links_raw = json.loads(l["resource_links"] or "[]")
+            if not isinstance(links_raw, list):
+                links_raw = []
+        except ValueError:
+            links_raw = []
+        links_clean = [
+            {
+                "title": str(lk.get("title") or ""),
+                "url": str(lk.get("url") or ""),
+                "description": str(lk.get("description") or ""),
+            }
+            for lk in links_raw
+            if isinstance(lk, dict) and str(lk.get("url") or "").strip()
+        ]
+        aulas_data.append(
+            {
+                "aula_uid": auid,
+                "titulo_original": l["title"],
+                "arquivo_fisico": arquivo_fisico,
+                "ordem": l["position"],
+                "sessao_uid": l["module_uid"] or "",
+                "sessao_titulo": l["module_title"] or l["section"] or "Aulas",
+                "modulo_interno": l["topic"] or "",
+                "duration": float(l["duration"] or 0),
+                "descricao": l["description"] or "",
+                "legenda_rel_path": legenda_rel,
+                "legendas_rel_paths": legendas_rels,
+                "transcricao": l["transcript"] or "",
+                "visual_text": l["visual_text"] or "",
+                "prompts": parse_prompts(l),
+                "tasks": l["tasks"] or "",
+                "links_externos": links_clean,
+                "anexos": res_by_lesson.get(l["id"], []),
+            }
+        )
+
+    # Export student progress keyed by stable aula_uid
+    users_map = {
+        u["id"]: {"name": u["name"], "role": u["role"]}
+        for u in connection.execute("SELECT id, name, role FROM users").fetchall()
+    }
+    study_rows = connection.execute(
+        """SELECT s.* FROM study s JOIN lessons l ON l.id=s.lesson WHERE l.course=?""",
+        (course_id,),
+    ).fetchall()
+    xp_rows = connection.execute(
+        """SELECT x.* FROM xp x JOIN lessons l ON l.id=x.lesson WHERE l.course=?""",
+        (course_id,),
+    ).fetchall()
+    question_rows = connection.execute(
+        """SELECT q.* FROM questions q JOIN lessons l ON l.id=q.lesson WHERE l.course=? ORDER BY q.id""",
+        (course_id,),
+    ).fetchall()
+
+    progress_by_user: dict[int, dict] = {}
+    for sr in study_rows:
+        auid = lesson_id_to_uid.get(sr["lesson"])
+        if not auid:
+            continue
+        uentry = progress_by_user.setdefault(sr["user"], {})
+        uentry[auid] = {
+            "done": bool(sr["done"]),
+            "position": float(sr["position"] or 0),
+            "favorite": bool(sr["favorite"]),
+            "reaction": int(sr["reaction"] or 0),
+            "note": sr["note"] or "",
+            "tasks": sr["tasks"] or "",
+            "touched": sr["touched"] or "",
+            "xp_activities": [],
+            "questions": [],
+        }
+    for xr in xp_rows:
+        auid = lesson_id_to_uid.get(xr["lesson"])
+        if not auid:
+            continue
+        uentry = progress_by_user.setdefault(xr["user"], {})
+        aentry = uentry.setdefault(
+            auid,
+            {"done": False, "position": 0.0, "favorite": False, "reaction": 0, "note": "", "tasks": "", "touched": "", "xp_activities": [], "questions": []},
+        )
+        if xr["activity"]:
+            aentry["xp_activities"].append(xr["activity"])
+    for qr in question_rows:
+        auid = lesson_id_to_uid.get(qr["lesson"])
+        if not auid:
+            continue
+        uentry = progress_by_user.setdefault(qr["user"], {})
+        aentry = uentry.setdefault(
+            auid,
+            {"done": False, "position": 0.0, "favorite": False, "reaction": 0, "note": "", "tasks": "", "touched": "", "xp_activities": [], "questions": []},
+        )
+        aentry["questions"].append({"body": qr["body"], "resolved": bool(qr["resolved"])})
+
+    progresso_alunos = []
+    for uid_int, aulas_map in progress_by_user.items():
+        uinfo = users_map.get(uid_int)
+        if not uinfo:
+            continue
+        progresso_alunos.append(
+            {
+                "user_name": uinfo["name"],
+                "user_role": uinfo["role"],
+                "aulas": aulas_map,
+            }
+        )
+
+    manifest = {
+        "schema_version": 1,
+        "uid": course_row["uid"] or uuid4().hex,
+        "titulo_original": course_row["title"],
+        "pasta_fisica": course_dir.name,
+        "ordem": course_row["position"],
+        "grupo_titulo": trail_row["title"] if trail_row else "",
+        "grupo_uid": trail_row["uid"] if trail_row else "",
+        "descricao": course_row["description"] or "",
+        "level": course_row["level"] or "",
+        "badge": course_row["badge"] or "",
+        "display_mode": course_row["display_mode"] or "auto",
+        "nested_mode": (course_row["nested_mode"] if "nested_mode" in course_row.keys() else "split") or "split",
+        "direct": bool(course_row["direct"]),
+        "cover_focus": course_row["cover_focus"] or "center",
+        "cover_alt": course_row["cover_alt"] or "",
+        "capa": cover_rel,
+        "capa_horizontal": hcover_rel,
+        "copiloto_ia": {
+            "prompt": course_row["copilot"] or "",
+            "subtitulo": course_row["copilot_subtitle"] or "",
+            "video_rel_path": _safe_rel_path(course_row["copilot_video"], course_dir),
+        },
+        "sessoes": sessoes_data,
+        "aulas": aulas_data,
+        "progresso_alunos": progresso_alunos,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    target = course_dir / "_curso_meta.json"
+    _atomic_write_json(target, manifest)
+    return target
+
+
+def write_formation_manifest(connection, formation_id: int, media_dir: Path | None = None) -> Path | None:
+    from app_state import MEDIA
+
+    resolved_media = media_dir or MEDIA
+    frow = connection.execute("SELECT * FROM formations WHERE id=?", (formation_id,)).fetchone()
+    if not frow:
+        return None
+    fdir = infer_formation_source_folder(connection, formation_id, resolved_media)
+    if not fdir:
+        return None
+
+    cover_rel = _export_asset_to_folder(frow["cover"], fdir, "formation_cover", resolved_media)
+    mobile_rel = _export_asset_to_folder(frow["mobile_cover"], fdir, "formation_mobile_cover", resolved_media)
+
+    catalog_trails = connection.execute(
+        "SELECT * FROM trails WHERE formation=? AND kind='catalog' ORDER BY position, id",
+        (formation_id,),
+    ).fetchall()
+    grupos_data = []
+    for tr in catalog_trails:
+        tr_cover = _export_asset_to_folder(tr["cover"], fdir, f"grupo_{tr['id']}_cover", resolved_media)
+        courses = connection.execute(
+            "SELECT id, uid, title, source_folder, position FROM courses WHERE trail_id=? ORDER BY position, id",
+            (tr["id"],),
+        ).fetchall()
+        grupos_data.append(
+            {
+                "uid": tr["uid"] or uuid4().hex,
+                "titulo_original": tr["title"],
+                "pasta_fisica": _safe_rel_path(tr["source_folder"], fdir),
+                "ordem": tr["position"],
+                "descricao": tr["description"] or "",
+                "icone": tr["icon"] or "",
+                "capa": tr_cover,
+                "cursos": [
+                    {
+                        "uid": c["uid"],
+                        "titulo_original": c["title"],
+                        "rel_path": _safe_rel_path(c["source_folder"], fdir),
+                        "ordem": c["position"],
+                    }
+                    for c in courses
+                ],
+            }
+        )
+
+    guided_trails = connection.execute(
+        """SELECT t.* FROM trails t
+           JOIN formation_trails ft ON ft.trail_id=t.id
+           WHERE ft.formation_id=? AND t.kind='trilha'
+           ORDER BY t.position, t.id""",
+        (formation_id,),
+    ).fetchall()
+    trilhas_data = []
+    for gt in guided_trails:
+        gt_cover = _export_asset_to_folder(gt["cover"], fdir, f"trilha_{gt['id']}_cover", resolved_media)
+        sections = connection.execute(
+            "SELECT * FROM trail_sections WHERE trail_id=? ORDER BY position, id",
+            (gt["id"],),
+        ).fetchall()
+        sec_map = {s["id"]: s["title"] for s in sections}
+        steps = connection.execute(
+            """SELECT tc.course_id, tc.section_id, tc.position, c.uid, c.title, c.source_folder
+               FROM trail_courses tc
+               JOIN courses c ON c.id=tc.course_id
+               WHERE tc.trail_id=?
+               ORDER BY tc.position, tc.course_id""",
+            (gt["id"],),
+        ).fetchall()
+        trilhas_data.append(
+            {
+                "uid": gt["uid"] or uuid4().hex,
+                "titulo_original": gt["title"],
+                "ordem": gt["position"],
+                "descricao": gt["description"] or "",
+                "icone": gt["icon"] or "",
+                "capa": gt_cover,
+                "lock_progression": bool(gt["lock_progression"]),
+                "secoes": [
+                    {"titulo_original": s["title"], "ordem": s["position"]} for s in sections
+                ],
+                "etapas": [
+                    {
+                        "course_uid": st["uid"],
+                        "course_titulo": st["title"],
+                        "course_rel_path": _safe_rel_path(st["source_folder"], fdir),
+                        "secao_titulo": sec_map.get(st["section_id"], ""),
+                        "ordem": st["position"],
+                    }
+                    for st in steps
+                ],
+            }
+        )
+
+    manifest = {
+        "schema_version": 1,
+        "uid": frow["uid"] or uuid4().hex,
+        "titulo_original": frow["title"],
+        "pasta_fisica": fdir.name,
+        "ordem": frow["position"],
+        "categoria": frow["category"] or "formacao",
+        "descricao": frow["description"] or "",
+        "cover_alt": frow["cover_alt"] or "",
+        "capa": cover_rel,
+        "capa_mobile": mobile_rel,
+        "archived": bool(frow["archived"]),
+        "grupos": grupos_data,
+        "trilhas_guiadas": trilhas_data,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    target = fdir / "_formacao_meta.json"
+    _atomic_write_json(target, manifest)
+    return target
+
+
+def sync_course_manifest_for_lesson(connection, lesson_id: int, media_dir: Path | None = None) -> None:
+    row = connection.execute("SELECT course FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if row:
+        write_course_manifest(connection, row["course"], media_dir=media_dir)
+
+
+def schedule_course_manifest_sync(
+    course_id: int, db_path: Path, media_dir: Path, delay: float = 12.0, immediate: bool = False
+) -> None:
+    """Debounce _curso_meta.json writes during continuous playback position updates."""
+    if immediate or os.environ.get("ATELIER_DISABLE_DEBOUNCE") == "1":
+        with _DEBOUNCE_LOCK:
+            existing = _DEBOUNCE_TIMERS.pop(course_id, None)
+            if existing:
+                existing.cancel()
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            write_course_manifest(conn, course_id, media_dir=media_dir)
+        return
+
+    def _run():
+        with _DEBOUNCE_LOCK:
+            _DEBOUNCE_TIMERS.pop(course_id, None)
+        try:
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.row_factory = sqlite3.Row
+                write_course_manifest(conn, course_id, media_dir=media_dir)
+        except Exception:
+            logger.exception("Debounced manifest sync failed for course %s", course_id)
+
+    with _DEBOUNCE_LOCK:
+        existing = _DEBOUNCE_TIMERS.pop(course_id, None)
+        if existing:
+            existing.cancel()
+        timer = threading.Timer(delay, _run)
+        timer.daemon = True
+        _DEBOUNCE_TIMERS[course_id] = timer
+        timer.start()
+
+
+def flush_course_manifest_sync(connection, course_id: int, media_dir: Path | None = None) -> None:
+    with _DEBOUNCE_LOCK:
+        existing = _DEBOUNCE_TIMERS.pop(course_id, None)
+        if existing:
+            existing.cancel()
+    write_course_manifest(connection, course_id, media_dir=media_dir)
+
+
+# ---------------------------------------------------------------------------
+# Force Sync All Manifests (SQLite -> Disk)
+# ---------------------------------------------------------------------------
+
+
+def sync_all_manifests(connection, media_dir: Path) -> dict:
+    """Scan all catalog entries, auto-pair missing disk attachments/subtitles, and write all manifests."""
+    formations_synced = 0
+    courses_synced = 0
+    lessons_synced = 0
+    attachments_paired = 0
+    warnings: list[str] = []
+
+    courses = connection.execute("SELECT id, title FROM courses ORDER BY position, id").fetchall()
+    for c in courses:
+        cdir = infer_course_source_folder(connection, c["id"], media_dir)
+        if not cdir:
+            warnings.append(f"Curso '{c['title']}' não possui pasta física local vinculada.")
+            continue
+        lessons = connection.execute(
+            "SELECT id, video, transcript FROM lessons WHERE course=? ORDER BY position, id",
+            (c["id"],),
+        ).fetchall()
+        for l in lessons:
+            lessons_synced += 1
+            vpath_str = (l["video"] or "").strip()
+            if not vpath_str or is_under_dir(vpath_str, media_dir) or not os.path.isfile(win_long_path(vpath_str)):
+                continue
+            vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
+            matched_sub = find_matching_transcript(vp, root=cdir)
+            if not (l["transcript"] or "").strip() and matched_sub and os.path.isfile(win_long_path(matched_sub)):
+                try:
+                    with open(win_long_path(matched_sub), "rb") as stream:
+                        connection.execute(
+                            "UPDATE lessons SET transcript=? WHERE id=?",
+                            (read_transcript(stream), l["id"]),
+                        )
+                except (OSError, ValueError):
+                    pass
+            existing_res_keys = {
+                norm_path_key(r["path"])
+                for r in connection.execute("SELECT path FROM resources WHERE lesson=?", (l["id"],)).fetchall()
+                if r["path"]
+            }
+            for att in find_matching_attachments(vp, matched_transcript=matched_sub):
+                att_abs = str(Path(os.path.abspath(strip_win_long_prefix(str(att)))))
+                if norm_path_key(att_abs) not in existing_res_keys:
+                    connection.execute(
+                        "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
+                        (l["id"], att.name, att_abs, uuid4().hex),
+                    )
+                    existing_res_keys.add(norm_path_key(att_abs))
+                    attachments_paired += 1
+
+        if write_course_manifest(connection, c["id"], media_dir=media_dir):
+            courses_synced += 1
+
+    formations = connection.execute("SELECT id, title FROM formations ORDER BY position, id").fetchall()
+    for f in formations:
+        if write_formation_manifest(connection, f["id"], media_dir=media_dir):
+            formations_synced += 1
+
+    return {
+        "formations_synced": formations_synced,
+        "courses_synced": courses_synced,
+        "lessons_synced": lessons_synced,
+        "attachments_paired": attachments_paired,
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3-Level Discovery, Preview & Idempotent Restoration (Disk -> SQLite)
+# ---------------------------------------------------------------------------
+
+
+def _natural_subdirs(folder: Path) -> list[Path]:
+    try:
+        children = [
+            p for p in folder.iterdir()
+            if p.is_dir() and p.name.casefold() not in (IGNORED_DIR_NAMES | SUBTITLE_DIR_NAMES)
+        ]
+    except OSError:
+        return []
+    children.sort(key=lambda p: natural_sort_key(p.name))
+    return children
+
+
+def _has_direct_videos(folder: Path) -> bool:
+    try:
+        return any(p.is_file() and p.suffix.lower() in VIDEO for p in folder.iterdir())
+    except OSError:
+        return False
+
+
+def _has_any_videos(folder: Path) -> bool:
+    try:
+        for p in folder.rglob("*"):
+            if not p.is_file() or p.suffix.lower() not in VIDEO:
+                continue
+            rel_parts = [pt.casefold() for pt in p.relative_to(folder).parts[:-1]]
+            if not any(pt in IGNORED_DIR_NAMES for pt in rel_parts):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def detect_folder_scope(root: Path, requested_scope: str = "auto") -> str:
+    if requested_scope in {"course", "formation", "acervo"}:
+        return requested_scope
+    if (root / "_curso_meta.json").is_file():
+        return "course"
+    if (root / "_formacao_meta.json").is_file():
+        return "formation"
+
+    subdirs = _natural_subdirs(root)
+    if any((d / "_formacao_meta.json").is_file() for d in subdirs):
+        return "acervo"
+    if any((d / "_curso_meta.json").is_file() for d in subdirs):
+        return "formation"
+    for d in subdirs:
+        sub2 = _natural_subdirs(d)
+        if any((s2 / "_curso_meta.json").is_file() for s2 in sub2):
+            return "formation"
+        for s2 in sub2:
+            if any((s3 / "_curso_meta.json").is_file() for s3 in _natural_subdirs(s2)):
+                return "acervo"
+
+    if _has_direct_videos(root):
+        return "course"
+    # If root has subdirectories that contain videos: default to 'course' for single course import unless deep
+    return "course"
+
+
+def _collect_course_videos_ordered(course_dir: Path) -> list[Path]:
+    videos = []
+    for p in course_dir.rglob("*"):
+        if not p.is_file() or p.suffix.lower() not in VIDEO:
+            continue
+        rel_parts = [pt.casefold() for pt in p.relative_to(course_dir).parts[:-1]]
+        if any(pt in IGNORED_DIR_NAMES for pt in rel_parts):
+            continue
+        videos.append(p)
+    videos.sort(key=lambda p: tuple(natural_sort_key(part) for part in p.relative_to(course_dir).parts))
+    return videos
+
+
+def _is_course_folder_heuristic(folder: Path) -> bool:
+    if (folder / "_curso_meta.json").is_file():
+        return True
+    if _has_direct_videos(folder):
+        return True
+    # Check if its children are section/topic folders containing videos directly
+    subdirs = _natural_subdirs(folder)
+    if subdirs and any(_has_direct_videos(sd) for sd in subdirs):
+        return True
+    return False
+
+
+def _discover_formation_courses(formation_dir: Path) -> tuple[dict | None, list[dict]]:
+    """Return (formacao_meta_or_None, list_of_course_entries) for a formation directory."""
+    f_meta = _read_json_file(formation_dir / "_formacao_meta.json")
+    discovered: list[dict] = []
+    seen_course_keys: set[str] = set()
+
+    def _add_course(cdir: Path, group_title: str = "", group_meta: dict | None = None):
+        ckey = norm_path_key(cdir)
+        if ckey in seen_course_keys or not os.path.isdir(win_long_path(cdir)):
+            return
+        if not (cdir / "_curso_meta.json").is_file() and not _has_any_videos(cdir):
+            return
+        seen_course_keys.add(ckey)
+        discovered.append(
+            {
+                "dir": cdir,
+                "group_title": group_title or "Geral",
+                "group_meta": group_meta or {},
+                "group_dir": cdir.parent if group_title and cdir.parent != formation_dir else None,
+            }
+        )
+
+    # 1. If _formacao_meta.json lists grupos & cursos, inspect them in declared order first
+    if f_meta and isinstance(f_meta.get("grupos"), list):
+        for g in f_meta["grupos"]:
+            if not isinstance(g, dict):
+                continue
+            g_title = str(g.get("titulo_original") or "Geral").strip()
+            for c_entry in g.get("cursos") or []:
+                if not isinstance(c_entry, dict):
+                    continue
+                rel = str(c_entry.get("rel_path") or "").strip()
+                if rel:
+                    cdir = _resolve_rel_path(formation_dir, rel)
+                    if cdir:
+                        _add_course(cdir, group_title=g_title, group_meta=g)
+
+    # 2. Also scan filesystem subdirectories in Natural Sort order for any new/unlisted courses
+    for sub in _natural_subdirs(formation_dir):
+        if (sub / "_curso_meta.json").is_file() or _has_direct_videos(sub):
+            _add_course(sub, group_title=strip_numeric_prefix(formation_dir.name) if f_meta is None else "Geral")
+        else:
+            # Could be a Group folder (e.g. Sungmoo Heo/Curso 1) OR a Course with session subfolders!
+            sub_children = _natural_subdirs(sub)
+            has_child_manifests = any((sc / "_curso_meta.json").is_file() for sc in sub_children)
+            if has_child_manifests:
+                for sc in sub_children:
+                    _add_course(sc, group_title=strip_numeric_prefix(sub.name))
+            elif _has_any_videos(sub):
+                # Check if grandchildren have subdirectories with videos -> sub is a Group folder!
+                grandchild_dirs_with_videos = any(
+                    _natural_subdirs(sc) and _has_any_videos(sc) for sc in sub_children
+                )
+                if grandchild_dirs_with_videos:
+                    for sc in sub_children:
+                        _add_course(sc, group_title=strip_numeric_prefix(sub.name))
+                else:
+                    _add_course(sub, group_title="Geral")
+
+    return f_meta, discovered
+
+
+def _parse_course_preview(
+    course_dir: Path, nested_mode: str = "split", session_title: str = "Aulas"
+) -> dict:
+    c_meta = _read_json_file(course_dir / "_curso_meta.json")
+    videos = _collect_course_videos_ordered(course_dir)
+    meta_aulas_by_rel: dict[str, dict] = {}
+    if c_meta and isinstance(c_meta.get("aulas"), list):
+        for a in c_meta["aulas"]:
+            if isinstance(a, dict) and a.get("arquivo_fisico"):
+                rel_norm = str(a["arquivo_fisico"]).replace("\\", "/").casefold()
+                meta_aulas_by_rel[rel_norm] = a
+
+    mode = (c_meta.get("nested_mode") if c_meta else None) or nested_mode
+    if mode not in {"internal", "split", "join"}:
+        mode = "split"
+    container_name = str(session_title or "Aulas").strip()[:255] or "Aulas"
+
+    items = []
+    warnings = []
+    matched_video_rels: set[str] = set()
+    total_attachments = 0
+    total_links = 0
+    total_prompts = 0
+    total_subs = 0
+
+    for vpath in videos:
+        rel_str = str(vpath.relative_to(course_dir)).replace("\\", "/")
+        rel_cf = rel_str.casefold()
+        matched_video_rels.add(rel_cf)
+        a_meta = meta_aulas_by_rel.get(rel_cf)
+
+        parent_parts = vpath.parent.relative_to(course_dir).parts
+        clean_parts = [strip_numeric_prefix(pt) for pt in parent_parts]
+        topic_name = ""
+        if a_meta:
+            module_name = str(a_meta.get("sessao_titulo") or container_name).strip() or container_name
+            topic_name = str(a_meta.get("modulo_interno") or "").strip()
+            clean_title = str(a_meta.get("titulo_original") or strip_numeric_prefix(vpath.stem)).strip()
+        else:
+            if mode == "internal":
+                module_name = container_name
+                topic_name = " / ".join(clean_parts) if clean_parts else ""
+            elif not clean_parts:
+                module_name = container_name
+            elif len(clean_parts) == 1 or mode == "join":
+                module_name = " / ".join(clean_parts)
+            else:
+                module_name = clean_parts[0]
+                topic_name = " / ".join(clean_parts[1:])
+            clean_title = strip_numeric_prefix(vpath.stem)
+
+        try:
+            duration = float(a_meta.get("duration") or 0) if a_meta else 0.0
+            if duration <= 0:
+                duration = float(inspect_video(vpath))
+        except ValueError:
+            duration = 0.0
+
+        transcript_file = None
+        if a_meta and a_meta.get("legenda_rel_path"):
+            cand = _resolve_rel_path(course_dir, a_meta["legenda_rel_path"])
+            if cand and cand.is_file():
+                transcript_file = cand
+        if transcript_file is None:
+            transcript_file = find_matching_transcript(vpath, root=course_dir)
+
+        has_transcript = bool(transcript_file) or bool(a_meta and str(a_meta.get("transcricao") or "").strip())
+        if has_transcript:
+            total_subs += 1
+
+        att_paths = find_matching_attachments(vpath, matched_transcript=transcript_file)
+        att_names = [p.name for p in att_paths]
+        if a_meta and isinstance(a_meta.get("anexos"), list):
+            seen_att = {n.casefold() for n in att_names}
+            for ax in a_meta["anexos"]:
+                if isinstance(ax, dict):
+                    rel = str(ax.get("rel_path") or "").strip()
+                    cand = _resolve_rel_path(course_dir, rel) if rel else None
+                    if cand and cand.is_file() and cand.name.casefold() not in seen_att:
+                        att_names.append(cand.name)
+                        seen_att.add(cand.name.casefold())
+
+        links_list = (a_meta.get("links_externos") or []) if a_meta else []
+        prompts_list = (a_meta.get("prompts") or []) if a_meta else []
+        total_attachments += len(att_names)
+        total_links += len(links_list)
+        total_prompts += len(prompts_list)
+
+        items.append(
+            {
+                "aula_uid": (a_meta.get("aula_uid") if a_meta else "") or "",
+                "relative_path": rel_str,
+                "video_path": str(Path(os.path.abspath(strip_win_long_prefix(str(vpath))))),
+                "title": clean_title,
+                "raw_stem": vpath.stem,
+                "module": module_name,
+                "topic": topic_name,
+                "duration": duration,
+                "has_transcript_file": bool(transcript_file),
+                "transcript_path": str(transcript_file.resolve()) if transcript_file else None,
+                "transcript_name": transcript_file.name if transcript_file else "",
+                "has_manifest_transcript": bool(a_meta and str(a_meta.get("transcricao") or "").strip()),
+                "attachments": att_names,
+                "links_count": len(links_list),
+                "prompts_count": len(prompts_list),
+            }
+        )
+
+    # Sort items if manifest specifies explicit order, keeping new disk items in natural order
+    if c_meta and isinstance(c_meta.get("aulas"), list):
+        order_index = {}
+        for idx, a in enumerate(c_meta["aulas"]):
+            if isinstance(a, dict) and a.get("arquivo_fisico"):
+                order_index[str(a["arquivo_fisico"]).replace("\\", "/").casefold()] = idx
+                if not (course_dir / str(a["arquivo_fisico"])).is_file():
+                    warnings.append(f"Vídeo referenciado no manifesto não encontrado: {a['arquivo_fisico']}")
+        items.sort(key=lambda it: (0, order_index[it["relative_path"].casefold()]) if it["relative_path"].casefold() in order_index else (1, natural_sort_key(it["relative_path"])))
+
+    course_title = (
+        str(c_meta.get("titulo_original") or "").strip()
+        if c_meta
+        else strip_numeric_prefix(course_dir.name)
+    ) or course_dir.name
+
+    copilot_count = 0
+    if c_meta:
+        if str((c_meta.get("copiloto_ia") or {}).get("prompt") or "").strip():
+            copilot_count += 1
+        for s in c_meta.get("sessoes") or []:
+            if isinstance(s, dict) and str((s.get("copiloto_ia") or {}).get("prompt") or "").strip():
+                copilot_count += 1
+
+    return {
+        "dir": str(course_dir),
+        "title": course_title,
+        "has_manifest": c_meta is not None,
+        "meta": c_meta,
+        "items": items,
+        "warnings": warnings,
+        "stats": {
+            "lessons": len(items),
+            "subtitles": total_subs,
+            "attachments": total_attachments,
+            "links": total_links,
+            "prompts": total_prompts,
+            "copilots": copilot_count,
+            "progress_users": len(c_meta.get("progresso_alunos") or []) if c_meta else 0,
+        },
+    }
+
+
+def scan_folder_tree(
+    folder: str,
+    scope: str = "auto",
+    nested_mode: str = "split",
+    session_title: str = "Aulas",
+) -> dict:
+    cleaned = str(folder or "").strip().strip('"').strip("'")
+    root = Path(cleaned).expanduser()
+    if not cleaned or not root.is_absolute() or not root.is_dir():
+        raise ValueError("Informe o caminho absoluto de uma pasta existente.")
+
+    resolved_scope = detect_folder_scope(root, requested_scope=scope)
+    formations_preview = []
+    warnings: list[str] = []
+
+    if resolved_scope == "course":
+        c_prev = _parse_course_preview(root, nested_mode=nested_mode, session_title=session_title)
+        if not c_prev["items"] and not c_prev["has_manifest"]:
+            raise ValueError("Nenhum vídeo compatível nesta pasta.")
+        formations_preview.append(
+            {
+                "dir": str(root.parent),
+                "title": "Curso Individual",
+                "has_manifest": False,
+                "courses": [c_prev],
+            }
+        )
+    elif resolved_scope == "formation":
+        f_meta, course_entries = _discover_formation_courses(root)
+        courses_list = []
+        for ce in course_entries:
+            c_prev = _parse_course_preview(ce["dir"], nested_mode=nested_mode, session_title=session_title)
+            c_prev["group_title"] = ce["group_title"]
+            courses_list.append(c_prev)
+            warnings.extend(c_prev["warnings"])
+        if not courses_list:
+            raise ValueError("Nenhum curso ou vídeo compatível encontrado dentro desta formação.")
+        f_title = (
+            str(f_meta.get("titulo_original") or "").strip()
+            if f_meta
+            else strip_numeric_prefix(root.name)
+        ) or root.name
+        formations_preview.append(
+            {
+                "dir": str(root),
+                "title": f_title,
+                "has_manifest": f_meta is not None,
+                "guided_trails_count": len(f_meta.get("trilhas_guiadas") or []) if f_meta else 0,
+                "courses": courses_list,
+            }
+        )
+    else:  # acervo
+        for fdir in _natural_subdirs(root):
+            f_meta, course_entries = _discover_formation_courses(fdir)
+            if not course_entries and f_meta is None:
+                continue
+            courses_list = []
+            for ce in course_entries:
+                c_prev = _parse_course_preview(ce["dir"], nested_mode=nested_mode, session_title=session_title)
+                c_prev["group_title"] = ce["group_title"]
+                courses_list.append(c_prev)
+                warnings.extend(c_prev["warnings"])
+            if not courses_list and f_meta is None:
+                continue
+            f_title = (
+                str(f_meta.get("titulo_original") or "").strip()
+                if f_meta
+                else strip_numeric_prefix(fdir.name)
+            ) or fdir.name
+            formations_preview.append(
+                {
+                    "dir": str(fdir),
+                    "title": f_title,
+                    "has_manifest": f_meta is not None,
+                    "guided_trails_count": len(f_meta.get("trilhas_guiadas") or []) if f_meta else 0,
+                    "courses": courses_list,
+                }
+            )
+        if not formations_preview:
+            raise ValueError("Nenhuma formação ou curso compatível encontrado na pasta de acervo.")
+
+    summary = {
+        "formations": len(formations_preview) if resolved_scope != "course" else 0,
+        "courses": sum(len(f["courses"]) for f in formations_preview),
+        "lessons": sum(c["stats"]["lessons"] for f in formations_preview for c in f["courses"]),
+        "videos": sum(c["stats"]["lessons"] for f in formations_preview for c in f["courses"]),
+        "subtitles": sum(c["stats"]["subtitles"] for f in formations_preview for c in f["courses"]),
+        "attachments": sum(c["stats"]["attachments"] for f in formations_preview for c in f["courses"]),
+        "links": sum(c["stats"]["links"] for f in formations_preview for c in f["courses"]),
+        "prompts": sum(c["stats"]["prompts"] for f in formations_preview for c in f["courses"]),
+        "copilots": sum(c["stats"]["copilots"] for f in formations_preview for c in f["courses"]),
+        "progress_users": max(
+            (c["stats"]["progress_users"] for f in formations_preview for c in f["courses"]),
+            default=0,
+        ),
+        "guided_trails": sum(f.get("guided_trails_count", 0) for f in formations_preview),
+    }
+
+    flat_items = formations_preview[0]["courses"][0]["items"] if (resolved_scope == "course" and formations_preview and formations_preview[0]["courses"]) else []
+
+    return {
+        "root": str(root),
+        "detected_scope": resolved_scope,
+        "summary": summary,
+        "formations": formations_preview,
+        "items": flat_items,
+        "warnings": warnings,
+    }
+
+
+def _import_cover_if_exists(base_dir: Path, rel_path: str) -> str:
+    cand = _resolve_rel_path(base_dir, rel_path)
+    if cand and os.path.isfile(win_long_path(cand)):
+        return str(Path(os.path.abspath(strip_win_long_prefix(str(cand)))))
+    return ""
+
+
+def _upsert_course_from_disk(
+    connection,
+    course_dir: Path,
+    trail_id: int,
+    media_dir: Path,
+    nested_mode: str = "split",
+    session_title: str = "Aulas",
+    override_title: str = "",
+    override_description: str = "",
+    position: int | None = None,
+) -> tuple[int, int, int]:
+    """Idempotently create or update a course and all its modules, lessons, attachments, links, and progress."""
+    from services import serialize_prompts
+
+    preview = _parse_course_preview(course_dir, nested_mode=nested_mode, session_title=session_title)
+    c_meta = preview["meta"]
+    course_dir_abs = str(Path(os.path.abspath(strip_win_long_prefix(str(course_dir)))))
+    course_uid = str((c_meta.get("uid") if c_meta else "") or "").strip() or uuid4().hex
+    title = (override_title or (c_meta.get("titulo_original") if c_meta else "") or preview["title"]).strip()[:300]
+    description = override_description if override_description else str((c_meta.get("descricao") if c_meta else "") or "")
+
+    trail_row = connection.execute("SELECT title FROM trails WHERE id=?", (trail_id,)).fetchone()
+    trail_title = trail_row["title"] if trail_row else "Geral"
+
+    # Idempotent match: by uid -> by source_folder -> by (trail_id, title)
+    existing = connection.execute("SELECT * FROM courses WHERE uid=?", (course_uid,)).fetchone()
+    if not existing:
+        for row in connection.execute("SELECT * FROM courses WHERE source_folder<>''").fetchall():
+            if norm_path_key(row["source_folder"]) == norm_path_key(course_dir_abs):
+                existing = row
+                break
+    if not existing:
+        existing = connection.execute(
+            "SELECT * FROM courses WHERE trail_id=? AND title=?", (trail_id, title)
+        ).fetchone()
+
+    cop_meta = (c_meta.get("copiloto_ia") if c_meta else {}) or {}
+    copilot_prompt = str(cop_meta.get("prompt") or "")
+    copilot_sub = str(cop_meta.get("subtitulo") or "")
+    copilot_video = _import_cover_if_exists(course_dir, str(cop_meta.get("video_rel_path") or ""))
+    cover = _import_cover_if_exists(course_dir, str((c_meta.get("capa") if c_meta else "") or ""))
+    hcover = _import_cover_if_exists(course_dir, str((c_meta.get("capa_horizontal") if c_meta else "") or ""))
+    level = str((c_meta.get("level") if c_meta else "") or "")
+    badge = str((c_meta.get("badge") if c_meta else "") or "")
+    display_mode = str((c_meta.get("display_mode") if c_meta else "") or "auto")
+    eff_nested_mode = str((c_meta.get("nested_mode") if c_meta else "") or nested_mode or "split")
+    direct = 1 if (c_meta.get("direct") if c_meta and "direct" in c_meta else True) else 0
+    cover_focus = str((c_meta.get("cover_focus") if c_meta else "") or "center")
+    cover_alt = str((c_meta.get("cover_alt") if c_meta else "") or "")
+    pos_val = position if position is not None else int((c_meta.get("ordem") if c_meta else 0) or 0)
+
+    if existing:
+        course_id = existing["id"]
+        connection.execute(
+            """UPDATE courses SET title=?, trail=?, trail_id=?, description=?, copilot=?, copilot_subtitle=?,
+               copilot_video=?, cover=?, horizontal_cover=?, cover_alt=?, cover_focus=?, direct=?,
+               display_mode=?, nested_mode=?, level=?, badge=?, source_folder=?, uid=?,
+               position=CASE WHEN ?>0 THEN ? ELSE position END
+               WHERE id=?""",
+            (
+                title,
+                trail_title,
+                trail_id,
+                description or existing["description"],
+                copilot_prompt or existing["copilot"],
+                copilot_sub or existing["copilot_subtitle"],
+                copilot_video or existing["copilot_video"],
+                cover or existing["cover"],
+                hcover or existing["horizontal_cover"],
+                cover_alt or existing["cover_alt"],
+                cover_focus,
+                direct,
+                display_mode,
+                eff_nested_mode,
+                level or existing["level"],
+                badge or existing["badge"],
+                course_dir_abs,
+                course_uid,
+                pos_val,
+                pos_val,
+                course_id,
+            ),
+        )
+    else:
+        course_id = connection.execute(
+            """INSERT INTO courses(title, trail, description, copilot, copilot_subtitle, copilot_video,
+                                   trail_id, cover, horizontal_cover, cover_alt, cover_focus, direct,
+                                   display_mode, nested_mode, level, badge, source_folder, uid, position)
+               SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      CASE WHEN ?>0 THEN ? ELSE COALESCE(MAX(position), 0)+1 END
+               FROM courses WHERE trail_id=?""",
+            (
+                title,
+                trail_title,
+                description,
+                copilot_prompt,
+                copilot_sub,
+                copilot_video,
+                trail_id,
+                cover,
+                hcover,
+                cover_alt,
+                cover_focus,
+                direct,
+                display_mode,
+                eff_nested_mode,
+                level,
+                badge,
+                course_dir_abs,
+                course_uid,
+                pos_val,
+                pos_val,
+                trail_id,
+            ),
+        ).lastrowid
+
+    # 1. Restore/upsert modules (sessoes) from manifest if present
+    sessoes_by_uid: dict[str, int] = {}
+    sessoes_by_title: dict[str, int] = {}
+    if c_meta and isinstance(c_meta.get("sessoes"), list):
+        for s_idx, s in enumerate(c_meta["sessoes"], 1):
+            if not isinstance(s, dict):
+                continue
+            s_title = str(s.get("titulo_original") or "Aulas").strip()[:255] or "Aulas"
+            s_uid = str(s.get("uid") or "").strip() or uuid4().hex
+            s_desc = str(s.get("descricao") or "")
+            s_cop = (s.get("copiloto_ia") or {})
+            s_cop_prompt = str(s_cop.get("prompt") or "")
+            s_cop_sub = str(s_cop.get("subtitulo") or "")
+            s_cop_vid = _import_cover_if_exists(course_dir, str(s_cop.get("video_rel_path") or ""))
+            s_cov = _import_cover_if_exists(course_dir, str(s.get("capa") or ""))
+            s_folder_rel = str(s.get("pasta_fisica") or "").strip()
+            s_folder_abs = str(_resolve_rel_path(course_dir, s_folder_rel)) if s_folder_rel else ""
+            s_topics = [
+                str(t.get("titulo_original") or "").strip()
+                for t in (s.get("modulos_internos") or [])
+                if isinstance(t, dict) and str(t.get("titulo_original") or "").strip()
+            ]
+            s_ord = int(s.get("ordem") or s_idx)
+
+            m_existing = connection.execute(
+                "SELECT * FROM modules WHERE course=? AND (uid=? OR title=?)",
+                (course_id, s_uid, s_title),
+            ).fetchone()
+            if m_existing:
+                mod_id = m_existing["id"]
+                connection.execute(
+                    """UPDATE modules SET title=?, position=?, description=?, copilot=?, copilot_subtitle=?,
+                       copilot_video=?, cover=?, topics_json=?, source_folder=?, uid=? WHERE id=?""",
+                    (
+                        s_title,
+                        s_ord,
+                        s_desc or m_existing["description"],
+                        s_cop_prompt or m_existing["copilot"],
+                        s_cop_sub or m_existing["copilot_subtitle"],
+                        s_cop_vid or m_existing["copilot_video"],
+                        s_cov or m_existing["cover"],
+                        json.dumps(s_topics, ensure_ascii=False) if s_topics else m_existing["topics_json"],
+                        s_folder_abs or m_existing["source_folder"],
+                        s_uid,
+                        mod_id,
+                    ),
+                )
+            else:
+                mod_id = connection.execute(
+                    """INSERT INTO modules(course, title, position, description, copilot, copilot_subtitle,
+                                           copilot_video, cover, topics_json, source_folder, uid)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        course_id,
+                        s_title,
+                        s_ord,
+                        s_desc,
+                        s_cop_prompt,
+                        s_cop_sub,
+                        s_cop_vid,
+                        s_cov,
+                        json.dumps(s_topics, ensure_ascii=False),
+                        s_folder_abs,
+                        s_uid,
+                    ),
+                ).lastrowid
+            sessoes_by_uid[s_uid] = mod_id
+            sessoes_by_title[s_title] = mod_id
+
+    # 2. Upsert lessons (from manifest + any unmanifested disk videos)
+    meta_aulas_by_rel: dict[str, dict] = {}
+    if c_meta and isinstance(c_meta.get("aulas"), list):
+        for a in c_meta["aulas"]:
+            if isinstance(a, dict) and a.get("arquivo_fisico"):
+                meta_aulas_by_rel[str(a["arquivo_fisico"]).replace("\\", "/").casefold()] = a
+
+    aula_uid_to_lesson_id: dict[str, int] = {}
+    imported_lessons = 0
+    restored_attachments = 0
+
+    for item_idx, item in enumerate(preview["items"], 1):
+        vpath = Path(item["video_path"])
+        rel_cf = item["relative_path"].replace("\\", "/").casefold()
+        a_meta = meta_aulas_by_rel.get(rel_cf)
+        auid = str((a_meta.get("aula_uid") if a_meta else "") or item.get("aula_uid") or "").strip() or uuid4().hex
+
+        mod_name = item["module"] or "Aulas"
+        if a_meta and a_meta.get("sessao_uid") in sessoes_by_uid:
+            mod_id = sessoes_by_uid[a_meta["sessao_uid"]]
+            mod_name = connection.execute("SELECT title FROM modules WHERE id=?", (mod_id,)).fetchone()["title"]
+        elif mod_name in sessoes_by_title:
+            mod_id = sessoes_by_title[mod_name]
+        else:
+            mod_id = named_group(connection, "modules", "course", course_id, mod_name)
+            sessoes_by_title[mod_name] = mod_id
+
+        topic_name = item["topic"] or ""
+        if topic_name:
+            mrow = connection.execute("SELECT topics_json FROM modules WHERE id=?", (mod_id,)).fetchone()
+            try:
+                cur_topics = json.loads((mrow["topics_json"] if mrow else "[]") or "[]")
+                if not isinstance(cur_topics, list):
+                    cur_topics = []
+            except ValueError:
+                cur_topics = []
+            if topic_name not in cur_topics:
+                cur_topics.append(topic_name)
+                connection.execute(
+                    "UPDATE modules SET topics_json=? WHERE id=?",
+                    (json.dumps(cur_topics, ensure_ascii=False), mod_id),
+                )
+
+        transcript = ""
+        if item["transcript_path"] and os.path.isfile(win_long_path(item["transcript_path"])):
+            try:
+                with open(win_long_path(item["transcript_path"]), "rb") as stream:
+                    transcript = read_transcript(stream)
+            except (OSError, ValueError):
+                transcript = ""
+        if not transcript and a_meta:
+            transcript = str(a_meta.get("transcricao") or "")
+
+        prompts_json, combined_prompt = serialize_prompts(a_meta.get("prompts") if a_meta else [])
+        links_list = []
+        if a_meta and isinstance(a_meta.get("links_externos"), list):
+            for lk in a_meta["links_externos"]:
+                if isinstance(lk, dict) and str(lk.get("url") or "").strip():
+                    links_list.append(
+                        {
+                            "title": str(lk.get("title") or lk.get("url"))[:200],
+                            "url": str(lk.get("url")).strip(),
+                            "description": str(lk.get("description") or "")[:400],
+                        }
+                    )
+        links_json = json.dumps(links_list, ensure_ascii=False)
+        tasks_str = str((a_meta.get("tasks") if a_meta else "") or "")
+        desc_str = str((a_meta.get("descricao") if a_meta else "") or "")
+        vis_text = str((a_meta.get("visual_text") if a_meta else "") or "")
+        pos_val = int((a_meta.get("ordem") if a_meta else 0) or item_idx)
+
+        # Idempotent match by aula_uid -> normalized video path -> (module_id, title)
+        l_existing = connection.execute(
+            "SELECT * FROM lessons WHERE course=? AND aula_uid=?", (course_id, auid)
+        ).fetchone()
+        if not l_existing:
+            for cand in connection.execute("SELECT * FROM lessons WHERE course=? AND video<>''", (course_id,)).fetchall():
+                if norm_path_key(cand["video"]) == norm_path_key(vpath):
+                    l_existing = cand
+                    break
+        if not l_existing:
+            l_existing = connection.execute(
+                "SELECT * FROM lessons WHERE module_id=? AND title=?", (mod_id, item["title"])
+            ).fetchone()
+
+        if l_existing:
+            lesson_id = l_existing["id"]
+            connection.execute(
+                """UPDATE lessons SET section=?, topic=?, title=?, video=?, transcript=?, prompt=?, prompts_json=?,
+                   tasks=?, module_id=?, duration=?, description=?, resource_links=?, visual_text=?,
+                   position=?, aula_uid=? WHERE id=?""",
+                (
+                    mod_name,
+                    topic_name,
+                    item["title"],
+                    str(vpath),
+                    transcript or l_existing["transcript"],
+                    combined_prompt or l_existing["prompt"],
+                    prompts_json if (a_meta and a_meta.get("prompts")) else l_existing["prompts_json"],
+                    tasks_str if a_meta else l_existing["tasks"],
+                    mod_id,
+                    float(item["duration"] or l_existing["duration"] or 0),
+                    desc_str if a_meta else l_existing["description"],
+                    links_json if a_meta else l_existing["resource_links"],
+                    vis_text or l_existing["visual_text"],
+                    pos_val,
+                    auid,
+                    lesson_id,
+                ),
+            )
+        else:
+            lesson_id = connection.execute(
+                """INSERT INTO lessons(course, section, topic, title, video, transcript, prompt, prompts_json,
+                                       tasks, module_id, duration, description, resource_links, visual_text,
+                                       position, aula_uid)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    course_id,
+                    mod_name,
+                    topic_name,
+                    item["title"],
+                    str(vpath),
+                    transcript,
+                    combined_prompt,
+                    prompts_json,
+                    tasks_str,
+                    mod_id,
+                    float(item["duration"] or 0),
+                    desc_str,
+                    links_json,
+                    vis_text,
+                    pos_val,
+                    auid,
+                ),
+            ).lastrowid
+
+        aula_uid_to_lesson_id[auid] = lesson_id
+        imported_lessons += 1
+
+        # Idempotent attachment pairing (manifest attachments + disk sibling files & resource dirs)
+        existing_res = connection.execute(
+            "SELECT id, uid, path, title FROM resources WHERE lesson=?", (lesson_id,)
+        ).fetchall()
+        existing_by_path = {norm_path_key(r["path"]): r for r in existing_res if r["path"]}
+        existing_by_uid = {r["uid"]: r for r in existing_res if r["uid"]}
+
+        desired_attachments: list[tuple[str, str, str]] = []  # (uid, title, abs_path)
+        seen_att_keys: set[str] = set()
+        if a_meta and isinstance(a_meta.get("anexos"), list):
+            for ax in a_meta["anexos"]:
+                if not isinstance(ax, dict):
+                    continue
+                rel = str(ax.get("rel_path") or "").strip()
+                cand = _resolve_rel_path(course_dir, rel) if rel else None
+                if cand and os.path.isfile(win_long_path(cand)):
+                    cabs = str(Path(os.path.abspath(strip_win_long_prefix(str(cand)))))
+                    ckey = norm_path_key(cabs)
+                    if ckey not in seen_att_keys:
+                        seen_att_keys.add(ckey)
+                        desired_attachments.append(
+                            (str(ax.get("uid") or uuid4().hex), str(ax.get("title") or cand.name), cabs)
+                        )
+
+        tfile = Path(item["transcript_path"]) if item["transcript_path"] else None
+        for att in find_matching_attachments(vpath, matched_transcript=tfile):
+            cabs = str(Path(os.path.abspath(strip_win_long_prefix(str(att)))))
+            ckey = norm_path_key(cabs)
+            if ckey not in seen_att_keys:
+                seen_att_keys.add(ckey)
+                desired_attachments.append((uuid4().hex, att.name, cabs))
+
+        for ax_uid, ax_title, ax_path in desired_attachments:
+            pkey = norm_path_key(ax_path)
+            if ax_uid in existing_by_uid:
+                connection.execute(
+                    "UPDATE resources SET title=?, path=? WHERE id=?",
+                    (ax_title, ax_path, existing_by_uid[ax_uid]["id"]),
+                )
+            elif pkey in existing_by_path:
+                connection.execute(
+                    "UPDATE resources SET title=?, uid=? WHERE id=?",
+                    (ax_title, ax_uid, existing_by_path[pkey]["id"]),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
+                    (lesson_id, ax_title, ax_path, ax_uid),
+                )
+            restored_attachments += 1
+
+    # 3. Restore student progress idempotently
+    if c_meta and isinstance(c_meta.get("progresso_alunos"), list):
+        root_user = connection.execute(
+            "SELECT id FROM users WHERE role='root' AND active=1 ORDER BY id LIMIT 1"
+        ).fetchone()
+        for entry in c_meta["progresso_alunos"]:
+            if not isinstance(entry, dict):
+                continue
+            uname = str(entry.get("user_name") or "").strip()
+            urole = str(entry.get("user_role") or "").strip()
+            urow = connection.execute("SELECT id FROM users WHERE name=?", (uname,)).fetchone() if uname else None
+            if not urow and urole == "root":
+                urow = root_user
+            if not urow:
+                continue
+            uid_int = urow["id"]
+            aulas_map = entry.get("aulas") or {}
+            if not isinstance(aulas_map, dict):
+                continue
+            for auid, st in aulas_map.items():
+                lid_int = aula_uid_to_lesson_id.get(auid)
+                if not lid_int or not isinstance(st, dict):
+                    continue
+                connection.execute("INSERT OR IGNORE INTO study(user, lesson) VALUES(?, ?)", (uid_int, lid_int))
+                connection.execute(
+                    """UPDATE study SET done=?, position=?, favorite=?, reaction=?, note=?, tasks=?,
+                       touched=CASE WHEN ?<>'' THEN ? ELSE touched END
+                       WHERE user=? AND lesson=?""",
+                    (
+                        1 if st.get("done") else 0,
+                        float(st.get("position") or 0),
+                        1 if st.get("favorite") else 0,
+                        int(st.get("reaction") or 0),
+                        str(st.get("note") or ""),
+                        str(st.get("tasks") or ""),
+                        str(st.get("touched") or ""),
+                        str(st.get("touched") or ""),
+                        uid_int,
+                        lid_int,
+                    ),
+                )
+                for act in st.get("xp_activities") or []:
+                    pts = 20 if act == "lesson" else 10
+                    connection.execute(
+                        "INSERT OR IGNORE INTO xp(user, lesson, activity, points) VALUES(?, ?, ?, ?)",
+                        (uid_int, lid_int, str(act), pts),
+                    )
+                for q in st.get("questions") or []:
+                    if not isinstance(q, dict) or not str(q.get("body") or "").strip():
+                        continue
+                    qbody = str(q["body"]).strip()
+                    exists_q = connection.execute(
+                        "SELECT id FROM questions WHERE user=? AND lesson=? AND body=?",
+                        (uid_int, lid_int, qbody),
+                    ).fetchone()
+                    if not exists_q:
+                        connection.execute(
+                            "INSERT INTO questions(user, lesson, body, resolved) VALUES(?, ?, ?, ?)",
+                            (uid_int, lid_int, qbody, 1 if q.get("resolved") else 0),
+                        )
+
+    write_course_manifest(connection, course_id, media_dir=media_dir)
+    return course_id, imported_lessons, restored_attachments
+
+
+def _upsert_formation_from_disk(
+    connection,
+    formation_dir: Path,
+    media_dir: Path,
+    nested_mode: str = "split",
+    position: int | None = None,
+) -> dict:
+    f_meta, course_entries = _discover_formation_courses(formation_dir)
+    if not course_entries and f_meta is None:
+        return {"formation_id": None, "courses": 0, "lessons": 0, "attachments": 0}
+
+    f_dir_abs = str(Path(os.path.abspath(strip_win_long_prefix(str(formation_dir)))))
+    f_uid = str((f_meta.get("uid") if f_meta else "") or "").strip() or uuid4().hex
+    f_title = (
+        str((f_meta.get("titulo_original") if f_meta else "") or "").strip()
+        or strip_numeric_prefix(formation_dir.name)
+    ) or formation_dir.name
+    f_cat = str((f_meta.get("categoria") if f_meta else "") or "formacao")
+    f_desc = str((f_meta.get("descricao") if f_meta else "") or "")
+    f_alt = str((f_meta.get("cover_alt") if f_meta else "") or "")
+    f_cov = _import_cover_if_exists(formation_dir, str((f_meta.get("capa") if f_meta else "") or ""))
+    f_mob = _import_cover_if_exists(formation_dir, str((f_meta.get("capa_mobile") if f_meta else "") or ""))
+    f_arch = 1 if (f_meta and f_meta.get("archived")) else 0
+    f_pos = position if position is not None else int((f_meta.get("ordem") if f_meta else 0) or 0)
+
+    existing_f = connection.execute("SELECT * FROM formations WHERE uid=?", (f_uid,)).fetchone()
+    if not existing_f:
+        for row in connection.execute("SELECT * FROM formations WHERE source_folder<>''").fetchall():
+            if norm_path_key(row["source_folder"]) == norm_path_key(f_dir_abs):
+                existing_f = row
+                break
+    if not existing_f:
+        existing_f = connection.execute("SELECT * FROM formations WHERE title=?", (f_title,)).fetchone()
+
+    if existing_f:
+        formation_id = existing_f["id"]
+        connection.execute(
+            """UPDATE formations SET title=?, category=?, description=?, cover_alt=?, cover=?, mobile_cover=?,
+               archived=?, source_folder=?, uid=?, position=CASE WHEN ?>0 THEN ? ELSE position END
+               WHERE id=?""",
+            (
+                f_title,
+                f_cat,
+                f_desc or existing_f["description"],
+                f_alt or existing_f["cover_alt"],
+                f_cov or existing_f["cover"],
+                f_mob or existing_f["mobile_cover"],
+                f_arch,
+                f_dir_abs,
+                f_uid,
+                f_pos,
+                f_pos,
+                formation_id,
+            ),
+        )
+    else:
+        formation_id = connection.execute(
+            """INSERT INTO formations(title, category, description, cover_alt, cover, mobile_cover,
+                                      archived, source_folder, uid, position)
+               SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                      CASE WHEN ?>0 THEN ? ELSE COALESCE(MAX(position), 0)+1 END
+               FROM formations""",
+            (
+                f_title,
+                f_cat,
+                f_desc,
+                f_alt,
+                f_cov,
+                f_mob,
+                f_arch,
+                f_dir_abs,
+                f_uid,
+                f_pos,
+                f_pos,
+            ),
+        ).lastrowid
+
+    # Upsert catalog groups & courses
+    group_map: dict[str, int] = {}
+    if f_meta and isinstance(f_meta.get("grupos"), list):
+        for g_idx, g in enumerate(f_meta["grupos"], 1):
+            if not isinstance(g, dict):
+                continue
+            g_title = str(g.get("titulo_original") or "Geral").strip()
+            g_uid = str(g.get("uid") or "").strip() or uuid4().hex
+            g_desc = str(g.get("descricao") or "")
+            g_icon = str(g.get("icone") or "")
+            g_cov = _import_cover_if_exists(formation_dir, str(g.get("capa") or ""))
+            g_rel = str(g.get("pasta_fisica") or "").strip()
+            g_abs = str(_resolve_rel_path(formation_dir, g_rel)) if g_rel else ""
+            g_ord = int(g.get("ordem") or g_idx)
+
+            t_row = connection.execute(
+                "SELECT * FROM trails WHERE formation=? AND kind='catalog' AND (uid=? OR title=?)",
+                (formation_id, g_uid, g_title),
+            ).fetchone()
+            if t_row:
+                tid = t_row["id"]
+                connection.execute(
+                    """UPDATE trails SET title=?, position=?, description=?, icon=?, cover=?, source_folder=?, uid=?
+                       WHERE id=?""",
+                    (
+                        g_title,
+                        g_ord,
+                        g_desc or t_row["description"],
+                        g_icon or t_row["icon"],
+                        g_cov or t_row["cover"],
+                        g_abs or t_row["source_folder"],
+                        g_uid,
+                        tid,
+                    ),
+                )
+            else:
+                tid = connection.execute(
+                    """INSERT INTO trails(formation, title, position, description, icon, cover, kind, source_folder, uid)
+                       VALUES(?, ?, ?, ?, ?, ?, 'catalog', ?, ?)""",
+                    (formation_id, g_title, g_ord, g_desc, g_icon, g_cov, g_abs, g_uid),
+                ).lastrowid
+            connection.execute(
+                "INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position) VALUES(?, ?, ?)",
+                (formation_id, tid, g_ord),
+            )
+            group_map[g_title] = tid
+
+    courses_count = 0
+    lessons_count = 0
+    attachments_count = 0
+    course_uid_to_id: dict[str, int] = {}
+    course_rel_to_id: dict[str, int] = {}
+
+    for c_idx, ce in enumerate(course_entries, 1):
+        g_title = ce["group_title"] or "Geral"
+        if g_title not in group_map:
+            t_row = connection.execute(
+                "SELECT id FROM trails WHERE formation=? AND kind='catalog' AND title=?",
+                (formation_id, g_title),
+            ).fetchone()
+            if t_row:
+                tid = t_row["id"]
+            else:
+                g_abs = str(ce["group_dir"]) if ce.get("group_dir") else ""
+                tid = connection.execute(
+                    """INSERT INTO trails(formation, title, position, kind, source_folder, uid)
+                       SELECT ?, ?, COALESCE(MAX(position), 0)+1, 'catalog', ?, ?
+                       FROM trails WHERE formation=?""",
+                    (formation_id, g_title, g_abs, uuid4().hex, formation_id),
+                ).lastrowid
+                connection.execute(
+                    "INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position) VALUES(?, ?, 1)",
+                    (formation_id, tid),
+                )
+            group_map[g_title] = tid
+
+        cid, l_cnt, a_cnt = _upsert_course_from_disk(
+            connection,
+            ce["dir"],
+            group_map[g_title],
+            media_dir,
+            nested_mode=nested_mode,
+            position=c_idx if not (ce["dir"] / "_curso_meta.json").is_file() else None,
+        )
+        crow = connection.execute("SELECT uid FROM courses WHERE id=?", (cid,)).fetchone()
+        if crow and crow["uid"]:
+            course_uid_to_id[crow["uid"]] = cid
+        rel_c = _safe_rel_path(ce["dir"], formation_dir).casefold()
+        if rel_c:
+            course_rel_to_id[rel_c] = cid
+        courses_count += 1
+        lessons_count += l_cnt
+        attachments_count += a_cnt
+
+    # Restore guided trails (trilhas_guiadas)
+    if f_meta and isinstance(f_meta.get("trilhas_guiadas"), list):
+        for gt_idx, gt in enumerate(f_meta["trilhas_guiadas"], 1):
+            if not isinstance(gt, dict):
+                continue
+            gt_uid = str(gt.get("uid") or "").strip() or uuid4().hex
+            gt_title = str(gt.get("titulo_original") or "Trilha").strip()
+            gt_desc = str(gt.get("descricao") or "")
+            gt_icon = str(gt.get("icone") or "")
+            gt_cov = _import_cover_if_exists(formation_dir, str(gt.get("capa") or ""))
+            gt_lock = 1 if gt.get("lock_progression", True) else 0
+            gt_ord = int(gt.get("ordem") or gt_idx)
+
+            gt_row = connection.execute(
+                "SELECT * FROM trails WHERE kind='trilha' AND (uid=? OR (formation=? AND title=?))",
+                (gt_uid, formation_id, gt_title),
+            ).fetchone()
+            if gt_row:
+                gt_id = gt_row["id"]
+                connection.execute(
+                    """UPDATE trails SET title=?, position=?, description=?, icon=?, cover=?, lock_progression=?, uid=?
+                       WHERE id=?""",
+                    (gt_title, gt_ord, gt_desc or gt_row["description"], gt_icon or gt_row["icon"], gt_cov or gt_row["cover"], gt_lock, gt_uid, gt_id),
+                )
+            else:
+                gt_id = connection.execute(
+                    """INSERT INTO trails(formation, title, position, description, icon, cover, kind, lock_progression, uid)
+                       VALUES(?, ?, ?, ?, ?, ?, 'trilha', ?, ?)""",
+                    (formation_id, gt_title, gt_ord, gt_desc, gt_icon, gt_cov, gt_lock, gt_uid),
+                ).lastrowid
+            connection.execute(
+                "INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position) VALUES(?, ?, ?)",
+                (formation_id, gt_id, gt_ord),
+            )
+
+            sec_map: dict[str, int] = {}
+            for s_idx, sec in enumerate(gt.get("secoes") or [], 1):
+                if not isinstance(sec, dict):
+                    continue
+                s_title = str(sec.get("titulo_original") or "").strip()
+                if not s_title:
+                    continue
+                s_ord = int(sec.get("ordem") or s_idx)
+                s_row = connection.execute(
+                    "SELECT id FROM trail_sections WHERE trail_id=? AND title=?",
+                    (gt_id, s_title),
+                ).fetchone()
+                if s_row:
+                    sec_id = s_row["id"]
+                    connection.execute("UPDATE trail_sections SET position=? WHERE id=?", (s_ord, sec_id))
+                else:
+                    sec_id = connection.execute(
+                        "INSERT INTO trail_sections(trail_id, title, position) VALUES(?, ?, ?)",
+                        (gt_id, s_title, s_ord),
+                    ).lastrowid
+                sec_map[s_title] = sec_id
+
+            for st_idx, st in enumerate(gt.get("etapas") or [], 1):
+                if not isinstance(st, dict):
+                    continue
+                target_cid = course_uid_to_id.get(str(st.get("course_uid") or ""))
+                if not target_cid and st.get("course_rel_path"):
+                    target_cid = course_rel_to_id.get(str(st["course_rel_path"]).replace("\\", "/").casefold())
+                if not target_cid and st.get("course_titulo"):
+                    found_c = connection.execute("SELECT id FROM courses WHERE title=? LIMIT 1", (str(st["course_titulo"]),)).fetchone()
+                    if found_c:
+                        target_cid = found_c["id"]
+                if not target_cid:
+                    continue
+                sec_id = sec_map.get(str(st.get("secao_titulo") or ""))
+                st_ord = int(st.get("ordem") or st_idx)
+                connection.execute(
+                    """INSERT INTO trail_courses(trail_id, course_id, section_id, position)
+                       VALUES(?, ?, ?, ?)
+                       ON CONFLICT(trail_id, course_id) DO UPDATE SET section_id=excluded.section_id, position=excluded.position""",
+                    (gt_id, target_cid, sec_id, st_ord),
+                )
+
+    write_formation_manifest(connection, formation_id, media_dir=media_dir)
+    return {
+        "formation_id": formation_id,
+        "courses": courses_count,
+        "lessons": lessons_count,
+        "attachments": attachments_count,
+    }
+
+
+def restore_from_folder(
+    connection,
+    folder: str,
+    media_dir: Path,
+    scope: str = "auto",
+    nested_mode: str = "split",
+    target_formation_id: int | None = None,
+    target_trail_id: int | None = None,
+) -> dict:
+    """Idempotently restore a Course, Formation, or full Acervo from disk into SQLite."""
+    cleaned = str(folder or "").strip().strip('"').strip("'")
+    root = Path(cleaned).expanduser()
+    if not cleaned or not root.is_absolute() or not root.is_dir():
+        raise ValueError("Informe o caminho absoluto de uma pasta existente.")
+
+    resolved_scope = detect_folder_scope(root, requested_scope=scope)
+    formations_restored = 0
+    courses_restored = 0
+    lessons_restored = 0
+    attachments_restored = 0
+    course_ids: list[int] = []
+    formation_ids: list[int] = []
+
+    if resolved_scope == "course":
+        trail_id = target_trail_id
+        if not trail_id:
+            if target_formation_id:
+                fid = target_formation_id
+            else:
+                f_row = connection.execute(
+                    "SELECT id FROM formations WHERE archived=0 ORDER BY CASE WHEN title='Minha biblioteca' THEN 1 ELSE 0 END, id LIMIT 1"
+                ).fetchone()
+                if f_row:
+                    fid = f_row["id"]
+                else:
+                    fid = connection.execute(
+                        "INSERT INTO formations(title, position, uid) VALUES('Minha biblioteca', 1, ?)",
+                        (uuid4().hex,),
+                    ).lastrowid
+            c_meta = _read_json_file(root / "_curso_meta.json")
+            g_title = str((c_meta.get("grupo_titulo") if c_meta else "") or "Geral").strip() or "Geral"
+            t_row = connection.execute(
+                "SELECT id FROM trails WHERE formation=? AND kind='catalog' AND title=?",
+                (fid, g_title),
+            ).fetchone()
+            if t_row:
+                trail_id = t_row["id"]
+            else:
+                trail_id = connection.execute(
+                    """INSERT INTO trails(formation, title, position, kind, uid)
+                       SELECT ?, ?, COALESCE(MAX(position), 0)+1, 'catalog', ? FROM trails WHERE formation=?""",
+                    (fid, g_title, uuid4().hex, fid),
+                ).lastrowid
+                connection.execute(
+                    "INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position) VALUES(?, ?, 1)",
+                    (fid, trail_id),
+                )
+        cid, l_cnt, a_cnt = _upsert_course_from_disk(
+            connection, root, trail_id, media_dir, nested_mode=nested_mode
+        )
+        course_ids.append(cid)
+        courses_restored = 1
+        lessons_restored = l_cnt
+        attachments_restored = a_cnt
+
+    elif resolved_scope == "formation":
+        res = _upsert_formation_from_disk(connection, root, media_dir, nested_mode=nested_mode)
+        if not res["formation_id"]:
+            raise ValueError("Nenhum curso ou manifesto encontrado nesta pasta de formação.")
+        formation_ids.append(res["formation_id"])
+        formations_restored = 1
+        courses_restored = res["courses"]
+        lessons_restored = res["lessons"]
+        attachments_restored = res["attachments"]
+
+    else:  # acervo
+        for f_idx, fdir in enumerate(_natural_subdirs(root), 1):
+            res = _upsert_formation_from_disk(
+                connection, fdir, media_dir, nested_mode=nested_mode, position=f_idx
+            )
+            if res["formation_id"]:
+                formation_ids.append(res["formation_id"])
+                formations_restored += 1
+                courses_restored += res["courses"]
+                lessons_restored += res["lessons"]
+                attachments_restored += res["attachments"]
+        if formations_restored == 0:
+            raise ValueError("Nenhuma formação ou curso encontrado na pasta de acervo.")
+
+    return {
+        "scope": resolved_scope,
+        "formations_restored": formations_restored,
+        "courses_restored": courses_restored,
+        "lessons_restored": lessons_restored,
+        "attachments_restored": attachments_restored,
+        "formation_ids": formation_ids,
+        "course_ids": course_ids,
+    }

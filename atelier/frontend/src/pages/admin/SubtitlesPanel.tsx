@@ -1,0 +1,1111 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Languages,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  Save,
+  Sparkles,
+  Square,
+  Subtitles,
+  Trash2,
+  Wand2,
+} from 'lucide-react';
+import { ApiError, apiFetch } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
+import type {
+  AdminCatalogResponse,
+  ArgosPackageInfo,
+  SubtitleLessonStatus,
+  SubtitleQueueStatus,
+  SubtitleStudioSettings,
+  SubtitleTranslateProvider,
+} from '../../types';
+
+interface SubtitlesPanelProps {
+  catalog: AdminCatalogResponse;
+  onCatalogChanged: () => void;
+}
+
+const POPULAR_ARGOS_PAIRS: Array<{ from: string; to: string; label: string }> = [
+  { from: 'en', to: 'pt', label: 'Inglês → Português (en → pt)' },
+  { from: 'pt', to: 'en', label: 'Português → Inglês (pt → en)' },
+  { from: 'es', to: 'pt', label: 'Espanhol → Português (es → pt)' },
+  { from: 'pt', to: 'es', label: 'Português → Espanhol (pt → es)' },
+  { from: 'fr', to: 'pt', label: 'Francês → Português (fr → pt)' },
+  { from: 'ja', to: 'en', label: 'Japonês → Inglês (ja → en)' },
+  { from: 'ko', to: 'en', label: 'Coreano → Inglês (ko → en)' },
+];
+
+export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProps) {
+  const { notify } = useAuth();
+
+  // Engine settings state
+  const [settings, setSettings] = useState<SubtitleStudioSettings>({
+    autosubs_exe_path: '',
+    autosubs_detected_path: '',
+    autosubs_available: false,
+    autosubs_model: 'small',
+    autosubs_lang: 'auto',
+    subtitle_translate_provider: 'argos_offline',
+    google_translate_api_key_set: false,
+    google_translate_api_key_hint: '',
+  });
+  const [models, setModels] = useState<Array<{ id: string; label: string }>>([]);
+  const [languages, setLanguages] = useState<Array<{ code: string; label: string }>>([]);
+  const [releasesUrl, setReleasesUrl] = useState('https://github.com/tmoroney/auto-subs/releases');
+  const [argosRepoUrl, setArgosRepoUrl] = useState('https://github.com/argosopentech/argos-translate');
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [testingAutoSubs, setTestingAutoSubs] = useState(false);
+  const [autoSubsTestMsg, setAutoSubsTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // Argos offline packages
+  const [argosInstalled, setArgosInstalled] = useState<ArgosPackageInfo[]>([]);
+  const [argosAvailable, setArgosAvailable] = useState<ArgosPackageInfo[]>([]);
+  const [loadingArgosIndex, setLoadingArgosIndex] = useState(false);
+  const [installingPair, setInstallingPair] = useState<string | null>(null);
+  const [showAllArgos, setShowAllArgos] = useState(false);
+
+  // Course / Formation selection & tree
+  const activeFormations = useMemo(
+    () => catalog.formations.filter((f) => !f.archived),
+    [catalog.formations],
+  );
+  const [selectedFormationId, setSelectedFormationId] = useState<number>(0);
+  const [selectedCourseId, setSelectedCourseId] = useState<number>(0);
+  const [courseModules, setCourseModules] = useState<
+    Array<{ id: number; title: string; position: number }>
+  >([]);
+  const [courseLessons, setCourseLessons] = useState<SubtitleLessonStatus[]>([]);
+  const [loadingTree, setLoadingTree] = useState(false);
+
+  // Batch / Individual Translation controls
+  const [sourceLang, setSourceLang] = useState('auto');
+  const [targetLang, setTargetLang] = useState('pt');
+  const [provider, setProvider] = useState<SubtitleTranslateProvider>('argos_offline');
+  const [model, setModel] = useState('small');
+  const [skipExisting, setSkipExisting] = useState(true);
+  const [enqueuing, setEnqueuing] = useState(false);
+
+  // Queue monitor
+  const [queue, setQueue] = useState<SubtitleQueueStatus | null>(null);
+
+  const visibleCourses = useMemo(() => {
+    if (!selectedFormationId) return catalog.courses;
+    const fTrails = new Set(
+      catalog.trails.filter((t) => t.formation === selectedFormationId).map((t) => t.id),
+    );
+    return catalog.courses.filter((c) => fTrails.has(c.trail_id));
+  }, [catalog.courses, catalog.trails, selectedFormationId]);
+
+  useEffect(() => {
+    if (!selectedFormationId && activeFormations.length > 0) {
+      setSelectedFormationId(activeFormations[0].id);
+    }
+  }, [activeFormations, selectedFormationId]);
+
+  useEffect(() => {
+    if (visibleCourses.length > 0 && !visibleCourses.some((c) => c.id === selectedCourseId)) {
+      setSelectedCourseId(visibleCourses[0].id);
+    } else if (visibleCourses.length === 0) {
+      setSelectedCourseId(0);
+    }
+  }, [visibleCourses, selectedCourseId]);
+
+  const loadSettings = useCallback(async () => {
+    try {
+      const res = await apiFetch<{
+        settings: SubtitleStudioSettings;
+        autosubs_models: Array<{ id: string; label: string }>;
+        languages: Array<{ code: string; label: string }>;
+        autosubs_releases_url: string;
+        argos_repo_url: string;
+        argos_installed: ArgosPackageInfo[];
+      }>('/api/admin/subtitles/settings');
+      setSettings(res.settings);
+      setProvider(res.settings.subtitle_translate_provider);
+      setModel(res.settings.autosubs_model || 'small');
+      setModels(res.autosubs_models || []);
+      setLanguages(res.languages || []);
+      if (res.autosubs_releases_url) setReleasesUrl(res.autosubs_releases_url);
+      if (res.argos_repo_url) setArgosRepoUrl(res.argos_repo_url);
+      setArgosInstalled(res.argos_installed || []);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao carregar configurações.', 'error');
+    }
+  }, [notify]);
+
+  const loadCourseTree = useCallback(async (cid: number) => {
+    if (!cid) {
+      setCourseModules([]);
+      setCourseLessons([]);
+      return;
+    }
+    setLoadingTree(true);
+    try {
+      const res = await apiFetch<{
+        modules: Array<{ id: number; title: string; position: number }>;
+        lessons: SubtitleLessonStatus[];
+      }>(`/api/admin/subtitles/course/${cid}`);
+      setCourseModules(res.modules || []);
+      setCourseLessons(res.lessons || []);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao carregar aulas do curso.', 'error');
+    } finally {
+      setLoadingTree(false);
+    }
+  }, [notify]);
+
+  const loadQueue = useCallback(async () => {
+    try {
+      const res = await apiFetch<SubtitleQueueStatus>('/api/admin/subtitles/queue');
+      setQueue(res);
+      return res;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSettings();
+    void loadQueue();
+  }, [loadSettings, loadQueue]);
+
+  useEffect(() => {
+    void loadCourseTree(selectedCourseId);
+  }, [selectedCourseId, loadCourseTree]);
+
+  // Poll queue automatically while jobs are pending/running; refresh tree when a job completes
+  useEffect(() => {
+    const active = Boolean(queue && queue.total_pending > 0 && !queue.paused);
+    if (!active) return;
+    const prevDone = queue?.done_count || 0;
+    const timer = window.setInterval(() => {
+      void loadQueue().then((next) => {
+        if (next && next.done_count > prevDone) {
+          if (selectedCourseId) void loadCourseTree(selectedCourseId);
+          onCatalogChanged();
+        }
+      });
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [queue?.total_pending, queue?.paused, queue?.done_count, loadQueue, loadCourseTree, selectedCourseId, onCatalogChanged]);
+
+  const handleSaveSettings = async (clearKey = false) => {
+    setSavingSettings(true);
+    try {
+      const payload: Record<string, unknown> = {
+        autosubs_exe_path: settings.autosubs_exe_path,
+        autosubs_model: settings.autosubs_model,
+        autosubs_lang: settings.autosubs_lang,
+        subtitle_translate_provider: settings.subtitle_translate_provider,
+      };
+      if (clearKey) payload.clear_google_translate_api_key = true;
+      else if (apiKeyDraft.trim()) payload.google_translate_api_key = apiKeyDraft.trim();
+
+      const res = await apiFetch<{ settings: SubtitleStudioSettings }>('/api/admin/subtitles/settings', {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setSettings(res.settings);
+      setProvider(res.settings.subtitle_translate_provider);
+      setModel(res.settings.autosubs_model);
+      setApiKeyDraft('');
+      notify('Configurações de legendas & tradução salvas!', 'success');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao salvar configurações.', 'error');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleTestAutoSubs = async () => {
+    setTestingAutoSubs(true);
+    setAutoSubsTestMsg(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; exe_path: string; version: string; error: string }>(
+        '/api/admin/subtitles/test-autosubs',
+        {
+          method: 'POST',
+          body: JSON.stringify({ exe_path: settings.autosubs_exe_path }),
+        },
+      );
+      if (res.ok) {
+        setSettings((prev) => ({
+          ...prev,
+          autosubs_exe_path: prev.autosubs_exe_path || res.exe_path,
+          autosubs_detected_path: res.exe_path,
+          autosubs_available: true,
+        }));
+        setAutoSubsTestMsg({
+          ok: true,
+          text: `AutoSubs detectado (${res.version}): ${res.exe_path}`,
+        });
+      } else {
+        setAutoSubsTestMsg({
+          ok: false,
+          text: `${res.error} (Fallback automático via faster-whisper ativo)`,
+        });
+      }
+    } catch (err) {
+      setAutoSubsTestMsg({
+        ok: false,
+        text: err instanceof ApiError ? err.message : 'Falha ao testar AutoSubs.',
+      });
+    } finally {
+      setTestingAutoSubs(false);
+    }
+  };
+
+  const handleLoadArgosPackages = async (refresh = false) => {
+    setLoadingArgosIndex(true);
+    try {
+      const res = await apiFetch<{
+        installed: ArgosPackageInfo[];
+        available: ArgosPackageInfo[];
+      }>(`/api/admin/subtitles/argos/packages${refresh ? '?refresh=1' : ''}`);
+      setArgosInstalled(res.installed || []);
+      setArgosAvailable(res.available || []);
+      setShowAllArgos(true);
+    } catch (err) {
+      notify(
+        err instanceof ApiError ? err.message : 'Erro ao consultar pacotes do Argos Translate.',
+        'error',
+      );
+    } finally {
+      setLoadingArgosIndex(false);
+    }
+  };
+
+  const handleInstallArgosPair = async (fromCode: string, toCode: string) => {
+    const key = `${fromCode}->${toCode}`;
+    setInstallingPair(key);
+    try {
+      const res = await apiFetch<{ installed: ArgosPackageInfo[] }>(
+        '/api/admin/subtitles/argos/install',
+        {
+          method: 'POST',
+          body: JSON.stringify({ from_code: fromCode, to_code: toCode }),
+        },
+      );
+      setArgosInstalled(res.installed || []);
+      setArgosAvailable((prev) =>
+        prev.map((p) =>
+          p.from_code === fromCode && p.to_code === toCode ? { ...p, installed: true } : p,
+        ),
+      );
+      notify(`Pacote offline Argos (${fromCode} → ${toCode}) instalado!`, 'success');
+    } catch (err) {
+      notify(
+        err instanceof ApiError ? err.message : 'Falha ao baixar/instalar pacote Argos.',
+        'error',
+      );
+    } finally {
+      setInstallingPair(null);
+    }
+  };
+
+  const enqueue = async (payload: Record<string, unknown>, label: string) => {
+    setEnqueuing(true);
+    try {
+      const res = await apiFetch<{ enqueued: number; skipped: number; message?: string }>(
+        '/api/admin/subtitles/enqueue',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+      if (res.enqueued === 0) {
+        notify(res.message || 'Nenhuma aula elegível para enfileirar.', 'info');
+      } else {
+        notify(
+          `${res.enqueued} tarefa(s) enfileirada(s) para ${label}${res.skipped ? ` (${res.skipped} ignorada(s))` : ''}.`,
+          'success',
+        );
+      }
+      await loadQueue();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao enfileirar tarefas.', 'error');
+    } finally {
+      setEnqueuing(false);
+    }
+  };
+
+  const installedArgosSet = useMemo(
+    () => new Set(argosInstalled.map((p) => `${p.from_code}->${p.to_code}`)),
+    [argosInstalled],
+  );
+
+  const courseStats = useMemo(() => {
+    const total = courseLessons.length;
+    const none = courseLessons.filter((l) => l.status_badge === 'none').length;
+    const original = courseLessons.filter((l) => l.status_badge === 'original').length;
+    const translated = courseLessons.filter((l) => l.status_badge === 'translated').length;
+    return { total, none, original, translated };
+  }, [courseLessons]);
+
+  const queueTotalBatch = queue
+    ? queue.total_pending + queue.done_count + queue.error_count
+    : 0;
+  const queueDoneBatch = queue ? queue.done_count + queue.error_count : 0;
+  const queuePct =
+    queueTotalBatch > 0 ? Math.min(100, Math.round((queueDoneBatch / queueTotalBatch) * 100)) : 0;
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 className="flex items-center gap-2 text-lg font-bold text-[var(--ink)]">
+              <Subtitles className="h-5 w-5 text-[var(--accent)]" />
+              Estúdio de Legendas &amp; Tradução (AutoSubs + Argos + Google)
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">
+              Gere arquivos <code>.srt</code> localmente via <strong>AutoSubs CLI</strong> (com
+              fallback automático para <code>faster-whisper</code>) e traduza em lote preservando
+              100% os timestamps. Todos os <code>.srt</code> gerados são salvos na pasta do vídeo e
+              sincronizados no <code>_curso_meta.json</code>.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <a
+              href={releasesUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+            >
+              Baixar AutoSubs <ExternalLink className="h-3 w-3" />
+            </a>
+            <a
+              href={argosRepoUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+            >
+              Argos Translate <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+        </div>
+      </div>
+
+      {/* Real-time Queue Monitor */}
+      {queue && (queue.total_pending > 0 || queue.jobs.length > 0) && (
+        <div className="sticky top-16 z-20 space-y-3 rounded-2xl border border-[var(--accent)]/40 bg-[var(--surface)] p-4 shadow-lg">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              {queue.active_job && !queue.paused ? (
+                <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+              ) : (
+                <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+              )}
+              <div className="text-xs">
+                <p className="font-bold text-[var(--ink)]">
+                  {queue.active_job
+                    ? `Processando: ${queue.active_job.lesson_title} (${queue.active_job.kind === 'generate' ? 'Gerar SRT' : `Traduzir → ${queue.active_job.target_lang.toUpperCase()}`})`
+                    : queue.paused
+                      ? 'Fila pausada'
+                      : 'Fila de Legendas & Tradução'}
+                </p>
+                <p className="text-[11px] text-[var(--muted)]">
+                  Restantes: <strong>{queue.total_pending}</strong> • Concluídas:{' '}
+                  <strong className="text-emerald-600 dark:text-emerald-400">{queue.done_count}</strong>{' '}
+                  • Erros: <strong className="text-[var(--danger)]">{queue.error_count}</strong>
+                  {queue.eta_seconds > 0 && ` • Estimativa: ~${queue.eta_seconds}s`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {queue.total_pending > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void apiFetch(
+                        `/api/admin/subtitles/queue/${queue.paused ? 'resume' : 'pause'}`,
+                        { method: 'POST', body: JSON.stringify({}) },
+                      ).then(() => loadQueue())
+                    }
+                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                  >
+                    {queue.paused ? (
+                      <>
+                        <Play className="h-3.5 w-3.5 text-emerald-500" /> Retomar
+                      </>
+                    ) : (
+                      <>
+                        <Pause className="h-3.5 w-3.5 text-amber-500" /> Pausar
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void apiFetch('/api/admin/subtitles/queue/cancel', {
+                        method: 'POST',
+                        body: JSON.stringify({}),
+                      }).then(() => loadQueue())
+                    }
+                    className="inline-flex items-center gap-1 rounded-xl border border-red-500/30 bg-red-500/5 px-3 py-1.5 text-xs font-semibold text-[var(--danger)] hover:bg-red-500/15"
+                  >
+                    <Square className="h-3.5 w-3.5" /> Cancelar Fila
+                  </button>
+                </>
+              )}
+              {(queue.done_count > 0 || queue.error_count > 0 || queue.cancelled_count > 0) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void apiFetch('/api/admin/subtitles/queue/clear', {
+                      method: 'POST',
+                      body: JSON.stringify({}),
+                    }).then(() => loadQueue())
+                  }
+                  className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] px-2.5 py-1.5 text-xs text-[var(--muted)] hover:text-[var(--ink)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Limpar histórico
+                </button>
+              )}
+            </div>
+          </div>
+
+          {queue.total_pending > 0 && (
+            <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-muted)]">
+              <div
+                className="h-full bg-[var(--accent)] transition-all duration-300"
+                style={{ width: `${Math.max(4, queue.active_job ? queuePct : 0)}%` }}
+              />
+            </div>
+          )}
+
+          {queue.jobs.length > 0 && (
+            <details className="text-xs">
+              <summary className="cursor-pointer font-semibold text-[var(--muted)] hover:text-[var(--ink)]">
+                Logs da fila ({queue.jobs.length} recentes)
+              </summary>
+              <div className="mt-2 max-h-40 space-y-1 overflow-y-auto pr-1">
+                {queue.jobs.slice(0, 20).map((job) => (
+                  <div
+                    key={job.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg)] px-3 py-1.5 text-[11px]"
+                  >
+                    <span className="min-w-0 truncate font-medium text-[var(--ink)]">
+                      [{job.kind === 'generate' ? 'Gerar' : `Traduzir→${job.target_lang}`}] {job.lesson_title}
+                    </span>
+                    <span
+                      className={
+                        job.status === 'done'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : job.status === 'error'
+                            ? 'text-[var(--danger)]'
+                            : 'text-[var(--accent)]'
+                      }
+                    >
+                      {job.status} {job.detail ? `— ${job.detail}` : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
+
+      {/* 1. Engine Settings */}
+      <div className="grid gap-5 lg:grid-cols-2">
+        {/* AutoSubs Settings */}
+        <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
+              <Wand2 className="h-4 w-4 text-[var(--accent)]" />
+              Motor AutoSubs CLI (Geração Local)
+            </h3>
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                settings.autosubs_available
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              {settings.autosubs_available ? 'AutoSubs Detectado' : 'Fallback: faster-whisper'}
+            </span>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              Caminho do AutoSubs.exe no Windows
+            </span>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={settings.autosubs_exe_path}
+                onChange={(e) =>
+                  setSettings((s) => ({ ...s, autosubs_exe_path: e.target.value }))
+                }
+                placeholder={
+                  settings.autosubs_detected_path ||
+                  'Ex: C:\\Users\\...\\AppData\\Local\\AutoSubs\\AutoSubs.exe'
+                }
+                className="min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+              />
+              <button
+                type="button"
+                disabled={testingAutoSubs}
+                onClick={() => void handleTestAutoSubs()}
+                className="rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50"
+              >
+                {testingAutoSubs ? 'Testando...' : 'Testar / Detectar'}
+              </button>
+            </div>
+          </label>
+
+          {autoSubsTestMsg && (
+            <p
+              className={`flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs ${
+                autoSubsTestMsg.ok
+                  ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              {autoSubsTestMsg.ok ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+              ) : (
+                <AlertCircle className="h-4 w-4 shrink-0" />
+              )}
+              <span className="break-all">{autoSubsTestMsg.text}</span>
+            </p>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                Modelo Padrão
+              </span>
+              <select
+                value={settings.autosubs_model}
+                onChange={(e) =>
+                  setSettings((s) => ({ ...s, autosubs_model: e.target.value }))
+                }
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+              >
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                Idioma de Áudio Padrão
+              </span>
+              <select
+                value={settings.autosubs_lang}
+                onChange={(e) =>
+                  setSettings((s) => ({ ...s, autosubs_lang: e.target.value }))
+                }
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+              >
+                <option value="auto">Detectar automaticamente</option>
+                {languages.map((lg) => (
+                  <option key={lg.code} value={lg.code}>
+                    {lg.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </div>
+
+        {/* Translation Provider & Argos Packages */}
+        <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
+              <Languages className="h-4 w-4 text-[var(--accent)]" />
+              Motor de Tradução &amp; Pacotes Offline (Argos)
+            </h3>
+            <button
+              type="button"
+              disabled={savingSettings}
+              onClick={() => void handleSaveSettings(false)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {savingSettings ? 'Salvando...' : 'Salvar Config'}
+            </button>
+          </div>
+
+          <div className="grid gap-2 sm:grid-cols-3">
+            {[
+              {
+                id: 'argos_offline' as const,
+                title: 'Argos Translate',
+                sub: '100% Offline (Neural Local)',
+              },
+              {
+                id: 'google_free' as const,
+                title: 'Google Gratuito',
+                sub: 'Sem chave (deep-translator)',
+              },
+              {
+                id: 'google_official' as const,
+                title: 'Google Cloud API',
+                sub: 'Oficial via API Key',
+              },
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() =>
+                  setSettings((s) => ({ ...s, subtitle_translate_provider: opt.id }))
+                }
+                className={`rounded-xl border p-2.5 text-left transition ${
+                  settings.subtitle_translate_provider === opt.id
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                    : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--accent)]/60'
+                }`}
+              >
+                <p className="text-xs font-bold text-[var(--ink)]">{opt.title}</p>
+                <p className="text-[10px] text-[var(--muted)]">{opt.sub}</p>
+              </button>
+            ))}
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              GOOGLE_TRANSLATE_API_KEY{' '}
+              {settings.google_translate_api_key_set &&
+                `(${settings.google_translate_api_key_hint})`}
+            </span>
+            <div className="flex gap-2">
+              <input
+                type="password"
+                value={apiKeyDraft}
+                onChange={(e) => setApiKeyDraft(e.target.value)}
+                placeholder={
+                  settings.google_translate_api_key_set
+                    ? 'Chave salva — digite apenas para trocar'
+                    : 'Opcional — necessária apenas para Google Cloud API Oficial'
+                }
+                className="min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+              />
+              {settings.google_translate_api_key_set && (
+                <button
+                  type="button"
+                  onClick={() => void handleSaveSettings(true)}
+                  className="rounded-xl border border-red-500/30 px-2.5 text-xs font-semibold text-[var(--danger)]"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+          </label>
+
+          {/* Argos Package Manager */}
+          <div className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[var(--ink)]">
+                Pacotes Offline Argos Instalados ({argosInstalled.length})
+              </span>
+              <button
+                type="button"
+                disabled={loadingArgosIndex}
+                onClick={() => void handleLoadArgosPackages(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingArgosIndex ? 'animate-spin' : ''}`} />
+                {loadingArgosIndex ? 'Buscando índice...' : 'Listar todos disponíveis'}
+              </button>
+            </div>
+
+            {argosInstalled.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {argosInstalled.map((p) => (
+                  <span
+                    key={`${p.from_code}-${p.to_code}`}
+                    className="rounded-lg bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300"
+                  >
+                    ✓ {p.from_code} → {p.to_code}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {POPULAR_ARGOS_PAIRS.map((pair) => {
+                const k = `${pair.from}->${pair.to}`;
+                const isInstalled = installedArgosSet.has(k);
+                const isInstalling = installingPair === k;
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    disabled={isInstalled || isInstalling}
+                    onClick={() => void handleInstallArgosPair(pair.from, pair.to)}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold transition ${
+                      isInstalled
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)]'
+                    }`}
+                  >
+                    {isInstalling ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Download className="h-3 w-3" />
+                    )}
+                    {isInstalling ? 'Baixando...' : pair.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {showAllArgos && argosAvailable.length > 0 && (
+              <div className="max-h-36 space-y-1 overflow-y-auto border-t border-[var(--line)] pt-2">
+                {argosAvailable.map((pkg) => {
+                  const k = `${pkg.from_code}->${pkg.to_code}`;
+                  return (
+                    <div
+                      key={k}
+                      className="flex items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-1 text-[11px]"
+                    >
+                      <span>
+                        {pkg.from_name} ({pkg.from_code}) → {pkg.to_name} ({pkg.to_code})
+                      </span>
+                      {pkg.installed ? (
+                        <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                          Instalado
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={installingPair === k}
+                          onClick={() =>
+                            void handleInstallArgosPair(pkg.from_code, pkg.to_code)
+                          }
+                          className="rounded bg-[var(--accent-soft)] px-2 py-0.5 font-semibold text-[var(--accent)]"
+                        >
+                          {installingPair === k ? 'Baixando...' : 'Instalar'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* 2. Course / Formation Manager + Batch Actions */}
+      <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              Formação
+            </span>
+            <select
+              value={selectedFormationId}
+              onChange={(e) => setSelectedFormationId(Number(e.target.value))}
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            >
+              <option value={0}>Todas as formações</option>
+              {activeFormations.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.title}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block space-y-1 lg:col-span-2">
+            <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              Curso selecionado ({visibleCourses.length})
+            </span>
+            <select
+              value={selectedCourseId}
+              onChange={(e) => setSelectedCourseId(Number(e.target.value))}
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            >
+              {visibleCourses.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.title} ({c.lesson_count} aulas)
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              Origem → Destino (Tradução)
+            </span>
+            <div className="flex gap-1.5">
+              <select
+                value={sourceLang}
+                onChange={(e) => setSourceLang(e.target.value)}
+                className="w-1/2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-2 py-2 text-xs text-[var(--ink)]"
+              >
+                <option value="auto">Auto</option>
+                {languages.map((lg) => (
+                  <option key={lg.code} value={lg.code}>
+                    {lg.code.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={targetLang}
+                onChange={(e) => setTargetLang(e.target.value)}
+                className="w-1/2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-2 py-2 text-xs text-[var(--ink)]"
+              >
+                {languages.map((lg) => (
+                  <option key={lg.code} value={lg.code}>
+                    {lg.code.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              Motor p/ esta ação
+            </span>
+            <select
+              value={provider}
+              onChange={(e) => setProvider(e.target.value as SubtitleTranslateProvider)}
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            >
+              <option value="argos_offline">Argos (Offline)</option>
+              <option value="google_free">Google (Gratuito)</option>
+              <option value="google_official">Google Cloud API</option>
+            </select>
+          </label>
+        </div>
+
+        {/* Batch Buttons */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 p-3.5">
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+              <span className="h-2.5 w-2.5 rounded-full bg-red-500" /> {courseStats.none} sem legenda
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+              <span className="h-2.5 w-2.5 rounded-full bg-amber-400" /> {courseStats.original}{' '}
+              legenda original
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+              <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />{' '}
+              {courseStats.translated} traduzida(s)
+            </span>
+            <label className="ml-2 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--muted)]">
+              <input
+                type="checkbox"
+                checked={skipExisting}
+                onChange={(e) => setSkipExisting(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--accent)]"
+              />
+              Pular aulas que já possuem o idioma alvo / legenda
+            </label>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={enqueuing || !selectedCourseId}
+              onClick={() =>
+                void enqueue(
+                  {
+                    kind: 'generate',
+                    course_id: selectedCourseId,
+                    model,
+                    source_lang: sourceLang,
+                    skip_existing: skipExisting,
+                  },
+                  'o curso selecionado',
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+            >
+              <Wand2 className="h-3.5 w-3.5" />
+              Gerar Legendas em Todos Sem Legenda (Curso)
+            </button>
+            <button
+              type="button"
+              disabled={enqueuing || !selectedCourseId}
+              onClick={() =>
+                void enqueue(
+                  {
+                    kind: 'translate',
+                    course_id: selectedCourseId,
+                    provider,
+                    source_lang: sourceLang,
+                    target_lang: targetLang,
+                    skip_existing: skipExisting,
+                  },
+                  `traduzir curso para ${targetLang.toUpperCase()}`,
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              <Languages className="h-3.5 w-3.5" />
+              Traduzir Todas as Legendas do Curso (→ {targetLang.toUpperCase()})
+            </button>
+            {selectedFormationId > 0 && (
+              <button
+                type="button"
+                disabled={enqueuing}
+                onClick={() =>
+                  void enqueue(
+                    {
+                      kind: 'translate',
+                      formation_id: selectedFormationId,
+                      provider,
+                      source_lang: sourceLang,
+                      target_lang: targetLang,
+                      skip_existing: skipExisting,
+                    },
+                    `traduzir formação inteira para ${targetLang.toUpperCase()}`,
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50"
+              >
+                Traduzir Formação Inteira
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Course Module / Lesson Tree */}
+        {loadingTree ? (
+          <div className="py-8 text-center text-xs text-[var(--muted)]">
+            Carregando estrutura de aulas...
+          </div>
+        ) : courseLessons.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--line)] py-8 text-center text-xs text-[var(--muted)]">
+            Nenhuma aula cadastrada neste curso.
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {courseModules.map((mod) => {
+              const modLessons = courseLessons.filter((l) => l.module_id === mod.id);
+              if (modLessons.length === 0) return null;
+              return (
+                <div
+                  key={mod.id}
+                  className="rounded-xl border border-[var(--line)] bg-[var(--bg)]/40 p-3 space-y-2"
+                >
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-xs font-bold text-[var(--ink)]">{mod.title}</span>
+                    <span className="text-[11px] text-[var(--muted)]">
+                      {modLessons.length} {modLessons.length === 1 ? 'aula' : 'aulas'}
+                    </span>
+                  </div>
+
+                  <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--surface)]">
+                    {modLessons.map((lesson) => (
+                      <div
+                        key={lesson.id}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <span
+                            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                              lesson.status_badge === 'translated'
+                                ? 'bg-emerald-500'
+                                : lesson.status_badge === 'original'
+                                  ? 'bg-amber-400'
+                                  : 'bg-red-500'
+                            }`}
+                            title={
+                              lesson.status_badge === 'translated'
+                                ? 'Traduzido'
+                                : lesson.status_badge === 'original'
+                                  ? 'Legenda original disponível'
+                                  : 'Sem legenda'
+                            }
+                          />
+                          <div className="min-w-0">
+                            <p className="truncate font-semibold text-[var(--ink)]">
+                              {lesson.title}
+                            </p>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--muted)]">
+                              <span>
+                                {lesson.status_badge === 'none'
+                                  ? 'Sem legenda'
+                                  : lesson.status_badge === 'original'
+                                    ? 'Legenda original'
+                                    : 'Traduzido'}
+                              </span>
+                              {lesson.tracks.map((tr) => (
+                                <span
+                                  key={tr.path}
+                                  className="rounded bg-[var(--bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink)]"
+                                >
+                                  {tr.lang ? `${tr.lang.toUpperCase()} (${tr.ext})` : tr.name}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={enqueuing || !lesson.video_exists}
+                            onClick={() =>
+                              void enqueue(
+                                {
+                                  kind: 'generate',
+                                  lesson_id: lesson.id,
+                                  model,
+                                  source_lang: sourceLang,
+                                  skip_existing: false,
+                                },
+                                lesson.title,
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-40"
+                          >
+                            <Wand2 className="h-3 w-3 text-[var(--accent)]" />
+                            Gerar Legenda (AutoSubs)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={enqueuing || !lesson.has_timed_transcript}
+                            onClick={() =>
+                              void enqueue(
+                                {
+                                  kind: 'translate',
+                                  lesson_id: lesson.id,
+                                  provider,
+                                  source_lang: sourceLang,
+                                  target_lang: targetLang,
+                                  skip_existing: false,
+                                },
+                                lesson.title,
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-40"
+                          >
+                            <Languages className="h-3 w-3" />
+                            Traduzir SRT (→ {targetLang.toUpperCase()})
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

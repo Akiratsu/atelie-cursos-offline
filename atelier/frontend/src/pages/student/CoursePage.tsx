@@ -46,7 +46,7 @@ interface StudentCourseData {
     copilot_subtitle: string;
     copilot_video_url: string | null;
   };
-  trail: { id: number; title: string; position: number };
+  trail: { id: number; title: string; position: number; kind?: 'catalog' | 'trilha' };
   formation: { id: number; title: string };
   resume_lesson_id: number | null;
   resume_lesson_title: string | null;
@@ -145,7 +145,11 @@ export function CoursePage() {
             </button>
           ) : (
             <Link
-              to={`/trilha/${data.trail.id}`}
+              to={
+                data.trail.kind === 'trilha'
+                  ? `/trilha/${data.trail.id}`
+                  : `/?formacao=${data.formation.id}`
+              }
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--muted)] hover:text-[var(--accent)]"
             >
               <ArrowLeft className="h-3.5 w-3.5" /> Voltar
@@ -159,7 +163,14 @@ export function CoursePage() {
               {data.formation.title}
             </Link>
             <ChevronRight className="h-3.5 w-3.5" />
-            <Link to={`/trilha/${data.trail.id}`} className="hover:text-[var(--accent)]">
+            <Link
+              to={
+                data.trail.kind === 'trilha'
+                  ? `/trilha/${data.trail.id}`
+                  : `/?formacao=${data.formation.id}`
+              }
+              className="hover:text-[var(--accent)]"
+            >
               {data.trail.title}
             </Link>
           </nav>

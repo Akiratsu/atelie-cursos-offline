@@ -1,8 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
+  FolderKanban,
   KeyRound,
+  Layers,
   Shield,
   ShieldPlus,
+  Tag,
   Trash2,
   UserCheck,
   UserPlus,
@@ -11,13 +16,27 @@ import {
 import { ApiError, apiFetch } from '../../api/client';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { useAuth } from '../../context/AuthContext';
-import type { AdminUser, CourseSummary } from '../../types';
+import type {
+  AdminUser,
+  CourseSummary,
+  Formation,
+  PortalCategory,
+  Trail,
+} from '../../types';
 
 interface UsersPanelProps {
   courses: CourseSummary[];
+  formations: Formation[];
+  trails: Trail[];
+  categories: PortalCategory[];
 }
 
-export function UsersPanel({ courses }: UsersPanelProps) {
+export function UsersPanel({
+  courses,
+  formations,
+  trails,
+  categories,
+}: UsersPanelProps) {
   const { user: currentUser, refreshSession, notify } = useAuth();
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [name, setName] = useState('');
@@ -36,6 +55,10 @@ export function UsersPanel({ courses }: UsersPanelProps) {
   // Create extra Admin
   const [extraAdminName, setExtraAdminName] = useState('');
   const [extraAdminPwd, setExtraAdminPwd] = useState('');
+
+  // Collapsible individual courses per student & quick search
+  const [expandedIndividual, setExpandedIndividual] = useState<Record<number, boolean>>({});
+  const [courseFilter, setCourseFilter] = useState<Record<number, string>>({});
 
   const loadUsers = useCallback(async () => {
     const res = await apiFetch<{ users: AdminUser[] }>('/api/admin/users');
@@ -161,6 +184,88 @@ export function UsersPanel({ courses }: UsersPanelProps) {
       notify(err instanceof ApiError ? err.message : 'Erro ao atualizar matrícula.', 'error');
     }
   };
+
+  const toggleFormationEnrollment = async (
+    userId: number,
+    formationId: number,
+    enrolled: boolean,
+  ) => {
+    try {
+      await apiFetch('/api/admin/enrollments', {
+        method: 'POST',
+        body: JSON.stringify({ user_id: userId, formation_id: formationId, enrolled }),
+      });
+      setUsers((prev) =>
+        prev.map((u) => {
+          if (u.id !== userId) return u;
+          const cur = u.enrolled_formations || [];
+          return {
+            ...u,
+            enrolled_formations: enrolled
+              ? Array.from(new Set([...cur, formationId]))
+              : cur.filter((id) => id !== formationId),
+          };
+        }),
+      );
+      notify(
+        enrolled
+          ? 'Acesso à formação concedido (herança automática ativa).'
+          : 'Acesso à formação revogado.',
+        'success',
+      );
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao atualizar formação.', 'error');
+    }
+  };
+
+  const toggleCategoryEnrollment = async (
+    userId: number,
+    categorySlug: string,
+    enrolled: boolean,
+  ) => {
+    try {
+      await apiFetch('/api/admin/enrollments', {
+        method: 'POST',
+        body: JSON.stringify({ user_id: userId, category: categorySlug, enrolled }),
+      });
+      setUsers((prev) =>
+        prev.map((u) => {
+          if (u.id !== userId) return u;
+          const cur = u.enrolled_categories || [];
+          return {
+            ...u,
+            enrolled_categories: enrolled
+              ? Array.from(new Set([...cur, categorySlug]))
+              : cur.filter((slug) => slug !== categorySlug),
+          };
+        }),
+      );
+      notify(
+        enrolled
+          ? 'Acesso à categoria concedido (todas as formações e cursos incluídos).'
+          : 'Acesso à categoria revogado.',
+        'success',
+      );
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao atualizar categoria.', 'error');
+    }
+  };
+
+  const activeFormations = formations.filter((f) => !f.archived);
+  const trailFormationMap = new Map<number, number>();
+  for (const t of trails) {
+    trailFormationMap.set(t.id, t.formation);
+  }
+  const coursesCountByFormation = new Map<number, number>();
+  for (const c of courses) {
+    const fid = trailFormationMap.get(c.trail_id);
+    if (fid) coursesCountByFormation.set(fid, (coursesCountByFormation.get(fid) || 0) + 1);
+  }
+  const activeFormationIds = new Set(activeFormations.map((f) => f.id));
+  const standaloneCourses = courses.filter((c) => {
+    const fid = trailFormationMap.get(c.trail_id);
+    return !fid || !activeFormationIds.has(fid);
+  });
 
   const handleDeleteUser = async () => {
     if (!deleteTarget) return;
@@ -419,34 +524,215 @@ export function UsersPanel({ courses }: UsersPanelProps) {
               </form>
             )}
 
-            <div>
-              <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                Cursos matriculados ({student.enrolled_courses.length})
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {courses.map((course) => {
-                  const enrolled = student.enrolled_courses.includes(course.id);
-                  return (
+            {(() => {
+              const enrolledFormIds = new Set(student.enrolled_formations || []);
+              const enrolledCatSlugs = new Set(student.enrolled_categories || []);
+              const inheritedCourseCount = courses.filter((c) => {
+                const fid = trailFormationMap.get(c.trail_id);
+                const fObj = fid ? activeFormations.find((f) => f.id === fid) : null;
+                return (
+                  (fid && enrolledFormIds.has(fid)) ||
+                  (fObj && enrolledCatSlugs.has(fObj.category)) ||
+                  student.enrolled_courses.includes(c.id)
+                );
+              }).length;
+              const isIndividualOpen = Boolean(expandedIndividual[student.id]);
+              const q = (courseFilter[student.id] || '').trim().toLowerCase();
+              const individualList = (standaloneCourses.length > 0 && !q ? standaloneCourses : courses).filter(
+                (c) => !q || c.title.toLowerCase().includes(q),
+              );
+
+              return (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                      Acesso por Categorias &amp; Formações (Herança Dinâmica)
+                    </span>
+                    <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-bold text-[var(--accent)]">
+                      {inheritedCourseCount} {inheritedCourseCount === 1 ? 'curso liberado' : 'cursos liberados'}
+                    </span>
+                  </div>
+
+                  {/* Categories */}
+                  {categories.filter((cat) => cat.slug !== 'trilha').length > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--muted)]">
+                        <Tag className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        Categorias do Portal
+                      </p>
+                      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                        {categories
+                          .filter((cat) => cat.slug !== 'trilha')
+                          .map((cat) => {
+                            const checked = enrolledCatSlugs.has(cat.slug);
+                            const catForms = activeFormations.filter((f) => f.category === cat.slug);
+                            const catCourseCount = catForms.reduce(
+                              (acc, f) => acc + (coursesCountByFormation.get(f.id) || 0),
+                              0,
+                            );
+                            return (
+                              <label
+                                key={cat.slug}
+                                className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition ${
+                                  checked
+                                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink)]'
+                                    : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--accent)]/60'
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) =>
+                                      void toggleCategoryEnrollment(
+                                        student.id,
+                                        cat.slug,
+                                        e.target.checked,
+                                      )
+                                    }
+                                    className="h-4 w-4 accent-[var(--accent)]"
+                                  />
+                                  <span className="truncate font-semibold">{cat.label}</span>
+                                </span>
+                                <span className="shrink-0 text-[10px] text-[var(--muted)]">
+                                  {catForms.length} form. • {catCourseCount} cursos
+                                </span>
+                              </label>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Formations & Specializations */}
+                  <div className="space-y-1.5">
+                    <p className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--muted)]">
+                      <FolderKanban className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      Formações &amp; Especializações (novos cursos entram automaticamente)
+                    </p>
+                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                      {activeFormations.map((f) => {
+                        const directChecked = enrolledFormIds.has(f.id);
+                        const inheritedViaCat = enrolledCatSlugs.has(f.category);
+                        const count = coursesCountByFormation.get(f.id) || 0;
+                        return (
+                          <label
+                            key={f.id}
+                            className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition ${
+                              directChecked || inheritedViaCat
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink)]'
+                                : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--accent)]/60'
+                            }`}
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={directChecked || inheritedViaCat}
+                                disabled={inheritedViaCat && !directChecked}
+                                onChange={(e) =>
+                                  void toggleFormationEnrollment(
+                                    student.id,
+                                    f.id,
+                                    e.target.checked,
+                                  )
+                                }
+                                className="h-4 w-4 accent-[var(--accent)] disabled:opacity-60"
+                              />
+                              <span className="min-w-0">
+                                <span className="block truncate font-semibold">{f.title}</span>
+                                <span className="block text-[10px] text-[var(--muted)]">
+                                  {count} {count === 1 ? 'curso incluído' : 'cursos incluídos'}
+                                  {inheritedViaCat ? ' • Herdado da categoria' : ''}
+                                </span>
+                              </span>
+                            </span>
+                          </label>
+                        );
+                      })}
+                      {activeFormations.length === 0 && (
+                        <span className="text-xs text-[var(--muted)]">
+                          Nenhuma formação ativa cadastrada.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Collapsible Standalone / Individual Courses Override */}
+                  <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 px-3 py-2">
                     <button
-                      key={course.id}
                       type="button"
-                      onClick={() => void toggleEnrollment(student.id, course.id, !enrolled)}
-                      className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
-                        enrolled
-                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                          : 'border-[var(--line)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--ink)]'
-                      }`}
+                      onClick={() =>
+                        setExpandedIndividual((prev) => ({
+                          ...prev,
+                          [student.id]: !prev[student.id],
+                        }))
+                      }
+                      className="flex w-full items-center justify-between text-xs font-semibold text-[var(--muted)] hover:text-[var(--ink)]"
                     >
-                      {enrolled ? '✓ ' : '+ '}
-                      {course.title}
+                      <span className="inline-flex items-center gap-1.5">
+                        {isIndividualOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                        <Layers className="h-3.5 w-3.5" />
+                        Cursos Avulsos / Controle Individual ({student.enrolled_courses.length} diretos
+                        {standaloneCourses.length > 0
+                          ? ` • ${standaloneCourses.length} sem formação`
+                          : ''}
+                        )
+                      </span>
+                      <span className="text-[11px] text-[var(--accent)]">
+                        {isIndividualOpen ? 'Ocultar' : 'Expandir'}
+                      </span>
                     </button>
-                  );
-                })}
-                {courses.length === 0 && (
-                  <span className="text-xs text-[var(--muted)]">Nenhum curso criado ainda.</span>
-                )}
-              </div>
-            </div>
+
+                    {isIndividualOpen && (
+                      <div className="mt-3 space-y-2.5 border-t border-[var(--line)] pt-2.5">
+                        <input
+                          type="search"
+                          value={courseFilter[student.id] || ''}
+                          onChange={(e) =>
+                            setCourseFilter((prev) => ({ ...prev, [student.id]: e.target.value }))
+                          }
+                          placeholder="Filtrar qualquer curso para liberação avulsa..."
+                          className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                        />
+                        <div className="flex max-h-48 flex-wrap gap-2 overflow-y-auto">
+                          {individualList.map((course) => {
+                            const enrolled = student.enrolled_courses.includes(course.id);
+                            return (
+                              <button
+                                key={course.id}
+                                type="button"
+                                onClick={() =>
+                                  void toggleEnrollment(student.id, course.id, !enrolled)
+                                }
+                                className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                                  enrolled
+                                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                                    : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+                                }`}
+                              >
+                                {enrolled ? '✓ ' : '+ '}
+                                {course.title}
+                              </button>
+                            );
+                          })}
+                          {individualList.length === 0 && (
+                            <span className="text-xs text-[var(--muted)]">
+                              {standaloneCourses.length === 0 && !q
+                                ? 'Todos os cursos já pertencem a formações ativas. Digite acima para buscar um curso específico.'
+                                : 'Nenhum curso encontrado com esse filtro.'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         ))}
 

@@ -16,13 +16,49 @@ jobs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="atelie-media")
 
 
 def allowed(user, course):
+    if user["role"] == "root":
+        return (
+            db()
+            .execute(
+                """SELECT 1 FROM courses c JOIN trails t ON t.id=c.trail_id
+                JOIN formations f ON f.id=t.formation WHERE c.id=? AND f.archived=0""",
+                (course,),
+            )
+            .fetchone()
+            is not None
+        )
+    uid = user["id"]
     return (
         db()
         .execute(
-            """SELECT 1 FROM courses c JOIN trails t ON t.id=c.trail_id
-            JOIN formations f ON f.id=t.formation WHERE c.id=? AND f.archived=0
-            AND (?='root' OR EXISTS(SELECT 1 FROM enrollments e WHERE e.user=? AND e.course=c.id))""",
-            (course, user["role"], user["id"]),
+            """SELECT 1 FROM courses c
+               JOIN trails t ON t.id=c.trail_id
+               JOIN formations f ON f.id=t.formation
+               WHERE c.id=? AND f.archived=0
+                 AND (
+                   EXISTS(SELECT 1 FROM enrollments e WHERE e.user=? AND e.course=c.id)
+                   OR EXISTS(SELECT 1 FROM formation_enrollments fe WHERE fe.user=? AND fe.formation=f.id)
+                   OR EXISTS(SELECT 1 FROM category_enrollments ce WHERE ce.user=? AND ce.category=f.category)
+                   OR EXISTS(
+                       SELECT 1 FROM formation_trails ft
+                       JOIN formations ff ON ff.id=ft.formation_id
+                       WHERE ft.trail_id=t.id AND ff.archived=0 AND (
+                           EXISTS(SELECT 1 FROM formation_enrollments fe2 WHERE fe2.user=? AND fe2.formation=ff.id)
+                           OR EXISTS(SELECT 1 FROM category_enrollments ce2 WHERE ce2.user=? AND ce2.category=ff.category)
+                       )
+                   )
+                   OR EXISTS(
+                       SELECT 1 FROM trail_courses tc
+                       JOIN trails tt ON tt.id=tc.trail_id
+                       JOIN formation_trails ft2 ON ft2.trail_id=tt.id
+                       JOIN formations ff2 ON ff2.id=ft2.formation_id
+                       WHERE tc.course_id=c.id AND ff2.archived=0 AND (
+                           EXISTS(SELECT 1 FROM formation_enrollments fe3 WHERE fe3.user=? AND fe3.formation=ff2.id)
+                           OR EXISTS(SELECT 1 FROM category_enrollments ce3 WHERE ce3.user=? AND ce3.category=ff2.category)
+                       )
+                   )
+                 )""",
+            (course, uid, uid, uid, uid, uid, uid, uid),
         )
         .fetchone()
         is not None
@@ -36,13 +72,19 @@ def require_course(course_id):
 
 def available_formations():
     if "available_formations" not in g:
+        uid = g.user["id"]
         g.available_formations = (
             db()
             .execute(
-                """SELECT f.* FROM formations f WHERE f.archived=0 AND (?='root' OR EXISTS(
-                SELECT 1 FROM trails t JOIN courses c ON c.trail_id=t.id
-                JOIN enrollments e ON e.course=c.id WHERE t.formation=f.id AND e.user=?)) ORDER BY f.id""",
-                (g.user["role"], g.user["id"]),
+                """SELECT f.* FROM formations f WHERE f.archived=0 AND (?='root' OR (
+                    EXISTS(SELECT 1 FROM formation_enrollments fe WHERE fe.user=? AND fe.formation=f.id)
+                    OR EXISTS(SELECT 1 FROM category_enrollments ce WHERE ce.user=? AND ce.category=f.category)
+                    OR EXISTS(
+                        SELECT 1 FROM trails t JOIN courses c ON c.trail_id=t.id
+                        JOIN enrollments e ON e.course=c.id WHERE t.formation=f.id AND e.user=?
+                    )
+                )) ORDER BY f.position, f.id""",
+                (g.user["role"], uid, uid, uid),
             )
             .fetchall()
         )
@@ -225,6 +267,7 @@ def delete_lesson_records(connection, lesson_id):
     )
     for table in ("study", "questions", "xp", "resources", "lesson_uploads", "media_jobs", "connection_reads"):
         connection.execute(f"DELETE FROM {table} WHERE lesson=?", (lesson_id,))
+    connection.execute("DELETE FROM subtitle_jobs WHERE lesson_id=?", (lesson_id,))
     connection.execute("DELETE FROM lessons WHERE id=?", (lesson_id,))
     return candidates
 
@@ -251,6 +294,7 @@ def delete_course_records(connection, course_id):
             candidates.extend([mod["cover"], mod["copilot_video"]])
     for table in ("modules", "enrollments", "lesson_uploads", "connection_courses"):
         connection.execute(f"DELETE FROM {table} WHERE course=?", (course_id,))
+    connection.execute("DELETE FROM subtitle_jobs WHERE course_id=?", (course_id,))
     connection.execute("DELETE FROM trail_courses WHERE course_id=?", (course_id,))
     connection.execute("DELETE FROM courses WHERE id=?", (course_id,))
     return candidates

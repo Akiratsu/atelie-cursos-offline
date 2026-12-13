@@ -40,6 +40,8 @@ export interface Formation {
   category: string;
   description: string;
   cover_alt: string;
+  position?: number;
+  source_folder?: string;
   archived: boolean;
   has_cover: boolean;
   has_mobile_cover: boolean;
@@ -100,6 +102,7 @@ export interface CourseSummary {
   trail_id: number;
   trail_section_id: number | null;
   position: number;
+  source_folder?: string;
   direct: boolean;
   display_mode: 'auto' | 'direct' | 'modules';
   level: string;
@@ -142,6 +145,7 @@ export interface PromptBlock {
 export interface ResourceLink {
   title: string;
   url: string;
+  description?: string;
 }
 
 export interface LessonResource {
@@ -248,19 +252,172 @@ export interface AdminUser {
   role: 'root' | 'aluno';
   active: boolean;
   enrolled_courses: number[];
+  enrolled_formations?: number[];
+  enrolled_categories?: string[];
 }
 
 export interface ScannedFolderItem {
+  aula_uid?: string;
   relative_path: string;
   video_path: string;
   title: string;
+  raw_stem?: string;
   module: string;
   topic?: string;
   duration: number;
   has_transcript_file: boolean;
   transcript_path: string | null;
   transcript_name?: string;
+  has_manifest_transcript?: boolean;
   attachments: string[];
+  links_count?: number;
+  prompts_count?: number;
+}
+
+export type ImportScope = 'auto' | 'course' | 'formation' | 'acervo';
+
+export interface FolderScanSummary {
+  formations: number;
+  courses: number;
+  lessons: number;
+  videos: number;
+  subtitles: number;
+  attachments: number;
+  links: number;
+  prompts: number;
+  copilots: number;
+  progress_users: number;
+  guided_trails: number;
+}
+
+export interface ScannedCoursePreview {
+  dir: string;
+  title: string;
+  group_title?: string;
+  has_manifest: boolean;
+  items: ScannedFolderItem[];
+  warnings: string[];
+  stats: {
+    lessons: number;
+    subtitles: number;
+    attachments: number;
+    links: number;
+    prompts: number;
+    copilots: number;
+    progress_users: number;
+  };
+}
+
+export interface ScannedFormationPreview {
+  dir: string;
+  title: string;
+  has_manifest: boolean;
+  guided_trails_count?: number;
+  courses: ScannedCoursePreview[];
+}
+
+export interface FolderScanTreeResponse {
+  root: string;
+  detected_scope: 'course' | 'formation' | 'acervo';
+  summary: FolderScanSummary;
+  formations: ScannedFormationPreview[];
+  items: ScannedFolderItem[];
+  warnings: string[];
+}
+
+export interface BackupSyncResult {
+  ok: boolean;
+  formations_synced: number;
+  courses_synced: number;
+  lessons_synced: number;
+  attachments_paired: number;
+  warnings: string[];
+}
+
+export interface BackupRestoreResult {
+  ok: boolean;
+  scope: 'course' | 'formation' | 'acervo';
+  formations_restored: number;
+  courses_restored: number;
+  lessons_restored: number;
+  attachments_restored: number;
+  formation_ids: number[];
+  course_ids: number[];
+}
+
+export type SubtitleTranslateProvider = 'argos_offline' | 'google_free' | 'google_official';
+
+export interface SubtitleStudioSettings {
+  autosubs_exe_path: string;
+  autosubs_detected_path: string;
+  autosubs_available: boolean;
+  autosubs_model: string;
+  autosubs_lang: string;
+  subtitle_translate_provider: SubtitleTranslateProvider;
+  google_translate_api_key_set: boolean;
+  google_translate_api_key_hint: string;
+}
+
+export interface ArgosPackageInfo {
+  from_code: string;
+  from_name: string;
+  to_code: string;
+  to_name: string;
+  installed?: boolean;
+  version?: string;
+}
+
+export interface SubtitleTrackFile {
+  name: string;
+  path: string;
+  ext: string;
+  lang: string;
+}
+
+export interface SubtitleLessonStatus {
+  id: number;
+  module_id: number;
+  title: string;
+  topic: string;
+  has_video: boolean;
+  video_exists: boolean;
+  video_name: string;
+  has_timed_transcript: boolean;
+  tracks: SubtitleTrackFile[];
+  languages: string[];
+  status_badge: 'none' | 'original' | 'translated';
+}
+
+export interface SubtitleJobItem {
+  id: number;
+  course_id: number;
+  course_title: string;
+  lesson_id: number;
+  lesson_title: string;
+  kind: 'generate' | 'translate';
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  provider: string;
+  model: string;
+  source_lang: string;
+  target_lang: string;
+  output_file: string;
+  progress: number;
+  detail: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SubtitleQueueStatus {
+  paused: boolean;
+  active_job: SubtitleJobItem | null;
+  queued_count: number;
+  running_count: number;
+  done_count: number;
+  error_count: number;
+  cancelled_count: number;
+  total_pending: number;
+  eta_seconds: number;
+  jobs: SubtitleJobItem[];
 }
 
 export interface StudentLibraryResponse {
@@ -348,7 +505,7 @@ export interface StudentLessonResponse {
   };
   course: { id: number; title: string; display_mode?: string; module_count?: number };
   module_topics?: string[];
-  trail: { id: number; title: string; position: number };
+  trail: { id: number; title: string; position: number; kind?: 'catalog' | 'trilha' };
   formation: { id: number; title: string };
   copilot: string;
   copilot_modal: {

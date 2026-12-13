@@ -1,0 +1,531 @@
+import { useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  DatabaseBackup,
+  FileArchive,
+  FolderOpen,
+  FolderSearch,
+  HardDrive,
+  Link2,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  Video,
+} from 'lucide-react';
+import { ApiError, apiFetch } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
+import type {
+  BackupRestoreResult,
+  BackupSyncResult,
+  FolderScanTreeResponse,
+  Formation,
+  ImportScope,
+} from '../../types';
+
+interface BackupPanelProps {
+  formations: Formation[];
+  onRestored: () => Promise<void> | void;
+  onJumpCourse?: (courseId: number) => void;
+  onJumpFormation?: (formationId: number) => void;
+}
+
+export function BackupPanel({
+  formations,
+  onRestored,
+  onJumpCourse,
+  onJumpFormation,
+}: BackupPanelProps) {
+  const { notify } = useAuth();
+
+  // Action 1: Force manifest sync
+  const [syncing, setSyncing] = useState(false);
+  const [syncResult, setSyncResult] = useState<BackupSyncResult | null>(null);
+
+  // Action 2: Restore from Windows folder
+  const [folder, setFolder] = useState('');
+  const [scope, setScope] = useState<ImportScope>('auto');
+  const [nestedMode, setNestedMode] = useState<'split' | 'internal' | 'join'>('split');
+  const [targetFormationId, setTargetFormationId] = useState<string>('');
+  const [picking, setPicking] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [scanPreview, setScanPreview] = useState<FolderScanTreeResponse | null>(null);
+  const [restoreResult, setRestoreResult] = useState<BackupRestoreResult | null>(null);
+  const [error, setError] = useState('');
+
+  const handleForceSync = async () => {
+    setSyncing(true);
+    setError('');
+    try {
+      const res = await apiFetch<BackupSyncResult>('/api/admin/backup/sync-manifests', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setSyncResult(res);
+      notify(
+        `Manifestos sincronizados: ${res.formations_synced} formação(ões) e ${res.courses_synced} curso(s)!`,
+        'success',
+      );
+      await onRestored();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Erro ao sincronizar manifestos.';
+      setError(msg);
+      notify(msg, 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const runScan = async (targetFolder: string, nextScope: ImportScope = scope) => {
+    if (!targetFolder.trim()) {
+      setError('Informe ou selecione o caminho da pasta no Windows.');
+      return;
+    }
+    setError('');
+    setRestoreResult(null);
+    setScanning(true);
+    try {
+      const res = await apiFetch<FolderScanTreeResponse>('/api/admin/backup/scan-restore', {
+        method: 'POST',
+        body: JSON.stringify({
+          folder: targetFolder,
+          scope: nextScope,
+          nested_mode: nestedMode,
+        }),
+      });
+      setFolder(res.root);
+      setScanPreview(res);
+    } catch (err) {
+      setScanPreview(null);
+      setError(err instanceof ApiError ? err.message : 'Erro ao escanear pasta de backup.');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handlePickFolder = async () => {
+    setError('');
+    setPicking(true);
+    try {
+      const picked = await apiFetch<{ ok: boolean; path: string; cancelled: boolean }>(
+        '/api/admin/courses/pick-folder',
+        { method: 'POST', body: JSON.stringify({}) },
+      );
+      if (picked.cancelled || !picked.path) return;
+      setFolder(picked.path);
+      await runScan(picked.path, scope);
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : 'Não foi possível abrir o seletor de pastas. Cole o caminho manualmente.',
+      );
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!folder.trim()) return;
+    setError('');
+    setRestoring(true);
+    try {
+      const res = await apiFetch<BackupRestoreResult>('/api/admin/backup/restore', {
+        method: 'POST',
+        body: JSON.stringify({
+          folder,
+          scope: scanPreview?.detected_scope || scope,
+          nested_mode: nestedMode,
+          target_formation_id: targetFormationId ? Number(targetFormationId) : undefined,
+        }),
+      });
+      setRestoreResult(res);
+      notify(
+        `Restauração concluída: ${res.courses_restored} curso(s), ${res.lessons_restored} aula(s) e ${res.attachments_restored} anexo(s)!`,
+        'success',
+      );
+      window.dispatchEvent(new Event('atelie:formations-changed'));
+      await onRestored();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Erro ao restaurar acervo.';
+      setError(msg);
+      notify(msg, 'error');
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const activeFormations = formations.filter((f) => !f.archived);
+
+  const scopeLabel = (s: 'course' | 'formation' | 'acervo') =>
+    s === 'acervo'
+      ? 'Acervo Raiz (Múltiplas Formações)'
+      : s === 'formation'
+        ? 'Formação Completa (Múltiplos Cursos)'
+        : 'Curso Individual';
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 className="flex items-center gap-2 text-lg font-bold text-[var(--ink)]">
+              <DatabaseBackup className="h-5 w-5 text-[var(--accent)]" />
+              Backup Vivo Auto-Contido &amp; Restauração do Zero
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">
+              O sistema de arquivos do Windows é a Fonte Única da Verdade (sem duplicar vídeos).
+              Cada Formação armazena <code>_formacao_meta.json</code> e cada Curso armazena{' '}
+              <code>_curso_meta.json</code> com títulos limpos, ordem exata, anexos (.rar, .zip,
+              .pdf), links externos, Copiloto IA, prompts e progresso do aluno.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-300">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            Restauração Idempotente
+          </span>
+        </div>
+      </div>
+
+      {error && (
+        <div className="flex items-start gap-2.5 rounded-2xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-[var(--danger)]">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {/* Action 1: Force Sync Manifests */}
+      <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
+              <HardDrive className="h-4 w-4 text-[var(--accent)]" />
+              1. Forçar Sincronização de Manifestos (Gerar Backup Auto-Contido)
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">
+              Varre todo o catálogo no SQLite atual, pareia novos arquivos irmãos (.rar, .zip, .7z,
+              .pdf, legendas) encontrados nas pastas e grava imediatamente os arquivos{' '}
+              <code>_formacao_meta.json</code> e <code>_curso_meta.json</code> no disco.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={() => void handleForceSync()}
+            className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
+            {syncing ? 'Sincronizando...' : 'Forçar Sincronização de Manifestos'}
+          </button>
+        </div>
+
+        {syncResult && (
+          <div className="space-y-3 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4">
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="h-4 w-4" />
+                Backup vivo atualizado no Windows!
+              </span>
+              <span className="text-[var(--ink)]">
+                <strong>{syncResult.formations_synced}</strong> formação(ões)
+              </span>
+              <span className="text-[var(--ink)]">
+                <strong>{syncResult.courses_synced}</strong> curso(s)
+              </span>
+              <span className="text-[var(--ink)]">
+                <strong>{syncResult.lessons_synced}</strong> aula(s) verificada(s)
+              </span>
+              <span className="text-[var(--ink)]">
+                <strong>{syncResult.attachments_paired}</strong> novo(s) anexo(s) pareado(s)
+              </span>
+            </div>
+            {syncResult.warnings.length > 0 && (
+              <div className="space-y-1 border-t border-amber-500/20 pt-2 text-[11px] text-amber-600 dark:text-amber-300">
+                {syncResult.warnings.map((w, idx) => (
+                  <p key={idx}>• {w}</p>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Action 2: Restore Folder from Scratch */}
+      <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
+              <RotateCcw className="h-4 w-4 text-[var(--accent)]" />
+              2. Restaurar Pasta do Zero (Recuperação de Acervo)
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">
+              Aponte para uma pasta de <strong>Curso</strong>, <strong>Formação</strong> ou{' '}
+              <strong>Acervo completo</strong>. Os manifestos serão validados antes de reconstruir o
+              SQLite sem duplicar registros.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={picking || scanning || restoring}
+            onClick={() => void handlePickFolder()}
+            className="inline-flex items-center gap-2 rounded-xl border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-4 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+          >
+            <FolderOpen className="h-4 w-4" />
+            {picking ? 'Aguardando seleção...' : 'Selecionar Pasta no Windows'}
+          </button>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[1fr_220px_200px_auto]">
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              Caminho da Pasta (Curso, Formação ou Acervo)
+            </span>
+            <input
+              type="text"
+              value={folder}
+              onChange={(e) => setFolder(e.target.value)}
+              placeholder="Ex: D:\Cursos\AcervoCompleto"
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+            />
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              Tipo de Pasta
+            </span>
+            <select
+              value={scope}
+              onChange={(e) => {
+                const next = e.target.value as ImportScope;
+                setScope(next);
+                if (folder.trim()) void runScan(folder, next);
+              }}
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            >
+              <option value="auto">Detectar automaticamente</option>
+              <option value="acervo">Acervo Raiz (Várias Formações)</option>
+              <option value="formation">Formação Completa (Vários Cursos)</option>
+              <option value="course">Curso Individual</option>
+            </select>
+          </label>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+              Subpastas (sem manifesto)
+            </span>
+            <select
+              value={nestedMode}
+              onChange={(e) => setNestedMode(e.target.value as 'split' | 'internal' | 'join')}
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+            >
+              <option value="split">Sessões + Módulos Internos</option>
+              <option value="internal">1 Sessão (Módulos Internos)</option>
+              <option value="join">Juntar subpastas como Sessões</option>
+            </select>
+          </label>
+
+          <div className="flex items-end">
+            <button
+              type="button"
+              disabled={scanning || restoring || !folder.trim()}
+              onClick={() => void runScan(folder)}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-4 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50"
+            >
+              <FolderSearch className="h-4 w-4 text-[var(--accent)]" />
+              {scanning ? 'Validando...' : 'Validar & Pré-visualizar'}
+            </button>
+          </div>
+        </div>
+
+        {/* Preview Summary */}
+        {scanPreview && (
+          <div className="space-y-4 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/20 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-bold text-white">
+                  {scopeLabel(scanPreview.detected_scope)}
+                </span>
+                <span className="truncate text-xs font-medium text-[var(--muted)]">
+                  {scanPreview.root}
+                </span>
+              </div>
+              {scanPreview.detected_scope === 'course' && activeFormations.length > 0 && (
+                <select
+                  value={targetFormationId}
+                  onChange={(e) => setTargetFormationId(e.target.value)}
+                  className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--ink)]"
+                >
+                  <option value="">Formação padrão (automática)</option>
+                  {activeFormations.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      Restaurar em: {f.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-6">
+              {[
+                { label: 'Formações', value: scanPreview.summary.formations, icon: Sparkles },
+                { label: 'Cursos', value: scanPreview.summary.courses, icon: HardDrive },
+                { label: 'Vídeos / Aulas', value: scanPreview.summary.videos, icon: Video },
+                {
+                  label: 'Anexos (.rar/.zip/.pdf)',
+                  value: scanPreview.summary.attachments,
+                  icon: FileArchive,
+                },
+                { label: 'Links Externos', value: scanPreview.summary.links, icon: Link2 },
+                {
+                  label: 'Prompts & Copilotos',
+                  value: scanPreview.summary.prompts + scanPreview.summary.copilots,
+                  icon: Sparkles,
+                },
+              ].map((stat) => {
+                const Icon = stat.icon;
+                return (
+                  <div
+                    key={stat.label}
+                    className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3"
+                  >
+                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+                      <Icon className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      <span>{stat.label}</span>
+                    </div>
+                    <p className="mt-1 text-lg font-bold text-[var(--ink)]">{stat.value}</p>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap gap-3 text-[11px] text-[var(--muted)]">
+              <span>
+                Legendas encontradas: <strong className="text-[var(--ink)]">{scanPreview.summary.subtitles}</strong>
+              </span>
+              <span>•</span>
+              <span>
+                Trilhas Guiadas nos manifestos:{' '}
+                <strong className="text-[var(--ink)]">{scanPreview.summary.guided_trails}</strong>
+              </span>
+              <span>•</span>
+              <span>
+                Perfis com progresso salvo:{' '}
+                <strong className="text-[var(--ink)]">{scanPreview.summary.progress_users}</strong>
+              </span>
+            </div>
+
+            {/* Detailed formations/courses tree */}
+            <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
+              {scanPreview.formations.map((f, fIdx) => (
+                <div
+                  key={`${f.dir}-${fIdx}`}
+                  className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[var(--ink)]">
+                      {f.title} ({f.courses.length} {f.courses.length === 1 ? 'curso' : 'cursos'})
+                    </span>
+                    {scanPreview.detected_scope !== 'course' && (
+                      <span
+                        className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                          f.has_manifest
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        {f.has_manifest ? '_formacao_meta.json OK' : 'Sem manifesto (Natural Sort)'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid gap-1.5 sm:grid-cols-2">
+                    {f.courses.map((c, cIdx) => (
+                      <div
+                        key={`${c.dir}-${cIdx}`}
+                        className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg)] px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-[var(--ink)]">{c.title}</p>
+                          <p className="text-[10px] text-[var(--muted)]">
+                            {c.stats.lessons} aulas • {c.stats.attachments} anexos • {c.stats.links}{' '}
+                            links
+                          </p>
+                        </div>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                            c.has_manifest
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-500/15 text-[var(--muted)]'
+                          }`}
+                        >
+                          {c.has_manifest ? '_curso_meta.json' : 'Pasta bruta'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {scanPreview.warnings.length > 0 && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+                <p className="font-bold">Avisos de validação:</p>
+                {scanPreview.warnings.slice(0, 8).map((w, i) => (
+                  <p key={i}>• {w}</p>
+                ))}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => void handleConfirmRestore()}
+                className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              >
+                <RotateCcw className={`h-4 w-4 ${restoring ? 'animate-spin' : ''}`} />
+                {restoring ? 'Restaurando no SQLite...' : 'Confirmar Restauração do Zero'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {restoreResult && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3 text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              <span>
+                Restaurado: <strong>{restoreResult.formations_restored}</strong> formação(ões),{' '}
+                <strong>{restoreResult.courses_restored}</strong> curso(s),{' '}
+                <strong>{restoreResult.lessons_restored}</strong> aula(s),{' '}
+                <strong>{restoreResult.attachments_restored}</strong> anexo(s).
+              </span>
+            </div>
+            <div className="flex gap-2">
+              {restoreResult.formation_ids[0] && onJumpFormation && (
+                <button
+                  type="button"
+                  onClick={() => onJumpFormation(restoreResult.formation_ids[0])}
+                  className="rounded-lg bg-[var(--surface)] px-3 py-1 font-semibold text-[var(--accent)] border border-[var(--line)]"
+                >
+                  Abrir Formação
+                </button>
+              )}
+              {restoreResult.course_ids[0] && onJumpCourse && (
+                <button
+                  type="button"
+                  onClick={() => onJumpCourse(restoreResult.course_ids[0])}
+                  className="rounded-lg bg-[var(--surface)] px-3 py-1 font-semibold text-[var(--accent)] border border-[var(--line)]"
+                >
+                  Abrir Curso
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -985,10 +985,16 @@ export function CourseWorkspace({
     if (oldIdx === -1 || newIdx === -1) return;
     const reordered = arrayMove(detail.modules, oldIdx, newIdx);
     setDetail({ ...detail, modules: reordered });
-    await apiFetch('/api/admin/modules/reorder', {
-      method: 'POST',
-      body: JSON.stringify({ ordered_ids: reordered.map((m) => m.id) }),
-    });
+    try {
+      await apiFetch('/api/admin/modules/reorder', {
+        method: 'POST',
+        body: JSON.stringify({ ordered_ids: reordered.map((m) => m.id) }),
+      });
+      await loadCourse();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao reordenar sessões.', 'error');
+      await loadCourse();
+    }
   };
 
   const handleReorderLessons = async (moduleId: number, orderedIds: number[]) => {
@@ -998,10 +1004,16 @@ export function CourseWorkspace({
       .map((l) => (orderMap.has(l.id) ? { ...l, position: orderMap.get(l.id)! } : l))
       .sort((a, b) => a.position - b.position);
     setDetail({ ...detail, lessons: updatedLessons });
-    await apiFetch('/api/admin/lessons/reorder', {
-      method: 'POST',
-      body: JSON.stringify({ module_id: moduleId, ordered_ids: orderedIds }),
-    });
+    try {
+      await apiFetch('/api/admin/lessons/reorder', {
+        method: 'POST',
+        body: JSON.stringify({ module_id: moduleId, ordered_ids: orderedIds }),
+      });
+      await loadCourse();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao reordenar aulas.', 'error');
+      await loadCourse();
+    }
   };
 
   const handleConfirmDelete = async () => {
@@ -1088,6 +1100,7 @@ export function CourseWorkspace({
       await loadCourse();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Erro ao reordenar seções.', 'error');
+      await loadCourse();
     }
   };
 

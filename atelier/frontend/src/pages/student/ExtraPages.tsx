@@ -1,5 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, Calendar, Check, Copy, Cpu, Palette, Plus, Settings, Trash2, Trophy } from 'lucide-react';
+import {
+  Bot,
+  Calendar,
+  Check,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  Palette,
+  Plug,
+  Plus,
+  RefreshCw,
+  Settings,
+  Trash2,
+  Trophy,
+} from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { ApiError, apiFetch } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
@@ -157,29 +171,54 @@ export function ProfilePage() {
   const { notify } = useAuth();
   const [courses, setCourses] = useState<Array<{ id: number; title: string }>>([]);
   const [connections, setConnections] = useState<
-    Array<{ id: number; name: string; today: number; last_used: string | null; revoked: boolean }>
+    Array<{
+      id: number;
+      name: string;
+      today: number;
+      created?: string;
+      last_used: string | null;
+      revoked: boolean;
+      all_courses?: boolean;
+      course_count?: number;
+    }>
   >([]);
+  const [todayTotalReads, setTodayTotalReads] = useState(0);
   const [config, setConfig] = useState<string | null>(null);
+  const [httpConfig, setHttpConfig] = useState<string | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [mcpMeta, setMcpMeta] = useState<{
     python: string;
     script: string;
     data: string;
     port: string;
+    http_url?: string;
+    tools_count?: number;
   } | null>(null);
-  const [clientTab, setClientTab] = useState<'claude' | 'codex' | 'json'>('claude');
+  const [transportTab, setTransportTab] = useState<'http' | 'stdio'>('http');
+  const [clientTab, setClientTab] = useState<'claude' | 'cursor' | 'codex'>('claude');
+  const [scopeMode, setScopeMode] = useState<'all' | 'custom'>('all');
+  const [customFormOpen, setCustomFormOpen] = useState(false);
   const [name, setName] = useState('');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
-  const [copied, setCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [testingMcp, setTestingMcp] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    tools?: string[];
+  } | null>(null);
 
   const load = () =>
     apiFetch<{
       courses: typeof courses;
       connections: typeof connections;
+      today_total_reads?: number;
       mcp_meta?: typeof mcpMeta;
     }>('/api/student/profile').then((res) => {
       setCourses(res.courses);
       setConnections(res.connections);
+      if (typeof res.today_total_reads === 'number') setTodayTotalReads(res.today_total_reads);
       if (res.mcp_meta) setMcpMeta(res.mcp_meta);
     });
 
@@ -187,223 +226,612 @@ export function ProfilePage() {
     void load();
   }, []);
 
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const copyText = async (key: string, value: string) => {
+    await navigator.clipboard.writeText(value);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1600);
+  };
+
+  const createConnection = async (opts: { allCourses: boolean; connName: string; ids: number[] }) => {
+    setCreating(true);
     try {
       const res = await apiFetch<{
         config: string | null;
+        http_config?: string | null;
         token: string | null;
         mcp_meta?: typeof mcpMeta;
       }>('/api/student/profile', {
         method: 'POST',
-        body: JSON.stringify({ name: name.trim(), course_ids: selectedIds }),
+        body: JSON.stringify({
+          name: opts.connName.trim(),
+          all_courses: opts.allCourses,
+          course_ids: opts.ids,
+        }),
       });
       setConfig(res.config);
+      setHttpConfig(res.http_config || null);
       setToken(res.token);
       if (res.mcp_meta) setMcpMeta(res.mcp_meta);
       setName('');
       setSelectedIds([]);
-      notify('Conexão MCP gerada!', 'success');
+      setCustomFormOpen(false);
+      notify('Chave MCP gerada! Copie os comandos abaixo para conectar seu agente.', 'success');
       await load();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Erro ao criar conexão.', 'error');
+    } finally {
+      setCreating(false);
     }
   };
 
-  const activeSnippet = (() => {
-    if (!config || !token || !mcpMeta) return config || '';
-    if (clientTab === 'claude') {
-      return `claude mcp add atelie --scope user -e ATELIER_MCP_TOKEN="${token}" -e ATELIER_DATA="${mcpMeta.data}" -e ATELIER_PORT="${mcpMeta.port}" -- "${mcpMeta.python}" "${mcpMeta.script}"`;
+  const handleTestMcp = async (connectionId?: number) => {
+    setTestingMcp(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        connection_name: string;
+        scope: string;
+        courses_count: number;
+        tools_count: number;
+        tools: string[];
+        http_url: string;
+      }>('/api/student/profile/test-mcp', {
+        method: 'POST',
+        body: JSON.stringify(connectionId ? { connection_id: connectionId } : {}),
+      });
+      setTestResult({
+        ok: res.ok,
+        message: `${res.connection_name}: ${res.tools_count} tools ativas · ${res.scope} · HTTP ${res.http_url}`,
+        tools: res.tools,
+      });
+      notify('Servidor MCP testado com sucesso!', 'success');
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Falha ao testar servidor MCP.';
+      setTestResult({ ok: false, message: msg });
+      notify(msg, 'error');
+    } finally {
+      setTestingMcp(false);
     }
-    if (clientTab === 'codex') {
-      const esc = (s: string) => s.replace(/\\/g, '\\\\');
-      return `# Cole em ~/.codex/config.toml\n[mcp_servers.atelie]\ncommand = "${esc(mcpMeta.python)}"\nargs = ["${esc(mcpMeta.script)}"]\n\n[mcp_servers.atelie.env]\nATELIER_MCP_TOKEN = "${token}"\nATELIER_DATA = "${esc(mcpMeta.data)}"\nATELIER_PORT = "${mcpMeta.port}"`;
-    }
-    return config;
-  })();
+  };
 
+  const httpUrl =
+    mcpMeta?.http_url || `${window.location.origin.replace(/\/$/, '')}/mcp`;
+  const effectiveToken = token || '<SEU_TOKEN_MCP>';
+  const activeCount = connections.filter((c) => !c.revoked).length;
   const allSelected = courses.length > 0 && selectedIds.length === courses.length;
 
+  const claudeHttpCmd = `claude mcp add --transport http atelie ${httpUrl} --header "Authorization: Bearer ${effectiveToken}"`;
+  const claudeStdioCmd = mcpMeta
+    ? `claude mcp add atelie --scope user -e ATELIER_MCP_TOKEN="${effectiveToken}" -e ATELIER_DATA="${mcpMeta.data}" -e ATELIER_PORT="${mcpMeta.port}" -- "${mcpMeta.python}" "${mcpMeta.script}"`
+    : `claude mcp add atelie --scope user -e ATELIER_MCP_TOKEN="${effectiveToken}" -- python mcp_server.py`;
+
+  const cursorHttpJson =
+    httpConfig ||
+    JSON.stringify(
+      {
+        mcpServers: {
+          atelie: {
+            url: httpUrl,
+            headers: {
+              Authorization: `Bearer ${effectiveToken}`,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+
+  const cursorStdioJson =
+    config ||
+    JSON.stringify(
+      {
+        mcpServers: {
+          atelie: {
+            command: mcpMeta?.python || 'python',
+            args: [mcpMeta?.script || 'mcp_server.py'],
+            env: {
+              ATELIER_MCP_TOKEN: effectiveToken,
+              ATELIER_DATA: mcpMeta?.data || './dados',
+              ATELIER_PORT: mcpMeta?.port || '8765',
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+
+  const esc = (s: string) => s.replace(/\\/g, '\\\\');
+  const codexHttpToml = `# Cole em ~/.codex/config.toml\n[mcp_servers.atelie]\nurl = "${httpUrl}"\nhttp_headers = { Authorization = "Bearer ${effectiveToken}" }`;
+  const codexStdioToml = `# Cole em ~/.codex/config.toml\n[mcp_servers.atelie]\ncommand = "${esc(mcpMeta?.python || 'python')}"\nargs = ["${esc(mcpMeta?.script || 'mcp_server.py')}"]\n\n[mcp_servers.atelie.env]\nATELIER_MCP_TOKEN = "${effectiveToken}"\nATELIER_DATA = "${esc(mcpMeta?.data || './dados')}"\nATELIER_PORT = "${mcpMeta?.port || '8765'}"`;
+
   return (
-    <div className="mx-auto max-w-4xl space-y-6 px-4 py-8 sm:px-6">
-      <div>
-        <h1 className="flex items-center gap-2 text-2xl font-bold text-[var(--ink)]">
-          <Cpu className="h-6 w-6 text-[var(--accent)]" />
-          Conexões de IA (MCP Local)
-        </h1>
-        <p className="mt-1 text-sm text-[var(--muted)]">
-          Conecte o <strong>Claude Code</strong>, <strong>OpenAI Codex CLI</strong>,{' '}
-          <strong>Cursor</strong> ou qualquer agente MCP local às transcrições, prompts e arquivos
-          das suas aulas.
-        </p>
-      </div>
-
-      {config && (
-        <div className="space-y-3 rounded-2xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-bold text-[var(--ink)]">
-              Configuração MCP (credencial exibida uma única vez)
-            </h2>
+    <div className="mx-auto max-w-[1216px] space-y-6 px-4 py-8 sm:px-6">
+      {/* Card 1 — Conexões de IA (ibe.IA layout + 1-click Local Conector) */}
+      <section className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-6 shadow-sm">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h1 className="flex items-center gap-2 text-lg font-semibold text-[var(--ink)]">
+              <Plug className="h-5 w-5 text-[var(--accent)]" />
+              Conexões de IA
+            </h1>
+            <p className="mt-1 text-sm text-[var(--muted)]">
+              Conecte seu assistente de IA (Claude Code, Codex, Cursor, Antigravity e outros) aos
+              seus cursos offline.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={async () => {
-                await navigator.clipboard.writeText(activeSnippet);
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1500);
-              }}
-              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white"
+              onClick={() => void handleTestMcp()}
+              disabled={testingMcp}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3.5 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] disabled:opacity-60"
             >
-              {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? 'Copiado!' : 'Copiar'}
+              <RefreshCw className={`h-3.5 w-3.5 ${testingMcp ? 'animate-spin' : ''}`} />
+              {testingMcp ? 'Testando...' : 'Testar MCP Local'}
             </button>
-          </div>
-
-          <div className="flex flex-wrap gap-1.5">
-            {[
-              { id: 'claude' as const, label: 'Claude Code (CLI)' },
-              { id: 'codex' as const, label: 'Codex CLI (config.toml)' },
-              { id: 'json' as const, label: 'Cursor / Antigravity (JSON)' },
-            ].map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setClientTab(t.id)}
-                className={`rounded-lg px-3 py-1 text-xs font-semibold ${
-                  clientTab === t.id
-                    ? 'bg-[var(--accent)] text-white'
-                    : 'bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-
-          <pre className="overflow-auto rounded-xl bg-[var(--surface)] p-3.5 font-mono text-xs text-[var(--ink)]">
-            {activeSnippet}
-          </pre>
-        </div>
-      )}
-
-      <form
-        onSubmit={handleCreate}
-        className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-base font-bold text-[var(--ink)]">Nova Conexão MCP</h2>
-          {courses.length > 0 && (
             <button
               type="button"
+              disabled={creating}
               onClick={() =>
-                setSelectedIds(allSelected ? [] : courses.map((c) => c.id))
+                void createConnection({
+                  allCourses: true,
+                  connName: `Conector Geral (${new Date().toLocaleDateString('pt-BR')})`,
+                  ids: [],
+                })
               }
-              className="text-xs font-semibold text-[var(--accent)] hover:underline"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 text-xs font-semibold text-white transition hover:bg-[var(--accent-hover)] disabled:opacity-60"
             >
-              {allSelected ? 'Desmarcar todos' : 'Selecionar todos os cursos'}
+              <Plus className="h-3.5 w-3.5" />
+              {creating ? 'Gerando...' : 'Gerar Chave (Todos os Cursos)'}
             </button>
+          </div>
+        </div>
+
+        <div className="mt-5 space-y-2">
+          <label className="block text-xs font-semibold text-[var(--ink)]">
+            Endereço do conector (HTTP Local)
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="min-w-0 flex-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 font-mono text-xs text-[var(--ink)]">
+              {httpUrl}
+            </div>
+            <button
+              type="button"
+              onClick={() => void copyText('endpoint-url', httpUrl)}
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-4 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)]"
+            >
+              {copiedKey === 'endpoint-url' ? (
+                <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              {copiedKey === 'endpoint-url' ? 'Copiado' : 'Copiar'}
+            </button>
+          </div>
+          <p className="pt-1 text-xs text-[var(--muted)]">
+            {activeCount} {activeCount === 1 ? 'conexão ativa' : 'conexões ativas'} ·{' '}
+            {todayTotalReads} {todayTotalReads === 1 ? 'aula lida hoje' : 'aulas lidas hoje'} ·{' '}
+            Sem limite artificial local (cursos novos entram automaticamente no modo{' '}
+            <strong>Todos os Cursos</strong>).
+          </p>
+        </div>
+
+        {testResult && (
+          <div
+            className={`mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs ${
+              testResult.ok
+                ? 'border-[var(--success)]/40 bg-emerald-500/10 text-[var(--success)]'
+                : 'border-[var(--danger)]/40 bg-red-500/10 text-[var(--danger)]'
+            }`}
+          >
+            <span className="flex items-center gap-2 font-medium">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              {testResult.message}
+            </span>
+          </div>
+        )}
+
+        {token && (
+          <div className="mt-4 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[var(--ink)]">
+                Token gerado (exibido apenas desta vez — já preenchido nos comandos abaixo):
+              </span>
+              <button
+                type="button"
+                onClick={() => void copyText('raw-token', token)}
+                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white"
+              >
+                {copiedKey === 'raw-token' ? (
+                  <Check className="h-3 w-3" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                {copiedKey === 'raw-token' ? 'Copiado' : 'Copiar Token'}
+              </button>
+            </div>
+            <p className="mt-1.5 break-all font-mono text-xs text-[var(--ink)]">{token}</p>
+          </div>
+        )}
+
+        <div className="mt-4 border-t border-[var(--line)] pt-3">
+          <button
+            type="button"
+            onClick={() => setCustomFormOpen((v) => !v)}
+            className="text-xs font-semibold text-[var(--accent)] hover:underline"
+          >
+            {customFormOpen
+              ? '− Ocultar criação personalizada'
+              : '+ Criar conexão nomeada ou restringir a cursos específicos'}
+          </button>
+
+          {customFormOpen && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void createConnection({
+                  allCourses: scopeMode === 'all',
+                  connName: name,
+                  ids: selectedIds,
+                });
+              }}
+              className="mt-3 space-y-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[var(--ink)]">Nova Conexão MCP</span>
+                <div className="inline-flex rounded-lg bg-[var(--surface-muted)] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setScopeMode('all')}
+                    className={`rounded-md px-2.5 py-1 font-semibold ${
+                      scopeMode === 'all'
+                        ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                        : 'text-[var(--muted)]'
+                    }`}
+                  >
+                    Todos os cursos (automático)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScopeMode('custom')}
+                    className={`rounded-md px-2.5 py-1 font-semibold ${
+                      scopeMode === 'custom'
+                        ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                        : 'text-[var(--muted)]'
+                    }`}
+                  >
+                    Cursos selecionados
+                  </button>
+                </div>
+              </div>
+
+              <input
+                type="text"
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Nome do agente ou IDE (ex: Claude Code PC, Codex Local, Cursor)"
+                className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+              />
+
+              {scopeMode === 'custom' && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-[var(--muted)]">
+                      Selecione os cursos visíveis para esta chave:
+                    </span>
+                    {courses.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedIds(allSelected ? [] : courses.map((c) => c.id))}
+                        className="font-semibold text-[var(--accent)] hover:underline"
+                      >
+                        {allSelected ? 'Desmarcar todos' : 'Selecionar todos'}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex max-h-48 flex-wrap gap-2 overflow-y-auto">
+                    {courses.map((c) => {
+                      const active = selectedIds.includes(c.id);
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() =>
+                            setSelectedIds((prev) =>
+                              active ? prev.filter((id) => id !== c.id) : [...prev, c.id],
+                            )
+                          }
+                          className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                            active
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)]'
+                          }`}
+                        >
+                          {active ? '✓ ' : '+ '}
+                          {c.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={creating || (scopeMode === 'custom' && !selectedIds.length)}
+                className="rounded-lg bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                Gerar credencial MCP
+              </button>
+            </form>
           )}
         </div>
-        <input
-          type="text"
-          required
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder="Nome do agente ou IDE (ex: Claude Code PC, Codex Local)"
-          className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)]"
-        />
-        <div className="flex flex-wrap gap-2">
-          {courses.map((c) => {
-            const active = selectedIds.includes(c.id);
-            return (
+      </section>
+
+      {/* Card 2 — Como conectar (ibe.IA format: HTTP Local + stdio fallback) */}
+      <section className="space-y-5 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-6 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-[var(--ink)]">Como conectar</h2>
+            <p className="text-xs text-[var(--muted)]">
+              {token
+                ? 'Seus comandos abaixo já estão prontos com a chave recém-gerada.'
+                : 'Gere uma chave acima para substituir automaticamente <SEU_TOKEN_MCP>.'}
+            </p>
+          </div>
+          <div className="inline-flex rounded-lg bg-[var(--surface-muted)] p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setTransportTab('http')}
+              className={`rounded-md px-3 py-1 font-semibold transition ${
+                transportTab === 'http'
+                  ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                  : 'text-[var(--muted)] hover:text-[var(--ink)]'
+              }`}
+            >
+              HTTP Local (estilo ibe.IA)
+            </button>
+            <button
+              type="button"
+              onClick={() => setTransportTab('stdio')}
+              className={`rounded-md px-3 py-1 font-semibold transition ${
+                transportTab === 'stdio'
+                  ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                  : 'text-[var(--muted)] hover:text-[var(--ink)]'
+              }`}
+            >
+              Stdio Local (offline sem servidor)
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-4 text-sm">
+          <div>
+            <h3 className="font-semibold text-[var(--ink)]">Claude Desktop (App) e Antigravity</h3>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">
+              Cole o bloco <code>mcpServers</code> na configuração de conectores MCP (para desktop
+              local use a aba <strong>Stdio Local</strong> caso o app não aceite HTTP em{' '}
+              <code>127.0.0.1</code>). ChatGPT Web / claude.ai Web exigem túnel HTTPS público para
+              alcançar sua máquina local.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="font-semibold text-[var(--ink)]">Claude Code (CLI)</h3>
+                <p className="text-xs text-[var(--muted)]">
+                  Rode o comando abaixo no terminal do seu projeto ou globalmente:
+                </p>
+              </div>
               <button
-                key={c.id}
                 type="button"
                 onClick={() =>
-                  setSelectedIds((prev) =>
-                    active ? prev.filter((id) => id !== c.id) : [...prev, c.id],
+                  void copyText(
+                    'claude-cmd',
+                    transportTab === 'http' ? claudeHttpCmd : claudeStdioCmd,
                   )
                 }
-                className={`rounded-xl border px-3 py-1.5 text-xs font-medium ${
-                  active
-                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                    : 'border-[var(--line)] bg-[var(--bg)] text-[var(--muted)]'
-                }`}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
               >
-                {active ? '✓ ' : '+ '}
-                {c.title}
+                {copiedKey === 'claude-cmd' ? (
+                  <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedKey === 'claude-cmd' ? 'Copiado' : 'Copiar'}
               </button>
-            );
-          })}
-        </div>
-        <button
-          type="submit"
-          disabled={!selectedIds.length}
-          className="rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
-        >
-          Gerar credencial MCP
-        </button>
-      </form>
+            </div>
+            <pre className="overflow-x-auto rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3 font-mono text-xs text-[var(--ink)]">
+              {transportTab === 'http' ? claudeHttpCmd : claudeStdioCmd}
+            </pre>
+          </div>
 
-      <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
-        <h2 className="mb-2 text-sm font-bold text-[var(--ink)]">
-          Ferramentas disponíveis para o seu Agente IA
-        </h2>
-        <div className="grid gap-2 text-xs text-[var(--muted)] sm:grid-cols-2">
-          <div>
-            <code className="font-semibold text-[var(--accent)]">listar_cursos</code> — Formações, trilhas e cursos
-          </div>
-          <div>
-            <code className="font-semibold text-[var(--accent)]">listar_aulas</code> — Módulos e aulas com status
-          </div>
-          <div>
-            <code className="font-semibold text-[var(--accent)]">buscar_conteudo</code> — Busca em transcrições e prompts
-          </div>
-          <div>
-            <code className="font-semibold text-[var(--accent)]">ler_aula</code> — Transcrição, prompts, tarefas e links
-          </div>
-          <div>
-            <code className="font-semibold text-[var(--accent)]">ler_recurso</code> — Lê arquivos anexos (.md, código, .txt)
-          </div>
-          <div>
-            <code className="font-semibold text-[var(--accent)]">preparar_projeto</code> — Pacote do Copiloto IA do módulo
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-semibold text-[var(--ink)]">
+                  Cursor, Codex CLI, Antigravity e outros editores
+                </h3>
+                <p className="text-xs text-[var(--muted)]">
+                  Adicione ao <code>mcp.json</code> (Cursor/Antigravity) ou <code>config.toml</code>{' '}
+                  (Codex):
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="inline-flex rounded-lg bg-[var(--surface-muted)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setClientTab('cursor')}
+                    className={`rounded-md px-2.5 py-1 font-semibold ${
+                      clientTab !== 'codex'
+                        ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                        : 'text-[var(--muted)]'
+                    }`}
+                  >
+                    mcp.json
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setClientTab('codex')}
+                    className={`rounded-md px-2.5 py-1 font-semibold ${
+                      clientTab === 'codex'
+                        ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs'
+                        : 'text-[var(--muted)]'
+                    }`}
+                  >
+                    Codex TOML
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const snippet =
+                      clientTab === 'codex'
+                        ? transportTab === 'http'
+                          ? codexHttpToml
+                          : codexStdioToml
+                        : transportTab === 'http'
+                          ? cursorHttpJson
+                          : cursorStdioJson;
+                    void copyText('editor-snippet', snippet);
+                  }}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                >
+                  {copiedKey === 'editor-snippet' ? (
+                    <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copiedKey === 'editor-snippet' ? 'Copiado' : 'Copiar'}
+                </button>
+              </div>
+            </div>
+            <pre className="overflow-x-auto rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3 font-mono text-xs text-[var(--ink)]">
+              {clientTab === 'codex'
+                ? transportTab === 'http'
+                  ? codexHttpToml
+                  : codexStdioToml
+                : transportTab === 'http'
+                  ? cursorHttpJson
+                  : cursorStdioJson}
+            </pre>
           </div>
         </div>
-      </div>
+      </section>
 
-      <div className="space-y-2 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
-        <h2 className="mb-2 text-base font-bold text-[var(--ink)]">Conexões Autorizadas</h2>
-        {connections.map((conn) => (
-          <div
-            key={conn.id}
-            className="flex items-center justify-between gap-3 rounded-xl bg-[var(--bg)] px-4 py-2.5 text-xs"
-          >
-            <span>
-              <strong>{conn.name}</strong> · {conn.today} leituras hoje ·{' '}
-              {conn.last_used || 'sem uso'}
-            </span>
-            {conn.revoked ? (
-              <span className="font-semibold text-[var(--danger)]">Revogada</span>
-            ) : (
-              <button
-                type="button"
-                onClick={async () => {
-                  await apiFetch('/api/student/profile', {
-                    method: 'POST',
-                    body: JSON.stringify({ action: 'revoke', id: conn.id }),
-                  });
-                  await load();
-                }}
-                className="rounded-lg border border-red-500/30 px-2.5 py-1 font-semibold text-[var(--danger)]"
-              >
-                Revogar
-              </button>
-            )}
-          </div>
-        ))}
+      {/* Card 3 — Suas conexões (ibe.IA layout) */}
+      <section className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-6 shadow-sm">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold text-[var(--ink)]">Suas conexões</h2>
+          <span className="text-xs text-[var(--muted)]">
+            {activeCount} {activeCount === 1 ? 'ativa' : 'ativas'}
+          </span>
+        </div>
+
+        <ul className="space-y-2.5">
+          {connections.map((conn) => (
+            <li
+              key={conn.id}
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-4 py-3 text-xs"
+            >
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <strong className="text-sm text-[var(--ink)]">{conn.name}</strong>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                      conn.all_courses
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'bg-[var(--surface-muted)] text-[var(--muted)]'
+                    }`}
+                  >
+                    {conn.all_courses
+                      ? 'Todos os cursos (dinâmico)'
+                      : `${conn.course_count || 0} cursos`}
+                  </span>
+                </div>
+                <p className="text-[var(--muted)]">
+                  {conn.created ? `Conectada em ${conn.created} · ` : ''}
+                  {conn.last_used ? `Último uso: ${conn.last_used}` : 'Ainda não usada'} ·{' '}
+                  {conn.today} {conn.today === 1 ? 'leitura hoje' : 'leituras hoje'}
+                </p>
+              </div>
+              {conn.revoked ? (
+                <span className="font-semibold text-[var(--danger)]">Revogada</span>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleTestMcp(conn.id)}
+                    className="rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                  >
+                    Testar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await apiFetch('/api/student/profile', {
+                        method: 'POST',
+                        body: JSON.stringify({ action: 'revoke', id: conn.id }),
+                      });
+                      await load();
+                    }}
+                    className="rounded-lg border border-red-500/30 px-3 py-1.5 font-semibold text-[var(--danger)] hover:bg-red-500/10"
+                  >
+                    Revogar
+                  </button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
         {connections.length === 0 && (
-          <p className="text-xs text-[var(--muted)]">Nenhuma conexão criada.</p>
+          <p className="rounded-lg border border-dashed border-[var(--line)] py-6 text-center text-xs text-[var(--muted)]">
+            Nenhuma conexão criada. Clique em <strong>Gerar Chave (Todos os Cursos)</strong> acima.
+          </p>
         )}
-      </div>
+      </section>
+
+      {/* Card 4 — Ferramentas disponíveis para o seu Agente IA */}
+      <section className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-6 shadow-sm">
+        <h2 className="mb-3 flex items-center gap-2 text-base font-semibold text-[var(--ink)]">
+          <Cpu className="h-4 w-4 text-[var(--accent)]" />
+          Ferramentas MCP disponíveis para o seu Agente IA
+        </h2>
+        <div className="grid gap-2.5 text-xs text-[var(--muted)] sm:grid-cols-2">
+          <div>
+            <code className="font-semibold text-[var(--accent)]">listar_cursos</code> — Formações,
+            trilhas e cursos liberados
+          </div>
+          <div>
+            <code className="font-semibold text-[var(--accent)]">listar_aulas</code> — Módulos e
+            aulas ordenadas com resumo de recursos
+          </div>
+          <div>
+            <code className="font-semibold text-[var(--accent)]">buscar_conteudo</code> — Busca em
+            transcrições, prompts, OCR e arquivos
+          </div>
+          <div>
+            <code className="font-semibold text-[var(--accent)]">ler_aula</code> — Transcrição,
+            prompts, tarefas, links e Copiloto
+          </div>
+          <div>
+            <code className="font-semibold text-[var(--accent)]">ler_recurso</code> — Lê arquivos
+            anexos de texto/código (.md, .py, .ts, .json)
+          </div>
+          <div>
+            <code className="font-semibold text-[var(--accent)]">obter_copiloto</code> — Prompt
+            completo do Copiloto IA do módulo/curso
+          </div>
+          <div>
+            <code className="font-semibold text-[var(--accent)]">preparar_projeto</code> — Pacote do
+            Copiloto IA + trechos relacionados ao objetivo
+          </div>
+        </div>
+      </section>
     </div>
   );
 }
