@@ -982,16 +982,25 @@ export function LessonPage() {
               </button>
 
               {scopedNextId && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await sendStudyAction({ action: 'next' }, false);
-                    navigate(`/aula/${scopedNextId}${moduleSuffix}`);
-                  }}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[var(--accent)] px-4 text-xs font-semibold text-white transition hover:bg-[var(--accent-hover)]"
-                >
-                  Concluir e avançar <ArrowRight className="h-4 w-4" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await sendStudyAction({ action: 'next' }, false);
+                      navigate(`/aula/${scopedNextId}${moduleSuffix}`);
+                    }}
+                    className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[var(--accent)] px-4 text-xs font-semibold text-white transition hover:bg-[var(--accent-hover)]"
+                  >
+                    Concluir e avançar <ArrowRight className="h-4 w-4" />
+                  </button>
+                  <Link
+                    to={`/aula/${scopedNextId}${moduleSuffix}`}
+                    title="Avançar para a próxima aula sem concluir esta"
+                    className="inline-flex h-10 items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--surface)] px-4 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)]"
+                  >
+                    Avançar <ArrowRight className="h-4 w-4" />
+                  </Link>
+                </>
               )}
             </div>
           </nav>
@@ -1000,7 +1009,7 @@ export function LessonPage() {
 
       {/* Docked Right Sidebar Syllabus (320px width, ibe.IA proportion) */}
       {syllabusOpen && (
-        <aside className="flex w-full shrink-0 flex-col border-t border-[var(--line)] bg-[var(--surface)] lg:sticky lg:top-16 lg:h-[calc(100vh-4rem)] lg:w-[320px] lg:border-t-0 lg:border-l">
+        <aside className="flex w-full shrink-0 flex-col border-t border-[var(--line)] bg-[var(--surface)]/80 backdrop-blur-md lg:sticky lg:top-16 lg:h-[calc(100vh-4rem)] lg:w-[320px] lg:border-t-0 lg:border-l">
           <div className="shrink-0 border-b border-[var(--line)] p-4">
             <div className="flex items-start justify-between gap-2">
               <h2 className="line-clamp-2 text-sm font-semibold text-[var(--ink)]">

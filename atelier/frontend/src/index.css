@@ -122,6 +122,13 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+:root[data-theme="indigo-dark"] body {
+  background-image:
+    radial-gradient(ellipse 80% 55% at 45% 0%, rgba(79, 99, 246, 0.16), transparent 65%),
+    radial-gradient(ellipse 65% 50% at 85% 35%, rgba(124, 58, 237, 0.12), transparent 65%);
+  background-attachment: fixed;
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
