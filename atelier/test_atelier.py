@@ -1857,6 +1857,15 @@ class McpEqualizationFlow(unittest.TestCase):
             self.assertEqual(test_json["tools_count"], 9)
             self.assertGreaterEqual(test_json["courses_count"], 2)
 
+            # Browser GET /mcp renders info HTML page; JSON GET returns endpoint descriptor
+            html_get = client.get("/mcp", headers={"Accept": "text/html"})
+            self.assertEqual(html_get.status_code, 200)
+            self.assertIn("text/html", html_get.mimetype)
+            self.assertIn("Conector do Ateliê", html_get.get_data(as_text=True))
+            json_get = client.get("/mcp", headers={"Accept": "application/json"})
+            self.assertEqual(json_get.status_code, 200)
+            self.assertEqual(json_get.get_json()["transport"], "streamable-http")
+
             # Unauthenticated POST /mcp must fail with 401
             unauth = client.post(
                 "/mcp",

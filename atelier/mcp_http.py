@@ -1,6 +1,7 @@
 """Streamable HTTP MCP endpoint (/mcp) compatible with Claude Code, Cursor, Codex, and Antigravity."""
 from __future__ import annotations
 
+import html
 import json
 import secrets
 from flask import Blueprint, Response, request
@@ -118,6 +119,105 @@ def _handle_jsonrpc_message(msg: dict, connection) -> tuple[dict | None, dict]:
     )
 
 
+def _render_mcp_browser_page(mcp_url: str, profile_url: str) -> str:
+    safe_url = html.escape(mcp_url, quote=True)
+    safe_profile = html.escape(profile_url, quote=True)
+    return f"""<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Conector do Ateliê | MCP Local</title>
+  <style>
+    :root {{
+      color-scheme: light dark;
+      --borda: #8884;
+      --fundo: #8881;
+      --acento: #4c6ef5;
+    }}
+    body {{
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 40rem;
+      margin: 3rem auto;
+      padding: 0 1rem;
+      line-height: 1.5;
+    }}
+    h1 {{ font-size: 1.5rem; margin-bottom: .25rem; }}
+    h2 {{ font-size: 1rem; margin: 1.5rem 0 .25rem; }}
+    .end {{
+      display: flex;
+      gap: .5rem;
+      align-items: center;
+      background: var(--fundo);
+      border: 1px solid var(--borda);
+      border-radius: .5rem;
+      padding: .5rem .75rem;
+      margin: 1rem 0;
+    }}
+    .end code {{ flex: 1; overflow-x: auto; font-size: .875rem; }}
+    button {{
+      background: var(--acento);
+      color: #fff;
+      border: 0;
+      border-radius: .375rem;
+      padding: .45rem .85rem;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    pre {{
+      background: var(--fundo);
+      border: 1px solid var(--borda);
+      border-radius: .5rem;
+      padding: .75rem 1rem;
+      overflow-x: auto;
+      font-size: .82rem;
+    }}
+    a {{ color: var(--acento); }}
+  </style>
+</head>
+<body>
+  <h1>Conector do Ateliê (MCP Local)</h1>
+  <p>Este endereço não abre como painel no navegador. Ele serve para colar no seu assistente de IA, que passa a consultar o conteúdo dos seus cursos offline.</p>
+
+  <div class="end">
+    <code id="mcp-url">{safe_url}</code>
+    <button type="button" id="copiar">Copiar</button>
+  </div>
+
+  <h2>Claude Code</h2>
+  <pre>claude mcp add --transport http atelie {safe_url} --header "Authorization: Bearer &lt;SEU_TOKEN_MCP&gt;"</pre>
+
+  <h2>Cursor, Antigravity e outros editores</h2>
+  <p>Adicione ao <code>mcp.json</code> do seu editor (ou use o modo <strong>Stdio Local</strong>):</p>
+  <pre>{{
+  "mcpServers": {{
+    "atelie": {{
+      "url": "{safe_url}",
+      "headers": {{
+        "Authorization": "Bearer &lt;SEU_TOKEN_MCP&gt;"
+      }}
+    }}
+  }}
+}}</pre>
+
+  <h2>Claude Desktop / Codex CLI</h2>
+  <p>Para clientes locais offline, você também pode copiar o comando <code>config.toml</code> (Codex) ou o JSON <code>stdio</code> diretamente na página de conexões.</p>
+
+  <p style="margin-top: 2rem;">Na hora de conectar, gere sua chave de acesso na plataforma: suas conexões ficam no perfil em <a href="{safe_profile}">Conexões de IA</a>.</p>
+
+  <script>
+    document.getElementById('copiar').addEventListener('click', async function () {{
+      const btn = this;
+      const url = document.getElementById('mcp-url').textContent || '';
+      await navigator.clipboard.writeText(url);
+      btn.textContent = 'Copiado!';
+      setTimeout(() => {{ btn.textContent = 'Copiar'; }}, 1500);
+    }});
+  </script>
+</body>
+</html>"""
+
+
 @mcp_bp.route("/mcp", methods=["OPTIONS", "GET", "POST", "DELETE"])
 def mcp_http_endpoint():
     if request.method == "OPTIONS":
@@ -133,6 +233,14 @@ def mcp_http_endpoint():
                 json.dumps({"error": "Stream GET SSE não utilizado; use POST /mcp."}),
                 status=405,
                 mimetype="application/json",
+                headers=_CORS_HEADERS,
+            )
+        if "text/html" in accept:
+            base = request.host_url.rstrip("/")
+            return Response(
+                _render_mcp_browser_page(f"{base}/mcp", f"{base}/perfil"),
+                status=200,
+                mimetype="text/html",
                 headers=_CORS_HEADERS,
             )
         return _json_rpc_response(
