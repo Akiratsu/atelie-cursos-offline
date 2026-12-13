@@ -270,6 +270,7 @@ function SortableFormationCard({
   inEditingArea,
   onToggleEditing,
   onEdit,
+  onDelete,
   onIsolate,
   onOpen,
 }: {
@@ -280,6 +281,7 @@ function SortableFormationCard({
   inEditingArea: boolean;
   onToggleEditing: () => void;
   onEdit: () => void;
+  onDelete: () => void;
   onIsolate: () => void;
   onOpen: () => void;
 }) {
@@ -364,6 +366,14 @@ function SortableFormationCard({
               title="Editar formação"
             >
               <Edit3 className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onDelete}
+              className="rounded-xl border border-red-500/30 p-1.5 text-[var(--danger)] hover:bg-red-500/10"
+              title="Excluir formação"
+            >
+              <Trash2 className="h-4 w-4" />
             </button>
             <button
               type="button"
@@ -481,7 +491,13 @@ export function AdminPage() {
 
   // Confirm delete
   const [confirmDelete, setConfirmDelete] = useState<{
-    kind: 'formation_archive' | 'formation_delete' | 'trail' | 'section' | 'course';
+    kind:
+      | 'formation_archive'
+      | 'formation_delete'
+      | 'category_delete'
+      | 'trail'
+      | 'section'
+      | 'course';
     id: number;
     title: string;
   } | null>(null);
@@ -599,17 +615,6 @@ export function AdminPage() {
       notify(err instanceof ApiError ? err.message : 'Erro ao criar categoria.', 'error');
     } finally {
       setCreatingCategory(false);
-    }
-  };
-
-  const handleDeleteCategory = async (catId: number, label: string) => {
-    try {
-      await apiFetch(`/api/admin/categories/${catId}`, { method: 'DELETE' });
-      notify(`Categoria "${label}" removida.`, 'success');
-      window.dispatchEvent(new Event('atelie:formations-changed'));
-      await loadCatalog();
-    } catch (err) {
-      notify(err instanceof ApiError ? err.message : 'Erro ao remover categoria.', 'error');
     }
   };
 
@@ -945,6 +950,10 @@ export function AdminPage() {
         notify('Formação excluída permanentemente.', 'success');
         window.dispatchEvent(new Event('atelie:formations-changed'));
         setView({});
+      } else if (confirmDelete.kind === 'category_delete') {
+        await apiFetch(`/api/admin/categories/${confirmDelete.id}`, { method: 'DELETE' });
+        notify(`Categoria "${confirmDelete.title}" removida.`, 'success');
+        window.dispatchEvent(new Event('atelie:formations-changed'));
       } else if (confirmDelete.kind === 'trail') {
         await apiFetch(`/api/admin/trails/${confirmDelete.id}`, { method: 'DELETE' });
         notify('Trilha excluída.', 'success');
@@ -1234,11 +1243,18 @@ export function AdminPage() {
                           ) : (
                             <button
                               type="button"
-                              onClick={() => void handleDeleteCategory(cat.id, cat.label)}
-                              className="ml-0.5 rounded p-0.5 text-[var(--muted)] hover:bg-red-500/10 hover:text-[var(--danger)]"
+                              onClick={() =>
+                                setConfirmDelete({
+                                  kind: 'category_delete',
+                                  id: cat.id,
+                                  title: cat.label,
+                                })
+                              }
+                              className="ml-1 inline-flex items-center gap-1 rounded-lg border border-red-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--danger)] transition hover:bg-red-500/10"
                               title="Excluir categoria personalizada"
                             >
-                              <X className="h-3 w-3" />
+                              <Trash2 className="h-3 w-3" />
+                              Excluir
                             </button>
                           )}
                         </span>
@@ -1307,6 +1323,13 @@ export function AdminPage() {
                               setEditingFormation(formation);
                               setFormationModalOpen(true);
                             }}
+                            onDelete={() =>
+                              setConfirmDelete({
+                                kind: 'formation_delete',
+                                id: formation.id,
+                                title: formation.title,
+                              })
+                            }
                             onIsolate={() => isolateEditingFormation(formation.id, true)}
                             onOpen={() => setView({ formacao: formation.id })}
                           />
@@ -1513,10 +1536,24 @@ export function AdminPage() {
                           title: activeFormation.title,
                         })
                       }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 px-3.5 py-2 text-xs font-semibold text-[var(--danger)] hover:bg-red-500/10"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/30 px-3.5 py-2 text-xs font-semibold text-amber-500 hover:bg-amber-500/10"
                     >
                       <Archive className="h-3.5 w-3.5" />
                       Arquivar
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfirmDelete({
+                          kind: 'formation_delete',
+                          id: activeFormation.id,
+                          title: activeFormation.title,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 px-3.5 py-2 text-xs font-semibold text-[var(--danger)] hover:bg-red-500/10"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Excluir
                     </button>
                   </div>
                 </div>
@@ -2620,9 +2657,11 @@ export function AdminPage() {
         description={
           confirmDelete?.kind === 'formation_archive'
             ? 'A formação e seus cursos ficarão ocultos da biblioteca. Os arquivos e progresso são preservados para restauração.'
-            : confirmDelete?.kind === 'section'
-              ? 'Os cursos desta seção continuarão na trilha sem agrupamento.'
-              : 'Esta exclusão remove permanentemente o item e seus conteúdos vinculados.'
+            : confirmDelete?.kind === 'category_delete'
+              ? 'As formações desta categoria voltarão para "Formações" sem apagar nenhum curso ou vídeo.'
+              : confirmDelete?.kind === 'section'
+                ? 'Os cursos desta seção continuarão na trilha sem agrupamento.'
+                : 'Esta exclusão remove permanentemente o item e seus conteúdos vinculados.'
         }
         confirmLabel={confirmDelete?.kind === 'formation_archive' ? 'Arquivar' : 'Excluir'}
         onConfirm={() => void handleConfirmedDelete()}

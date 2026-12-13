@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Sparkles, X } from 'lucide-react';
+import { Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { ApiError, apiFetch, uploadWithProgress } from '../../api/client';
 import { CoverGeneratorModal } from '../../components/CoverGeneratorModal';
 import { DropzoneField } from '../../components/DropzoneField';
@@ -76,6 +76,23 @@ export function FormationModal({
     }
   };
 
+  const [deletingCategoryId, setDeletingCategoryId] = useState<number | null>(null);
+  const handleDeleteCustomCategory = async (cat: PortalCategory) => {
+    setDeletingCategoryId(cat.id);
+    setError('');
+    try {
+      await apiFetch(`/api/admin/categories/${cat.id}`, { method: 'DELETE' });
+      if (category === cat.slug) setCategory('formacao');
+      notify(`Categoria "${cat.label}" removida.`, 'success');
+      window.dispatchEvent(new Event('atelie:formations-changed'));
+      onCategoriesChanged?.();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Erro ao remover categoria.');
+    } finally {
+      setDeletingCategoryId(null);
+    }
+  };
+
   const categoryOptions: PortalCategory[] =
     categories.length > 0
       ? categories.filter((c) => c.slug !== 'trilha')
@@ -112,7 +129,7 @@ export function FormationModal({
         formation ? 'PATCH' : 'POST',
         form,
       );
-      notify(formation ? 'Categoria atualizada.' : 'Categoria criada!', 'success');
+      notify(formation ? 'Formação atualizada.' : 'Formação criada!', 'success');
       window.dispatchEvent(new Event('atelie:formations-changed'));
       onSaved(res.id);
     } catch (err) {
@@ -204,6 +221,31 @@ export function FormationModal({
                   >
                     Criar
                   </button>
+                </div>
+              )}
+              {categoryOptions.some((c) => !c.is_system && c.slug !== 'trilha') && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[var(--muted)]">Personalizadas:</span>
+                  {categoryOptions
+                    .filter((c) => !c.is_system && c.slug !== 'trilha')
+                    .map((c) => (
+                      <span
+                        key={c.id}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink)]"
+                      >
+                        {c.label}
+                        <button
+                          type="button"
+                          disabled={deletingCategoryId === c.id}
+                          onClick={() => void handleDeleteCustomCategory(c)}
+                          className="rounded p-0.5 text-[var(--danger)] transition hover:bg-red-500/15 disabled:opacity-50"
+                          title={`Excluir categoria "${c.label}"`}
+                          aria-label={`Excluir categoria ${c.label}`}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
                 </div>
               )}
             </div>
