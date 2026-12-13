@@ -447,6 +447,9 @@ export function AdminPage() {
   });
   const [newCategoryLabel, setNewCategoryLabel] = useState('');
   const [creatingCategory, setCreatingCategory] = useState(false);
+  const [editingCatId, setEditingCatId] = useState<number | null>(null);
+  const [editingCatLabel, setEditingCatLabel] = useState('');
+  const [savingCatId, setSavingCatId] = useState<number | null>(null);
 
   const [guidedModalOpen, setGuidedModalOpen] = useState(false);
   const [gtTitle, setGtTitle] = useState('');
@@ -1235,27 +1238,94 @@ export function AdminPage() {
                           key={cat.id}
                           className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1 text-xs font-semibold text-[var(--ink)]"
                         >
-                          {cat.label}
-                          {cat.is_system ? (
-                            <span className="text-[10px] font-normal text-[var(--muted)]">
-                              padrão
-                            </span>
+                          {editingCatId === cat.id ? (
+                            <>
+                              <input
+                                type="text"
+                                value={editingCatLabel}
+                                onChange={(e) => setEditingCatLabel(e.target.value)}
+                                className="w-36 rounded-lg border border-[var(--accent)] bg-[var(--surface)] px-2 py-0.5 text-xs text-[var(--ink)] outline-none"
+                                aria-label={`Novo nome para ${cat.label}`}
+                              />
+                              <button
+                                type="button"
+                                disabled={savingCatId === cat.id || !editingCatLabel.trim()}
+                                onClick={async () => {
+                                  const nextLabel = editingCatLabel.trim();
+                                  if (!nextLabel) return;
+                                  setSavingCatId(cat.id);
+                                  try {
+                                    await apiFetch(`/api/admin/categories/${cat.id}`, {
+                                      method: 'PATCH',
+                                      body: JSON.stringify({ label: nextLabel }),
+                                    });
+                                    setEditingCatId(null);
+                                    notify(`Categoria renomeada para "${nextLabel}".`, 'success');
+                                    window.dispatchEvent(new Event('atelie:formations-changed'));
+                                    await loadCatalog();
+                                  } catch (err) {
+                                    notify(
+                                      err instanceof ApiError
+                                        ? err.message
+                                        : 'Erro ao renomear categoria.',
+                                      'error',
+                                    );
+                                  } finally {
+                                    setSavingCatId(null);
+                                  }
+                                }}
+                                className="rounded-lg bg-[var(--accent)] px-2 py-0.5 text-[10px] font-semibold text-white disabled:opacity-50"
+                              >
+                                Salvar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingCatId(null)}
+                                className="rounded-lg p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                                title="Cancelar"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </>
                           ) : (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setConfirmDelete({
-                                  kind: 'category_delete',
-                                  id: cat.id,
-                                  title: cat.label,
-                                })
-                              }
-                              className="ml-1 inline-flex items-center gap-1 rounded-lg border border-red-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--danger)] transition hover:bg-red-500/10"
-                              title="Excluir categoria personalizada"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              Excluir
-                            </button>
+                            <>
+                              {cat.label}
+                              {cat.is_system ? (
+                                <span className="text-[10px] font-normal text-[var(--muted)]">
+                                  padrão
+                                </span>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingCatId(cat.id);
+                                      setEditingCatLabel(cat.label);
+                                    }}
+                                    className="ml-1 inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--muted)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                    title="Renomear categoria personalizada"
+                                  >
+                                    <Edit3 className="h-3 w-3" />
+                                    Renomear
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmDelete({
+                                        kind: 'category_delete',
+                                        id: cat.id,
+                                        title: cat.label,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--danger)] transition hover:bg-red-500/10"
+                                    title="Excluir categoria personalizada"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    Excluir
+                                  </button>
+                                </>
+                              )}
+                            </>
                           )}
                         </span>
                       ))}

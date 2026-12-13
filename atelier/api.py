@@ -1069,14 +1069,18 @@ def api_create_category():
 @api_bp.patch("/admin/categories/<int:cat_id>")
 @api_root_only
 def api_update_category(cat_id):
-    get("portal_categories", cat_id)
+    row = get("portal_categories", cat_id)
     data = _payload()
     label = _field(data, "label")[:60]
     if not label:
         return jsonify(error="Informe o nome da categoria."), 400
     with db() as connection:
         connection.execute("UPDATE portal_categories SET label=? WHERE id=?", (label, cat_id))
-    return jsonify(ok=True, id=cat_id, label=label)
+        for frow in connection.execute(
+            "SELECT id FROM formations WHERE category=?", (row["slug"],)
+        ).fetchall():
+            write_formation_manifest(connection, frow["id"], media_dir=MEDIA)
+    return jsonify(ok=True, id=cat_id, slug=row["slug"], label=label)
 
 
 @api_bp.delete("/admin/categories/<int:cat_id>")

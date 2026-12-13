@@ -1198,11 +1198,41 @@ class FilesystemTruthFlow(unittest.TestCase):
                 ).status_code,
                 201,
             )
+            # Create + rename custom portal category -> synced in _formacao_meta.json -> auto-created on fresh restore!
+            cc_res = client2.post(
+                "/api/admin/categories",
+                json={"label": "Bootcamps"},
+                headers=headers2,
+            )
+            self.assertEqual(cc_res.status_code, 201)
+            cc_id = cc_res.get_json()["id"]
+            cc_slug = cc_res.get_json()["slug"]
+            self.assertEqual(
+                client2.patch(
+                    f"/api/admin/categories/{cc_id}",
+                    json={"label": "Bootcamps Pro"},
+                    headers=headers2,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                client2.patch(
+                    f"/api/admin/formations/{f_gt_id}",
+                    data={"category": cc_slug},
+                    headers=headers2,
+                ).status_code,
+                200,
+            )
+
             # Sync formation manifest and restore into data3
             self.assertEqual(
                 client2.post("/api/admin/backup/sync-manifests", json={}, headers=headers2).status_code,
                 200,
             )
+            f1_meta = json.loads((f1_new_dir / "_formacao_meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(f1_meta["categoria"], cc_slug)
+            self.assertEqual(f1_meta["categoria_label"], "Bootcamps Pro")
+
             data3 = root / "data3"
             data3.mkdir()
             _app3, client3, headers3 = self._boot_client(data3)
@@ -1213,6 +1243,12 @@ class FilesystemTruthFlow(unittest.TestCase):
             )
             self.assertEqual(r3.status_code, 201)
             cat3 = client3.get("/api/admin/catalog", headers=headers3).get_json()
+            restored_cat = next((c for c in cat3["categories"] if c["slug"] == cc_slug), None)
+            self.assertIsNotNone(restored_cat)
+            self.assertEqual(restored_cat["label"], "Bootcamps Pro")
+            self.assertFalse(restored_cat["is_system"])
+            restored_form = next(f for f in cat3["formations"] if f["title"] == "Formacao IA")
+            self.assertEqual(restored_form["category"], cc_slug)
             restored_gt = next(t for t in cat3["trails"] if t["title"] == "Trilha SaaS IA")
             self.assertEqual(restored_gt["kind"], "trilha")
             self.assertTrue(restored_gt["lock_progression"])

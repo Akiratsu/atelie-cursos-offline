@@ -1216,13 +1216,23 @@ def write_formation_manifest(connection, formation_id: int, media_dir: Path | No
             }
         )
 
+    cat_slug = (frow["category"] or "formacao").strip() or "formacao"
+    if cat_slug == "trilha":
+        cat_slug = "formacao"
+    cat_row = connection.execute(
+        "SELECT label FROM portal_categories WHERE slug=?",
+        (cat_slug,),
+    ).fetchone()
+    cat_label = (cat_row["label"] if cat_row else "") or cat_slug
+
     manifest = {
         "schema_version": 1,
         "uid": frow["uid"] or uuid4().hex,
         "titulo_original": frow["title"],
         "pasta_fisica": fdir.name,
         "ordem": frow["position"],
-        "categoria": frow["category"] or "formacao",
+        "categoria": cat_slug,
+        "categoria_label": cat_label,
         "descricao": frow["description"] or "",
         "cover_alt": frow["cover_alt"] or "",
         "capa": cover_rel,
@@ -2232,7 +2242,18 @@ def _upsert_formation_from_disk(
         str((f_meta.get("titulo_original") if f_meta else "") or "").strip()
         or strip_numeric_prefix(formation_dir.name)
     ) or formation_dir.name
-    f_cat = str((f_meta.get("categoria") if f_meta else "") or "formacao")
+    f_cat = str((f_meta.get("categoria") if f_meta else "") or "formacao").strip() or "formacao"
+    if f_cat == "trilha":
+        f_cat = "formacao"
+    f_cat_label = str((f_meta.get("categoria_label") if f_meta else "") or "").strip()
+    if f_cat and not connection.execute("SELECT 1 FROM portal_categories WHERE slug=?", (f_cat,)).fetchone():
+        human_label = f_cat_label or f_cat.replace("-", " ").replace("_", " ").strip().title()
+        is_sys = 1 if f_cat in {"formacao", "especializacao"} else 0
+        connection.execute(
+            """INSERT OR IGNORE INTO portal_categories(slug, label, position, is_system)
+               SELECT ?, ?, COALESCE(MAX(position), 0)+1, ? FROM portal_categories""",
+            (f_cat, human_label[:60], is_sys),
+        )
     f_desc = str((f_meta.get("descricao") if f_meta else "") or "")
     f_alt = str((f_meta.get("cover_alt") if f_meta else "") or "")
     f_cov = _import_cover_if_exists(formation_dir, str((f_meta.get("capa") if f_meta else "") or ""))

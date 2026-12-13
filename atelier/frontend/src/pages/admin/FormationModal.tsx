@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Sparkles, Trash2, X } from 'lucide-react';
+import { Edit3, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { ApiError, apiFetch, uploadWithProgress } from '../../api/client';
 import { CoverGeneratorModal } from '../../components/CoverGeneratorModal';
 import { DropzoneField } from '../../components/DropzoneField';
@@ -77,6 +77,31 @@ export function FormationModal({
   };
 
   const [deletingCategoryId, setDeletingCategoryId] = useState<number | null>(null);
+  const [editingCatId, setEditingCatId] = useState<number | null>(null);
+  const [editingCatLabel, setEditingCatLabel] = useState('');
+  const [savingCatId, setSavingCatId] = useState<number | null>(null);
+
+  const handleRenameCustomCategory = async (cat: PortalCategory) => {
+    const nextLabel = editingCatLabel.trim();
+    if (!nextLabel) return;
+    setSavingCatId(cat.id);
+    setError('');
+    try {
+      await apiFetch(`/api/admin/categories/${cat.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ label: nextLabel }),
+      });
+      setEditingCatId(null);
+      notify(`Categoria renomeada para "${nextLabel}".`, 'success');
+      window.dispatchEvent(new Event('atelie:formations-changed'));
+      onCategoriesChanged?.();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Erro ao renomear categoria.');
+    } finally {
+      setSavingCatId(null);
+    }
+  };
+
   const handleDeleteCustomCategory = async (cat: PortalCategory) => {
     setDeletingCategoryId(cat.id);
     setError('');
@@ -233,17 +258,58 @@ export function FormationModal({
                         key={c.id}
                         className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink)]"
                       >
-                        {c.label}
-                        <button
-                          type="button"
-                          disabled={deletingCategoryId === c.id}
-                          onClick={() => void handleDeleteCustomCategory(c)}
-                          className="rounded p-0.5 text-[var(--danger)] transition hover:bg-red-500/15 disabled:opacity-50"
-                          title={`Excluir categoria "${c.label}"`}
-                          aria-label={`Excluir categoria ${c.label}`}
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
+                        {editingCatId === c.id ? (
+                          <>
+                            <input
+                              type="text"
+                              value={editingCatLabel}
+                              onChange={(e) => setEditingCatLabel(e.target.value)}
+                              className="w-28 rounded border border-[var(--accent)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)] outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingCatId === c.id || !editingCatLabel.trim()}
+                              onClick={() => void handleRenameCustomCategory(c)}
+                              className="rounded bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold text-white disabled:opacity-50"
+                            >
+                              Salvar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingCatId(null)}
+                              className="rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                              title="Cancelar"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {c.label}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCatId(c.id);
+                                setEditingCatLabel(c.label);
+                              }}
+                              className="rounded p-0.5 text-[var(--muted)] transition hover:text-[var(--accent)]"
+                              title={`Renomear categoria "${c.label}"`}
+                              aria-label={`Renomear categoria ${c.label}`}
+                            >
+                              <Edit3 className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingCategoryId === c.id}
+                              onClick={() => void handleDeleteCustomCategory(c)}
+                              className="rounded p-0.5 text-[var(--danger)] transition hover:bg-red-500/15 disabled:opacity-50"
+                              title={`Excluir categoria "${c.label}"`}
+                              aria-label={`Excluir categoria ${c.label}`}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </>
+                        )}
                       </span>
                     ))}
                 </div>
