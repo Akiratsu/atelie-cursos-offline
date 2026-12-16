@@ -430,7 +430,7 @@ export function LessonPage() {
             )}
 
             <div className="mt-4 flex flex-wrap items-center justify-end gap-2.5">
-              {data.lesson.transcript && (
+              {preferences.show_student_transcript && data.lesson.transcript && (
                 <div className="inline-flex h-8 items-center overflow-hidden rounded-md border border-[var(--line)] bg-[var(--surface)]">
                   <button
                     type="button"
@@ -609,8 +609,8 @@ export function LessonPage() {
             </section>
           )}
 
-          {/* Interactive Transcript */}
-          {data.lesson.transcript && (
+          {/* Interactive Transcript (optional via Admin -> Sistema) */}
+          {preferences.show_student_transcript && data.lesson.transcript && (
             <section className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <button

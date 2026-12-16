@@ -16,6 +16,7 @@ export type TranscriptCopyFormat = 'txt' | 'srt' | 'vtt';
 export interface PlatformPreferences {
   transcript_copy_format: TranscriptCopyFormat;
   auto_captions: boolean;
+  show_student_transcript?: boolean;
 }
 
 export interface SessionInfo {

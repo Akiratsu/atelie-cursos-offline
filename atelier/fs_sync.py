@@ -166,6 +166,7 @@ def atomic_two_phase_rename(pairs: list[tuple[Path, Path]]) -> list[tuple[Path, 
         if dkey not in source_keys and os.path.exists(win_long_path(dst)):
             raise FileExistsError(f"Já existe um item com o nome de destino: {dst.name} ({dst})")
 
+    notify_internal_write(5.0)
     stage1_done: list[tuple[Path, Path, Path]] = []
     for src, dst in deduped:
         tmp = src.parent / f"__tmp__{uuid4().hex[:8]}_{src.name}"
@@ -200,10 +201,11 @@ def atomic_two_phase_rename(pairs: list[tuple[Path, Path]]) -> list[tuple[Path, 
                     logger.exception("Rollback stage 2 (tmp->src) failed for %s", s1_src)
             raise FileInUseError(dst) from exc
 
+    notify_internal_write(4.0)
     return [(src, dst) for src, _tmp, dst in stage2_done]
 
 
-def _atomic_write_json(target: Path, payload: dict) -> None:
+def rollback_completed_renames(completed: list[tuple[Path, Path]]) -> None:
     """Best-effort rollback if DB commit fails after physical renames."""
     if not completed:
         return
@@ -2100,6 +2102,55 @@ def purge_orphaned_media_dir(connection, media_dir: Path) -> int:
     return purged
 
 
+def quarantine_acervo_item(
+    connection,
+    target_path: str | Path,
+    data_dir: Path,
+    media_dir: Path,
+    companion_paths: list[str | Path] | None = None,
+) -> Path | None:
+    """Safely move a deleted Acervo-managed folder or lesson files into <AcervoRoot>/_Lixeira so live_sync never resurrects it."""
+    acervo_root = get_acervo_root(connection, data_dir, media_dir)
+    trash_root = acervo_root / "_Lixeira"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    notify_internal_write(4.0)
+
+    def _move_to_trash(src_item: str | Path, subfolder: str = "") -> Path | None:
+        raw = str(src_item or "").strip()
+        if not raw:
+            return None
+        cand = Path(_canon_abs_path(raw))
+        if norm_path_key(cand) in {norm_path_key(acervo_root), norm_path_key(trash_root)}:
+            return None
+        if not is_under_dir(cand, acervo_root) or is_under_dir(cand, trash_root):
+            return None
+        if not os.path.exists(win_long_path(cand)):
+            return None
+        dest_parent = trash_root / subfolder if subfolder else trash_root
+        os.makedirs(win_long_path(dest_parent), exist_ok=True)
+        dest = _unique_child_path(dest_parent, f"{stamp}_{cand.name}")
+        try:
+            os.rename(win_long_path(cand), win_long_path(dest))
+            return dest
+        except OSError:
+            return None
+
+    moved_main = None
+    raw_main = str(target_path or "").strip()
+    if raw_main:
+        cand_main = Path(_canon_abs_path(raw_main))
+        if os.path.isdir(win_long_path(cand_main)):
+            moved_main = _move_to_trash(cand_main)
+        elif os.path.isfile(win_long_path(cand_main)):
+            moved_main = _move_to_trash(cand_main, subfolder="aulas")
+
+    for cp in companion_paths or []:
+        if cp:
+            _move_to_trash(cp, subfolder="aulas")
+
+    return moved_main
+
+
 def sync_all_manifests(connection, media_dir: Path, data_dir: Path | None = None) -> dict:
     """Consolidate loose media into Explorer folders, deduplicate legacy rows, pair attachments, and write all manifests."""
     resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir))))
@@ -3428,6 +3479,36 @@ def restore_from_folder(
         lessons_restored = l_cnt
         attachments_restored = a_cnt
 
+        # Clean default empty 'Minha biblioteca' placeholder when restoring a real Acervo/Formation
+        restored_fids = set(formation_ids)
+        for ph in connection.execute(
+            "SELECT * FROM formations WHERE title='Minha biblioteca' AND archived=0"
+        ).fetchall():
+            if ph["id"] in restored_fids:
+                continue
+            has_content = (
+                connection.execute(
+                    "SELECT COUNT(*) FROM courses c JOIN trails t ON t.id=c.trail_id WHERE t.formation=?",
+                    (ph["id"],),
+                ).fetchone()[0]
+                or connection.execute(
+                    "SELECT COUNT(*) FROM trails WHERE formation=? AND kind='trilha'",
+                    (ph["id"],),
+                ).fetchone()[0]
+                or (ph["cover"] or "").strip()
+                or (ph["mobile_cover"] or "").strip()
+                or (ph["source_folder"] or "").strip()
+            )
+            if not has_content:
+                connection.execute("DELETE FROM formation_enrollments WHERE formation=?", (ph["id"],))
+                connection.execute("DELETE FROM formation_trails WHERE formation_id=?", (ph["id"],))
+                connection.execute(
+                    "DELETE FROM formation_trails WHERE trail_id IN (SELECT id FROM trails WHERE formation=?)",
+                    (ph["id"],),
+                )
+                connection.execute("DELETE FROM trails WHERE formation=?", (ph["id"],))
+                connection.execute("DELETE FROM formations WHERE id=?", (ph["id"],))
+
     elif resolved_scope == "formation":
         res = _upsert_formation_from_disk(connection, root, media_dir, nested_mode=nested_mode)
         if not res["formation_id"]:
@@ -3500,6 +3581,36 @@ def restore_from_folder(
                 attachments_restored += res["attachments"]
         if formations_restored == 0:
             raise ValueError("Nenhuma formação ou curso encontrado na pasta de acervo.")
+
+        # Clean default empty 'Minha biblioteca' placeholder after restoring Acervo formations
+        restored_fids = set(formation_ids)
+        for ph in connection.execute(
+            "SELECT * FROM formations WHERE title='Minha biblioteca' AND archived=0"
+        ).fetchall():
+            if ph["id"] in restored_fids:
+                continue
+            has_content = (
+                connection.execute(
+                    "SELECT COUNT(*) FROM courses c JOIN trails t ON t.id=c.trail_id WHERE t.formation=?",
+                    (ph["id"],),
+                ).fetchone()[0]
+                or connection.execute(
+                    "SELECT COUNT(*) FROM trails WHERE formation=? AND kind='trilha'",
+                    (ph["id"],),
+                ).fetchone()[0]
+                or (ph["cover"] or "").strip()
+                or (ph["mobile_cover"] or "").strip()
+                or (ph["source_folder"] or "").strip()
+            )
+            if not has_content:
+                connection.execute("DELETE FROM formation_enrollments WHERE formation=?", (ph["id"],))
+                connection.execute("DELETE FROM formation_trails WHERE formation_id=?", (ph["id"],))
+                connection.execute(
+                    "DELETE FROM formation_trails WHERE trail_id IN (SELECT id FROM trails WHERE formation=?)",
+                    (ph["id"],),
+                )
+                connection.execute("DELETE FROM trails WHERE formation=?", (ph["id"],))
+                connection.execute("DELETE FROM formations WHERE id=?", (ph["id"],))
 
         # Bind restored Acervo folder as default acervo_root on clean setups if unset
         cfg_row = connection.execute("SELECT value FROM platform_settings WHERE key='acervo_root'").fetchone()

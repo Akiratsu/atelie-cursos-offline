@@ -37,6 +37,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [preferences, setPreferences] = useState<PlatformPreferences>({
     transcript_copy_format: 'txt',
     auto_captions: true,
+    show_student_transcript: false,
   });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [theme, setThemeState] = useState<ThemeId>(() => {

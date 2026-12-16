@@ -18,6 +18,9 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
     preferences.transcript_copy_format,
   );
   const [autoCaptions, setAutoCaptions] = useState(preferences.auto_captions);
+  const [showStudentTranscript, setShowStudentTranscript] = useState(
+    Boolean(preferences.show_student_transcript),
+  );
   const [savingPrefs, setSavingPrefs] = useState(false);
 
   // Image Generator API state
@@ -50,6 +53,7 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
       if (data.preferences) {
         setCopyFormat(data.preferences.transcript_copy_format);
         setAutoCaptions(data.preferences.auto_captions);
+        setShowStudentTranscript(Boolean(data.preferences.show_student_transcript));
       }
       setImgSettings(settingsData.image_settings);
       setProviders(settingsData.image_providers);
@@ -112,9 +116,14 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
     }
   };
 
-  const savePrefs = async (nextFormat: TranscriptCopyFormat, nextAutoCaptions: boolean) => {
+  const savePrefs = async (
+    nextFormat: TranscriptCopyFormat,
+    nextAutoCaptions: boolean,
+    nextShowTranscript: boolean = showStudentTranscript,
+  ) => {
     setCopyFormat(nextFormat);
     setAutoCaptions(nextAutoCaptions);
+    setShowStudentTranscript(nextShowTranscript);
     setSavingPrefs(true);
     try {
       await apiFetch('/api/admin/settings', {
@@ -122,6 +131,7 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
         body: JSON.stringify({
           transcript_copy_format: nextFormat,
           auto_captions: nextAutoCaptions,
+          show_student_transcript: nextShowTranscript,
         }),
       });
       await refreshSession();
@@ -250,10 +260,20 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
           <input
             type="checkbox"
             checked={autoCaptions}
-            onChange={(e) => void savePrefs(copyFormat, e.target.checked)}
+            onChange={(e) => void savePrefs(copyFormat, e.target.checked, showStudentTranscript)}
             className="h-4 w-4 accent-[var(--accent)]"
           />
           Ativar legendas (CC) automaticamente no Player quando a aula possuir SRT ou VTT
+        </label>
+
+        <label className="flex items-center gap-2.5 text-xs font-medium text-[var(--ink)]">
+          <input
+            type="checkbox"
+            checked={showStudentTranscript}
+            onChange={(e) => void savePrefs(copyFormat, autoCaptions, e.target.checked)}
+            className="h-4 w-4 accent-[var(--accent)]"
+          />
+          Exibir bloco de Transcrição e botão &ldquo;Baixar TXT/SRT/VTT&rdquo; abaixo do vídeo para todos os alunos
         </label>
       </div>
 

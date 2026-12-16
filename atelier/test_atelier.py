@@ -1682,6 +1682,7 @@ class FilesystemTruthFlow(unittest.TestCase):
             cat2 = client2.get("/api/admin/catalog", headers=headers2).get_json()
             self.assertTrue(any(c["slug"] == cat_slug and c["label"] == "Marketing SaaS" for c in cat2["categories"]))
             self.assertTrue(any(f["title"] == "Especialização em Marketing para SaaS" for f in cat2["formations"]))
+            self.assertFalse(any(f["title"] == "Minha biblioteca" for f in cat2["formations"]))
             self.assertTrue(any(c["title"] == "Seja bem vindo" for c in cat2["courses"]))
             self.assertTrue(any(c["title"] == "Curso Solto Antigo" for c in cat2["courses"]))
 
@@ -1788,11 +1789,29 @@ class FilesystemTruthFlow(unittest.TestCase):
             c_det2 = client.get(f"/api/admin/courses/{cid}", headers=headers).get_json()
             self.assertEqual([l["title"] for l in c_det2["lessons"]], ["Aula Base"])
 
-            # Verify live_sync_enabled toggle persists
+            # Verify live_sync_enabled & show_student_transcript toggles
             tog = client.patch("/api/admin/backup/settings", json={"live_sync_enabled": False}, headers=headers).get_json()
             self.assertFalse(tog["live_sync_enabled"])
             tog2 = client.patch("/api/admin/backup/settings", json={"live_sync_enabled": True}, headers=headers).get_json()
             self.assertTrue(tog2["live_sync_enabled"])
+
+            prefs0 = client.get("/api/auth/session").get_json()["preferences"]
+            self.assertFalse(prefs0["show_student_transcript"])
+            self.assertEqual(
+                client.patch("/api/admin/settings", json={"show_student_transcript": True}, headers=headers).status_code,
+                200,
+            )
+            prefs1 = client.get("/api/auth/session").get_json()["preferences"]
+            self.assertTrue(prefs1["show_student_transcript"])
+
+            # Delete course via Admin -> quarantined into <acervo>/_Lixeira so live-sync never resurrects it!
+            self.assertEqual(client.delete(f"/api/admin/courses/{cid}", headers=headers).status_code, 200)
+            self.assertFalse(c_dir.exists())
+            self.assertTrue((acervo / "_Lixeira").is_dir())
+            ls_res3 = client.post("/api/admin/backup/live-sync-now", headers=headers)
+            self.assertEqual(ls_res3.status_code, 200)
+            cat_after_del = client.get("/api/admin/catalog", headers=headers).get_json()
+            self.assertFalse(any(c["title"] == "Curso Principal" for c in cat_after_del["courses"]))
 
 
 class SubtitleStudioFlow(unittest.TestCase):

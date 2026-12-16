@@ -63,6 +63,7 @@ from fs_sync import (
     materialize_lesson_media_to_explorer,
     norm_path_key,
     purge_orphaned_media_dir,
+    quarantine_acervo_item,
     reorder_courses_physically,
     reorder_formations_physically,
     reorder_inner_topics_physically,
@@ -554,6 +555,7 @@ def _get_platform_preferences():
     return {
         "transcript_copy_format": fmt,
         "auto_captions": rows.get("auto_captions", "1") != "0",
+        "show_student_transcript": rows.get("show_student_transcript", "0") == "1",
     }
 
 
@@ -876,6 +878,9 @@ def api_admin_settings():
             if "auto_captions" in data:
                 val = "1" if str(data.get("auto_captions")).lower() in {"1", "true", "on"} else "0"
                 _set_setting(connection, "auto_captions", val)
+            if "show_student_transcript" in data:
+                val = "1" if str(data.get("show_student_transcript")).lower() in {"1", "true", "on"} else "0"
+                _set_setting(connection, "show_student_transcript", val)
             if "image_provider" in data:
                 prov = _field(data, "image_provider")
                 if prov not in IMAGE_PROVIDERS:
@@ -1227,6 +1232,7 @@ def api_archive_formation(formation_id, mode):
 def api_delete_formation(formation_id):
     row = get("formations", formation_id)
     candidates = [row["cover"], row["mobile_cover"]]
+    f_source = (row["source_folder"] or "").strip() if "source_folder" in row.keys() else ""
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute("DELETE FROM formation_enrollments WHERE formation=?", (formation_id,))
@@ -1254,6 +1260,8 @@ def api_delete_formation(formation_id):
                 candidates.extend(delete_trail_records(connection, trail_row["id"]))
         connection.execute("DELETE FROM formations WHERE id=?", (formation_id,))
         cleanup_orphaned_media(connection, candidates)
+        if f_source:
+            quarantine_acervo_item(connection, f_source, DATA, MEDIA)
     return jsonify(ok=True)
 
 
@@ -1710,10 +1718,13 @@ def api_reorder_courses():
 def api_delete_course(course_id):
     row = get("courses", course_id)
     trail_row = db().execute("SELECT formation FROM trails WHERE id=?", (row["trail_id"],)).fetchone()
+    c_source = (row["source_folder"] or "").strip() if "source_folder" in row.keys() else ""
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         candidates = delete_course_records(connection, course_id)
         cleanup_orphaned_media(connection, candidates)
+        if c_source:
+            quarantine_acervo_item(connection, c_source, DATA, MEDIA)
         if trail_row:
             write_formation_manifest(connection, trail_row["formation"], media_dir=MEDIA)
     return jsonify(ok=True)
@@ -2628,8 +2639,17 @@ def api_delete_lesson(lesson_id):
     row = get("lessons", lesson_id)
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        cdir = infer_course_source_folder(connection, row["course"], MEDIA)
+        sub_files = [t["path"] for t in detect_lesson_subtitle_tracks(row, course_dir=cdir)]
         candidates = delete_lesson_records(connection, lesson_id)
         cleanup_orphaned_media(connection, candidates)
+        quarantine_acervo_item(
+            connection,
+            row["video"] or "",
+            DATA,
+            MEDIA,
+            companion_paths=[*candidates, *sub_files],
+        )
         write_course_manifest(connection, row["course"], media_dir=MEDIA)
     return jsonify(ok=True)
 
