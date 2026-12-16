@@ -326,6 +326,17 @@ export interface FolderScanTreeResponse {
   warnings: string[];
 }
 
+export interface LiveSyncStatus {
+  enabled: boolean;
+  running: boolean;
+  watching_roots: string[];
+  last_scan_at: string;
+  last_sync_at: string;
+  last_summary: string;
+  last_error: string;
+  changes_applied: number;
+}
+
 export interface BackupSyncResult {
   ok: boolean;
   formations_synced: number;
@@ -334,6 +345,7 @@ export interface BackupSyncResult {
   attachments_paired: number;
   files_consolidated?: number;
   duplicates_merged?: number;
+  orphans_purged?: number;
   acervo_root?: string;
   warnings: string[];
 }

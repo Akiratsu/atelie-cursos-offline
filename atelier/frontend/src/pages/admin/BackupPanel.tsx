@@ -23,6 +23,7 @@ import type {
   FolderScanTreeResponse,
   Formation,
   ImportScope,
+  LiveSyncStatus,
 } from '../../types';
 
 interface BackupPanelProps {
@@ -40,11 +41,14 @@ export function BackupPanel({
 }: BackupPanelProps) {
   const { notify } = useAuth();
 
-  // Action 0: Acervo Root Configuration
+  // Action 0: Acervo Root Configuration + Real-time Sync
   const [acervoRoot, setAcervoRoot] = useState('');
   const [acervoIsCustom, setAcervoIsCustom] = useState(false);
-  const [looseCounts, setLooseCounts] = useState({ videos: 0, courses: 0, ebooks: 0 });
+  const [looseCounts, setLooseCounts] = useState({ videos: 0, courses: 0, ebooks: 0, orphans: 0 });
   const [savingAcervo, setSavingAcervo] = useState(false);
+  const [liveSyncEnabled, setLiveSyncEnabled] = useState(true);
+  const [liveStatus, setLiveStatus] = useState<LiveSyncStatus | null>(null);
+  const [runningLiveSync, setRunningLiveSync] = useState(false);
 
   // Action 1: Force manifest sync
   const [syncing, setSyncing] = useState(false);
@@ -58,6 +62,9 @@ export function BackupPanel({
         loose_videos: number;
         loose_courses: number;
         loose_ebooks: number;
+        orphans_count?: number;
+        live_sync_enabled?: boolean;
+        live_sync?: LiveSyncStatus;
       }>('/api/admin/backup/settings');
       setAcervoRoot(res.acervo_root);
       setAcervoIsCustom(res.is_custom);
@@ -65,7 +72,10 @@ export function BackupPanel({
         videos: res.loose_videos,
         courses: res.loose_courses,
         ebooks: res.loose_ebooks,
+        orphans: res.orphans_count || 0,
       });
+      if (typeof res.live_sync_enabled === 'boolean') setLiveSyncEnabled(res.live_sync_enabled);
+      if (res.live_sync) setLiveStatus(res.live_sync);
     } catch {
       // ignore initial settings load failure
     }
@@ -73,6 +83,10 @@ export function BackupPanel({
 
   useEffect(() => {
     void loadBackupSettings();
+    const timer = window.setInterval(() => {
+      void loadBackupSettings();
+    }, 6000);
+    return () => window.clearInterval(timer);
   }, []);
 
   const handleSaveAcervoRoot = async (nextFolder?: string) => {
@@ -85,6 +99,9 @@ export function BackupPanel({
         loose_videos: number;
         loose_courses: number;
         loose_ebooks: number;
+        orphans_count?: number;
+        live_sync_enabled?: boolean;
+        live_sync?: LiveSyncStatus;
       }>('/api/admin/backup/settings', {
         method: 'PATCH',
         body: JSON.stringify({ acervo_root: (nextFolder ?? acervoRoot).trim() }),
@@ -95,14 +112,66 @@ export function BackupPanel({
         videos: res.loose_videos,
         courses: res.loose_courses,
         ebooks: res.loose_ebooks,
+        orphans: res.orphans_count || 0,
       });
-      notify('Pasta Raiz do Acervo atualizada! Novos cursos/uploads serão salvos nela.', 'success');
+      if (typeof res.live_sync_enabled === 'boolean') setLiveSyncEnabled(res.live_sync_enabled);
+      if (res.live_sync) setLiveStatus(res.live_sync);
+      notify('Pasta Raiz do Acervo atualizada! Tudo será salvo e sincronizado nela.', 'success');
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Erro ao configurar pasta do Acervo.';
       setError(msg);
       notify(msg, 'error');
     } finally {
       setSavingAcervo(false);
+    }
+  };
+
+  const handleToggleLiveSync = async (enabled: boolean) => {
+    setLiveSyncEnabled(enabled);
+    try {
+      const res = await apiFetch<{
+        live_sync_enabled?: boolean;
+        live_sync?: LiveSyncStatus;
+      }>('/api/admin/backup/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ live_sync_enabled: enabled }),
+      });
+      if (typeof res.live_sync_enabled === 'boolean') setLiveSyncEnabled(res.live_sync_enabled);
+      if (res.live_sync) setLiveStatus(res.live_sync);
+      notify(
+        enabled
+          ? 'Sincronização em tempo real com o Acervo ativada!'
+          : 'Sincronização em tempo real pausada.',
+        'info',
+      );
+    } catch (err) {
+      setLiveSyncEnabled(!enabled);
+      notify(err instanceof ApiError ? err.message : 'Erro ao atualizar sincronização.', 'error');
+    }
+  };
+
+  const handleLiveSyncNow = async () => {
+    setRunningLiveSync(true);
+    setError('');
+    try {
+      const res = await apiFetch<{
+        summary: string;
+        live_sync?: LiveSyncStatus;
+      }>('/api/admin/backup/live-sync-now', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.live_sync) setLiveStatus(res.live_sync);
+      notify(res.summary || 'Acervo sincronizado em tempo real!', 'success');
+      window.dispatchEvent(new Event('atelie:formations-changed'));
+      await loadBackupSettings();
+      await onRestored();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Erro ao sincronizar Acervo.';
+      setError(msg);
+      notify(msg, 'error');
+    } finally {
+      setRunningLiveSync(false);
     }
   };
 
@@ -325,13 +394,57 @@ export function BackupPanel({
           </button>
         </div>
 
-        {(looseCounts.videos > 0 || looseCounts.courses > 0 || looseCounts.ebooks > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)]/70 px-3.5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                liveSyncEnabled && liveStatus?.running
+                  ? 'animate-pulse bg-emerald-500'
+                  : liveSyncEnabled
+                    ? 'bg-emerald-500'
+                    : 'bg-slate-400'
+              }`}
+            />
+            <span className="font-bold text-[var(--ink)]">
+              Sincronização em Tempo Real (Acervo ↔ Plataforma):{' '}
+              {liveSyncEnabled ? 'Ativa' : 'Pausada'}
+            </span>
+            {liveStatus?.last_summary && (
+              <span className="text-[11px] text-[var(--muted)]">• {liveStatus.last_summary}</span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-[var(--ink)]">
+              <input
+                type="checkbox"
+                checked={liveSyncEnabled}
+                onChange={(e) => void handleToggleLiveSync(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--accent)]"
+              />
+              Monitorar pasta
+            </label>
+            <button
+              type="button"
+              disabled={runningLiveSync}
+              onClick={() => void handleLiveSyncNow()}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${runningLiveSync ? 'animate-spin' : ''}`} />
+              {runningLiveSync ? 'Sincronizando...' : 'Sincronizar Agora'}
+            </button>
+          </div>
+        </div>
+
+        {(looseCounts.videos > 0 ||
+          looseCounts.courses > 0 ||
+          looseCounts.ebooks > 0 ||
+          looseCounts.orphans > 0) && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-300">
             <span>
-              Detectados arquivos criados fora do Explorer ({looseCounts.courses} curso(s) sem
-              pasta, {looseCounts.videos} vídeo(s) e {looseCounts.ebooks} e-book(s) em cache).
-              Clique abaixo em <strong>Consolidar Pastas &amp; Sincronizar</strong> para organizar
-              tudo!
+              Detectados arquivos do sistema anterior fora do Acervo ({looseCounts.courses} curso(s)
+              sem pasta, {looseCounts.videos} vídeo(s), {looseCounts.ebooks} e-book(s) e{' '}
+              {looseCounts.orphans} arquivo(s) legado em cache). Clique em{' '}
+              <strong>Consolidar Pastas &amp; Sincronizar</strong> para migrar e limpar tudo!
             </span>
           </div>
         )}
@@ -393,6 +506,12 @@ export function BackupPanel({
                 syncResult.duplicates_merged > 0 && (
                   <span className="text-[var(--ink)]">
                     <strong>{syncResult.duplicates_merged}</strong> duplicidade(s) unificada(s)
+                  </span>
+                )}
+              {typeof syncResult.orphans_purged === 'number' &&
+                syncResult.orphans_purged > 0 && (
+                  <span className="text-[var(--ink)]">
+                    <strong>{syncResult.orphans_purged}</strong> arquivo(s) órfão(s) limpo(s)
                   </span>
                 )}
             </div>

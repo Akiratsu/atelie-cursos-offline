@@ -1704,6 +1704,96 @@ class FilesystemTruthFlow(unittest.TestCase):
             self.assertTrue(any(f["title"] == "Especialização em Marketing para SaaS" for f in cat3["formations"]))
             self.assertTrue(any(c["title"] == "Seja bem vindo" for c in cat3["courses"]))
 
+    def test_zero_dados_duplication_and_live_acervo_sync(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir()
+            acervo = root / "AcervoPrincipal"
+            _app, client, headers = self._boot_client(data)
+            self.assertEqual(
+                client.patch("/api/admin/backup/settings", json={"acervo_root": str(acervo), "live_sync_enabled": True}, headers=headers).status_code,
+                200,
+            )
+
+            cov_buf = io.BytesIO()
+            Image.new("RGB", (120, 68), "purple").save(cov_buf, "PNG")
+            cov_bytes = cov_buf.getvalue()
+            vid_bytes = self._make_sample_video_bytes(root)
+
+            f_res = client.post(
+                "/api/admin/formations",
+                data={"title": "Formacao Sem Duplicidade", "formation_cover": (io.BytesIO(cov_bytes), "fcov.png")},
+                headers=headers,
+            )
+            self.assertEqual(f_res.status_code, 201)
+            fid = f_res.get_json()["id"]
+            tid = client.post("/api/admin/trails", json={"formation_id": fid, "title": "Geral"}, headers=headers).get_json()["id"]
+
+            c_res = client.post(
+                "/api/admin/courses",
+                data={
+                    "title": "Curso Principal",
+                    "trail_id": str(tid),
+                    "cover": (io.BytesIO(cov_bytes), "ccov.png"),
+                    "copilot_video": (io.BytesIO(vid_bytes), "cop.mp4"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(c_res.status_code, 201)
+            cid = c_res.get_json()["id"]
+            self.assertEqual(
+                client.post(
+                    f"/api/admin/courses/{cid}/lessons",
+                    data={"title": "Aula Base", "video": (io.BytesIO(vid_bytes), "base.mp4")},
+                    headers=headers,
+                ).status_code,
+                201,
+            )
+
+            # ZERO files left behind in dados/arquivos! Everything lives directly in Acervo!
+            arquivos_dir = data / "arquivos"
+            leftover = [p for p in arquivos_dir.iterdir() if p.is_file()] if arquivos_dir.is_dir() else []
+            self.assertEqual(leftover, [])
+
+            # Drop an unreferenced legacy orphan into dados/arquivos + drop a new lesson video directly into Explorer folder
+            arquivos_dir.mkdir(parents=True, exist_ok=True)
+            orphan_file = arquivos_dir / "old_orphan_cover.webp"
+            orphan_file.write_bytes(cov_bytes)
+
+            cat_j = client.get("/api/admin/catalog", headers=headers).get_json()
+            c_dir = Path(next(c for c in cat_j["courses"] if c["id"] == cid)["source_folder"])
+            (c_dir / "02 - Adicionada No Explorer.mp4").write_bytes(vid_bytes)
+            (c_dir / "02 - Adicionada No Explorer.pt.srt").write_text(
+                "1\n00:00:00,000 --> 00:00:01,500\nSincronizada ao vivo\n",
+                encoding="utf-8",
+            )
+
+            # Live Sync Now reconciles Explorer additions & purges dados/arquivos orphan cleanly
+            ls_res = client.post("/api/admin/backup/live-sync-now", headers=headers)
+            self.assertEqual(ls_res.status_code, 200)
+            ls_json = ls_res.get_json()
+            self.assertGreaterEqual(ls_json["orphans_purged"], 1)
+            self.assertFalse(orphan_file.exists())
+
+            c_det1 = client.get(f"/api/admin/courses/{cid}", headers=headers).get_json()
+            self.assertEqual([l["title"] for l in c_det1["lessons"]], ["Aula Base", "Adicionada No Explorer"])
+
+            # Delete file directly in Explorer -> live sync prunes the deleted lesson cleanly
+            (c_dir / "02 - Adicionada No Explorer.mp4").unlink()
+            (c_dir / "02 - Adicionada No Explorer.pt.srt").unlink()
+            ls_res2 = client.post("/api/admin/backup/live-sync-now", headers=headers)
+            self.assertEqual(ls_res2.status_code, 200)
+            self.assertGreaterEqual(ls_res2.get_json()["lessons_pruned"], 1)
+            c_det2 = client.get(f"/api/admin/courses/{cid}", headers=headers).get_json()
+            self.assertEqual([l["title"] for l in c_det2["lessons"]], ["Aula Base"])
+
+            # Verify live_sync_enabled toggle persists
+            tog = client.patch("/api/admin/backup/settings", json={"live_sync_enabled": False}, headers=headers).get_json()
+            self.assertFalse(tog["live_sync_enabled"])
+            tog2 = client.patch("/api/admin/backup/settings", json={"live_sync_enabled": True}, headers=headers).get_json()
+            self.assertTrue(tog2["live_sync_enabled"])
+
 
 class SubtitleStudioFlow(unittest.TestCase):
     def _sample_video_bytes(self, root: Path) -> bytes:

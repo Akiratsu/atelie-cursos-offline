@@ -541,15 +541,9 @@ export function FolderImportModal({
                 <span className="text-xs font-semibold text-[var(--ink)]">
                   Como organizar as subpastas do curso?
                 </span>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--muted)]">
-                  <input
-                    type="checkbox"
-                    checked={copyFiles}
-                    onChange={(e) => setCopyFiles(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-[var(--accent)]"
-                  />
-                  <span>Copiar vídeos para dados/ (portátil)</span>
-                </label>
+                <span className="text-[11px] font-medium text-[var(--muted)]">
+                  Vinculado diretamente à pasta no Windows (sem duplicar em dados/arquivos)
+                </span>
               </div>
 
               <div className="grid gap-2 sm:grid-cols-2">

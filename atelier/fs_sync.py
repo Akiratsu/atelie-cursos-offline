@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +37,22 @@ EBOOKS_DIR_NAME = "_atelier_ebooks"
 
 _DEBOUNCE_LOCK = threading.Lock()
 _DEBOUNCE_TIMERS: dict[int, threading.Timer] = {}
+_LIVE_WRITE_LOCK = threading.Lock()
+_INTERNAL_WRITE_UNTIL = 0.0
+
+
+def notify_internal_write(seconds: float = 3.0) -> None:
+    """Suppress external live-sync watcher briefly after internal platform writes."""
+    global _INTERNAL_WRITE_UNTIL
+    deadline = time.monotonic() + max(0.5, float(seconds))
+    with _LIVE_WRITE_LOCK:
+        if deadline > _INTERNAL_WRITE_UNTIL:
+            _INTERNAL_WRITE_UNTIL = deadline
+
+
+def is_internal_write_active() -> bool:
+    with _LIVE_WRITE_LOCK:
+        return time.monotonic() < _INTERNAL_WRITE_UNTIL
 
 
 class FileInUseError(OSError):
@@ -186,7 +203,7 @@ def atomic_two_phase_rename(pairs: list[tuple[Path, Path]]) -> list[tuple[Path, 
     return [(src, dst) for src, _tmp, dst in stage2_done]
 
 
-def rollback_completed_renames(completed: list[tuple[Path, Path]]) -> None:
+def _atomic_write_json(target: Path, payload: dict) -> None:
     """Best-effort rollback if DB commit fails after physical renames."""
     if not completed:
         return
@@ -197,6 +214,7 @@ def rollback_completed_renames(completed: list[tuple[Path, Path]]) -> None:
 
 
 def _atomic_write_json(target: Path, payload: dict) -> None:
+    notify_internal_write()
     os.makedirs(win_long_path(target.parent), exist_ok=True)
     tmp = target.with_name(f".{target.name}.{uuid4().hex[:8]}.tmp")
     text = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -426,6 +444,7 @@ def _unique_child_path(parent: Path, name: str) -> Path:
 
 
 def _move_file_into(src: Path, dest: Path) -> Path:
+    notify_internal_write()
     src_clean = Path(os.path.abspath(strip_win_long_prefix(str(src))))
     dest_clean = Path(os.path.abspath(strip_win_long_prefix(str(dest))))
     if norm_path_key(src_clean) == norm_path_key(dest_clean):
@@ -1990,6 +2009,97 @@ def _consolidate_media_asset_to_folder(
     return 1
 
 
+def consolidate_formation_assets(connection, formation_id: int, data_dir: Path, media_dir: Path) -> int:
+    """Move a formation's (and its trails') covers out of dados/arquivos/ straight into its Explorer _atelier_assets/ folder."""
+    resolved_media = Path(_canon_abs_path(media_dir))
+    resolved_data = Path(_canon_abs_path(data_dir))
+    f = connection.execute("SELECT * FROM formations WHERE id=?", (formation_id,)).fetchone()
+    if not f:
+        return 0
+    fdir = ensure_formation_folder(connection, formation_id, resolved_data, resolved_media)
+    if not fdir:
+        return 0
+    moved = 0
+    moved += _consolidate_media_asset_to_folder(
+        connection, "formations", "cover", f["id"], f["cover"] or "", fdir, "formation_cover", resolved_media
+    )
+    moved += _consolidate_media_asset_to_folder(
+        connection, "formations", "mobile_cover", f["id"], f["mobile_cover"] or "", fdir, "formation_mobile_cover", resolved_media
+    )
+    for tr in connection.execute("SELECT id, kind, cover FROM trails WHERE formation=?", (formation_id,)).fetchall():
+        if (tr["cover"] or "").strip():
+            prefix = "trilha" if (tr["kind"] or "catalog") == "trilha" else "grupo"
+            moved += _consolidate_media_asset_to_folder(
+                connection, "trails", "cover", tr["id"], tr["cover"], fdir, f"{prefix}_{tr['id']}_cover", resolved_media
+            )
+    return moved
+
+
+def consolidate_course_assets(connection, course_id: int, data_dir: Path, media_dir: Path) -> int:
+    """Move a course's (and its modules') covers/copilot videos out of dados/arquivos/ straight into _atelier_assets/."""
+    resolved_media = Path(_canon_abs_path(media_dir))
+    resolved_data = Path(_canon_abs_path(data_dir))
+    c = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
+    if not c:
+        return 0
+    cdir = ensure_course_folder(connection, course_id, resolved_data, resolved_media)
+    if not cdir:
+        return 0
+    moved = 0
+    moved += _consolidate_media_asset_to_folder(
+        connection, "courses", "cover", c["id"], c["cover"] or "", cdir, "course_cover", resolved_media
+    )
+    moved += _consolidate_media_asset_to_folder(
+        connection, "courses", "horizontal_cover", c["id"], c["horizontal_cover"] or "", cdir, "course_hcover", resolved_media
+    )
+    moved += _consolidate_media_asset_to_folder(
+        connection, "courses", "copilot_video", c["id"], c["copilot_video"] or "", cdir, "course_copilot", resolved_media
+    )
+    for mod in connection.execute("SELECT id, cover, copilot_video FROM modules WHERE course=?", (course_id,)).fetchall():
+        moved += _consolidate_media_asset_to_folder(
+            connection, "modules", "cover", mod["id"], mod["cover"] or "", cdir, f"module_{mod['id']}_cover", resolved_media
+        )
+        moved += _consolidate_media_asset_to_folder(
+            connection, "modules", "copilot_video", mod["id"], mod["copilot_video"] or "", cdir, f"module_{mod['id']}_copilot", resolved_media
+        )
+    return moved
+
+
+def purge_orphaned_media_dir(connection, media_dir: Path) -> int:
+    """Remove stale unreferenced files inside legacy dados/arquivos/ so nothing duplicates outside Acervo."""
+    resolved_media = Path(_canon_abs_path(media_dir))
+    if not resolved_media.is_dir():
+        return 0
+    refs: set[str] = set()
+    for tbl, cols in (
+        ("formations", ("cover", "mobile_cover")),
+        ("trails", ("cover",)),
+        ("courses", ("cover", "horizontal_cover", "copilot_video")),
+        ("modules", ("cover", "copilot_video")),
+        ("lessons", ("video",)),
+        ("resources", ("path",)),
+        ("platform_resources", ("file_path",)),
+    ):
+        for col in cols:
+            for (val,) in connection.execute(f"SELECT {col} FROM {tbl} WHERE COALESCE({col},'')<>''").fetchall():
+                refs.add(norm_path_key(val))
+    purged = 0
+    try:
+        entries = list(resolved_media.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.is_file() or entry.name.endswith(".part"):
+            continue
+        if norm_path_key(entry) not in refs:
+            try:
+                entry.unlink(missing_ok=True)
+                purged += 1
+            except OSError:
+                pass
+    return purged
+
+
 def sync_all_manifests(connection, media_dir: Path, data_dir: Path | None = None) -> dict:
     """Consolidate loose media into Explorer folders, deduplicate legacy rows, pair attachments, and write all manifests."""
     resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir))))
@@ -2106,6 +2216,7 @@ def sync_all_manifests(connection, media_dir: Path, data_dir: Path | None = None
         connection, resolved_data, resolved_media
     )
     files_consolidated += ebooks_moved
+    orphans_purged = purge_orphaned_media_dir(connection, resolved_media)
 
     return {
         "formations_synced": formations_synced,
@@ -2114,6 +2225,7 @@ def sync_all_manifests(connection, media_dir: Path, data_dir: Path | None = None
         "attachments_paired": attachments_paired,
         "files_consolidated": files_consolidated,
         "duplicates_merged": dedup["merged_total"],
+        "orphans_purged": orphans_purged,
         "acervo_root": str(acervo_root),
         "warnings": warnings,
     }

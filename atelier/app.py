@@ -463,6 +463,9 @@ def upload_lesson(course_id):
 
 
 def configure_instance(port):
+    from fs_sync import purge_orphaned_media_dir
+    from live_sync import start_acervo_live_watcher
+
     global PORT
     PORT = port
     os.environ["ATELIER_PORT"] = str(port)
@@ -476,6 +479,8 @@ def configure_instance(port):
             """UPDATE subtitle_jobs SET status='error', detail='Servidor reiniciado durante o processamento.'
                WHERE status='running'"""
         )
+        purge_orphaned_media_dir(connection, MEDIA)
+    start_acervo_live_watcher(DATA / "biblioteca.sqlite", DATA, MEDIA)
 
 
 if __name__ == "__main__":

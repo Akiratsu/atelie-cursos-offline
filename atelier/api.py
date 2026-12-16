@@ -52,6 +52,8 @@ from services import (
 from fs_sync import (
     FileInUseError,
     _consolidate_platform_ebooks_and_write_acervo_manifest,
+    consolidate_course_assets,
+    consolidate_formation_assets,
     ensure_course_folder,
     ensure_formation_folder,
     flush_course_manifest_sync,
@@ -60,6 +62,7 @@ from fs_sync import (
     is_under_dir,
     materialize_lesson_media_to_explorer,
     norm_path_key,
+    purge_orphaned_media_dir,
     reorder_courses_physically,
     reorder_formations_physically,
     reorder_inner_topics_physically,
@@ -74,6 +77,12 @@ from fs_sync import (
     sync_all_manifests,
     write_course_manifest,
     write_formation_manifest,
+)
+from live_sync import (
+    get_live_sync_status,
+    is_live_sync_enabled,
+    run_live_acervo_sync,
+    set_live_sync_enabled,
 )
 from subtitle_generator import AUTOSUBS_MODELS, AUTOSUBS_RELEASES_URL, test_autosubs_exe
 from subtitle_jobs import (
@@ -1141,7 +1150,7 @@ def api_create_formation():
                 (title, cover, mobile, cover_alt, description, category, uuid4().hex),
             )
             formation_id = cursor.lastrowid
-            ensure_formation_folder(connection, formation_id, DATA, MEDIA)
+            consolidate_formation_assets(connection, formation_id, DATA, MEDIA)
             write_formation_manifest(connection, formation_id, media_dir=MEDIA)
         return jsonify(ok=True, id=formation_id), 201
     except (OSError, ValueError, sqlite3.IntegrityError) as exc:
@@ -1175,7 +1184,7 @@ def api_update_formation(formation_id):
                 (title, new_cover, new_mobile, cover_alt, description, category, formation_id),
             )
             cleanup_orphaned_media(connection, [row["cover"], row["mobile_cover"]])
-            ensure_formation_folder(connection, formation_id, DATA, MEDIA)
+            consolidate_formation_assets(connection, formation_id, DATA, MEDIA)
             write_formation_manifest(connection, formation_id, media_dir=MEDIA)
         return jsonify(ok=True, id=formation_id)
     except (OSError, ValueError, sqlite3.IntegrityError) as exc:
@@ -1299,6 +1308,7 @@ def api_create_trail():
                     (fid, trail_id, pos),
                 )
             for fid in link_ids:
+                consolidate_formation_assets(connection, fid, DATA, MEDIA)
                 write_formation_manifest(connection, fid, media_dir=MEDIA)
         return jsonify(ok=True, id=trail_id), 201
     except (OSError, ValueError) as exc:
@@ -1363,9 +1373,11 @@ def api_update_trail(trail_id):
                     (trail_id,),
                 )
             cleanup_orphaned_media(connection, [row["cover"]])
+            consolidate_formation_assets(connection, formation_id, DATA, MEDIA)
             write_formation_manifest(connection, formation_id, media_dir=MEDIA)
             for fid in (formation_ids or []):
                 if fid != formation_id:
+                    consolidate_formation_assets(connection, fid, DATA, MEDIA)
                     write_formation_manifest(connection, fid, media_dir=MEDIA)
         return jsonify(ok=True, id=trail_id)
     except (OSError, ValueError) as exc:
@@ -1576,7 +1588,7 @@ def api_create_course():
                        SELECT ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM trail_courses WHERE trail_id=?""",
                     (trail_id, course_id, section_id, trail_id),
                 )
-            ensure_course_folder(connection, course_id, DATA, MEDIA)
+            consolidate_course_assets(connection, course_id, DATA, MEDIA)
             write_course_manifest(connection, course_id, media_dir=MEDIA)
             write_formation_manifest(connection, trail_row["formation"], media_dir=MEDIA)
         return jsonify(ok=True, id=course_id), 201
@@ -1660,6 +1672,7 @@ def api_update_course(course_id):
                     (trail_id, course_id, section_id, trail_id),
                 )
             cleanup_orphaned_media(connection, [row["cover"], row["horizontal_cover"], row["copilot_video"]])
+            consolidate_course_assets(connection, course_id, DATA, MEDIA)
             write_course_manifest(connection, course_id, media_dir=MEDIA)
             write_formation_manifest(connection, trail_row["formation"], media_dir=MEDIA)
         return jsonify(ok=True, id=course_id)
@@ -2047,6 +2060,8 @@ def api_import_folder():
             t_row = connection.execute("SELECT formation FROM trails WHERE id=?", (trail_id,)).fetchone()
             if t_row:
                 write_formation_manifest(connection, t_row["formation"], media_dir=MEDIA)
+            if copy_files:
+                purge_orphaned_media_dir(connection, MEDIA)
 
         return jsonify(ok=True, scope="course", course_id=course_id, imported=imported, module_count=len(touched_modules)), 201
     except (OSError, ValueError) as exc:
@@ -2079,6 +2094,7 @@ def api_create_module():
                 "UPDATE modules SET description=?, copilot=?, copilot_subtitle=?, cover=?, copilot_video=?, uid=? WHERE id=?",
                 (description, copilot, copilot_subtitle, cover, copilot_video, uuid4().hex, module_id),
             )
+            consolidate_course_assets(connection, course_id, DATA, MEDIA)
             write_course_manifest(connection, course_id, media_dir=MEDIA)
         return jsonify(ok=True, id=module_id), 201
     except (OSError, ValueError) as exc:
@@ -2111,6 +2127,7 @@ def api_update_module(module_id):
             )
             connection.execute("UPDATE lessons SET section=? WHERE module_id=?", (title, module_id))
             cleanup_orphaned_media(connection, [row["cover"], row["copilot_video"]])
+            consolidate_course_assets(connection, row["course"], DATA, MEDIA)
             write_course_manifest(connection, row["course"], media_dir=MEDIA)
         return jsonify(ok=True)
     except (OSError, ValueError) as exc:
@@ -4108,10 +4125,16 @@ def api_backup_settings():
     conn = db()
     if request.method == "PATCH":
         data = _payload()
-        raw_root = _field(data, "acervo_root")
         try:
             with conn:
-                resolved = set_acervo_root(conn, raw_root, DATA, MEDIA)
+                if "acervo_root" in data:
+                    resolved = set_acervo_root(conn, _field(data, "acervo_root"), DATA, MEDIA)
+                else:
+                    resolved = get_acervo_root(conn, DATA, MEDIA)
+                if "live_sync_enabled" in data:
+                    raw_ls = data.get("live_sync_enabled")
+                    enabled = raw_ls if isinstance(raw_ls, bool) else str(raw_ls).lower() in {"1", "true", "on"}
+                    set_live_sync_enabled(conn, enabled)
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
     else:
@@ -4134,6 +4157,15 @@ def api_backup_settings():
         for r in conn.execute("SELECT file_path FROM platform_resources WHERE file_path<>''").fetchall()
         if is_under_dir(r["file_path"], MEDIA)
     )
+    orphans_count = 0
+    if MEDIA.is_dir():
+        try:
+            orphans_count = sum(1 for p in MEDIA.iterdir() if p.is_file() and not p.name.endswith(".part"))
+        except OSError:
+            orphans_count = 0
+    live_enabled = is_live_sync_enabled(conn)
+    live_status = get_live_sync_status()
+    live_status["enabled"] = live_enabled
     return jsonify(
         ok=True,
         acervo_root=str(resolved),
@@ -4141,7 +4173,23 @@ def api_backup_settings():
         loose_videos=loose_videos,
         loose_courses=loose_courses,
         loose_ebooks=loose_ebooks,
+        orphans_count=orphans_count,
+        live_sync_enabled=live_enabled,
+        live_sync=live_status,
     )
+
+
+@api_bp.post("/admin/backup/live-sync-now")
+@api_root_only
+def api_backup_live_sync_now():
+    try:
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            result = run_live_acervo_sync(connection, DATA, MEDIA, force=True)
+        result["live_sync"] = get_live_sync_status()
+        return jsonify(**result)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
 
 
 @api_bp.post("/admin/backup/sync-manifests")
