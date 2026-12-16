@@ -1,8 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   Captions,
+  Check,
+  Languages,
   Play,
   RotateCcw,
   SlidersHorizontal,
@@ -23,9 +25,12 @@ import {
   MediaVolumeRange,
 } from 'media-chrome/react';
 
+import type { StudentSubtitleTrack } from '../types';
+
 interface VideoPlayerProps {
   src: string;
   subtitleVttUrl?: string | null;
+  subtitleTracks?: StudentSubtitleTrack[];
   autoCaptions?: boolean;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   playing: boolean;
@@ -51,6 +56,7 @@ interface SubtitleStylePrefs {
 }
 
 const SUB_PREFS_STORAGE_KEY = 'atelie_subtitle_prefs_v1';
+const SUB_LANG_STORAGE_KEY = 'atelie_preferred_sub_lang_v1';
 
 const DEFAULT_SUB_PREFS: SubtitleStylePrefs = {
   size: '100',
@@ -154,6 +160,7 @@ function cleanCueText(raw: string): string {
 export function VideoPlayer({
   src,
   subtitleVttUrl,
+  subtitleTracks,
   autoCaptions = true,
   videoRef,
   playing,
@@ -168,12 +175,41 @@ export function VideoPlayer({
   const controllerRef = useRef<HTMLElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const menuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const langMenuRef = useRef<HTMLDivElement | null>(null);
+  const langBtnRef = useRef<HTMLButtonElement | null>(null);
+  const trackRefs = useRef<Record<string, HTMLTrackElement | null>>({});
+
+  const effectiveTracks: StudentSubtitleTrack[] = useMemo(() => {
+    if (subtitleTracks && subtitleTracks.length > 0) {
+      return subtitleTracks;
+    }
+    if (subtitleVttUrl) {
+      return [
+        {
+          id: 'default',
+          name: 'legendas.vtt',
+          lang: 'pt',
+          label: 'Legendas',
+          ext: '.vtt',
+          url: subtitleVttUrl,
+          default: true,
+        },
+      ];
+    }
+    return [];
+  }, [subtitleTracks, subtitleVttUrl]);
+
+  const hasSubtitles = effectiveTracks.length > 0;
 
   const [subPrefs, setSubPrefs] = useState<SubtitleStylePrefs>(() => loadSubtitlePrefs());
   const [subMenuOpen, setSubMenuOpen] = useState(false);
+  const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [captionsOn, setCaptionsOn] = useState(autoCaptions);
+  const [selectedTrackId, setSelectedTrackId] = useState<string>('');
   const [activeCueLines, setActiveCueLines] = useState<string[]>([]);
   const [inPip, setInPip] = useState(false);
+
+  const trackSignature = effectiveTracks.map((t) => t.url).join('|');
 
   useEffect(() => {
     try {
@@ -185,19 +221,72 @@ export function VideoPlayer({
 
   useEffect(() => {
     setCaptionsOn(autoCaptions);
-  }, [autoCaptions, subtitleVttUrl]);
+  }, [autoCaptions, src]);
 
   useEffect(() => {
-    if (!subMenuOpen) return;
+    if (effectiveTracks.length === 0) {
+      setSelectedTrackId('');
+      setLangMenuOpen(false);
+      setSubMenuOpen(false);
+      return;
+    }
+    let savedLang = '';
+    try {
+      savedLang = window.localStorage.getItem(SUB_LANG_STORAGE_KEY) || '';
+    } catch {
+      savedLang = '';
+    }
+    setSelectedTrackId((prev) => {
+      if (prev && effectiveTracks.some((t) => t.id === prev)) return prev;
+      if (savedLang) {
+        const byLang = effectiveTracks.find(
+          (t) => (t.lang || '').toLowerCase() === savedLang.toLowerCase(),
+        );
+        if (byLang) return byLang.id;
+      }
+      const def = effectiveTracks.find((t) => t.default);
+      return def ? def.id : effectiveTracks[0].id;
+    });
+  }, [trackSignature]);
+
+  const activeTrackDesc = useMemo(() => {
+    if (!effectiveTracks.length) return null;
+    return effectiveTracks.find((t) => t.id === selectedTrackId) || effectiveTracks[0];
+  }, [effectiveTracks, selectedTrackId]);
+
+  const selectTrack = (track: StudentSubtitleTrack) => {
+    setSelectedTrackId(track.id);
+    setCaptionsOn(true);
+    setLangMenuOpen(false);
+    try {
+      if (track.lang && track.lang !== 'und') {
+        window.localStorage.setItem(SUB_LANG_STORAGE_KEY, track.lang.toLowerCase());
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    if (!subMenuOpen && !langMenuOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
-      if (menuRef.current?.contains(target) || menuBtnRef.current?.contains(target)) {
+      if (
+        menuRef.current?.contains(target) ||
+        menuBtnRef.current?.contains(target) ||
+        langMenuRef.current?.contains(target) ||
+        langBtnRef.current?.contains(target)
+      ) {
         return;
       }
       setSubMenuOpen(false);
+      setLangMenuOpen(false);
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSubMenuOpen(false);
+      if (e.key === 'Escape') {
+        setSubMenuOpen(false);
+        setLangMenuOpen(false);
+      }
     };
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
@@ -205,7 +294,7 @@ export function VideoPlayer({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [subMenuOpen]);
+  }, [subMenuOpen, langMenuOpen]);
 
   useEffect(() => {
     const vid = videoRef.current;
@@ -215,14 +304,28 @@ export function VideoPlayer({
 
   useEffect(() => {
     const vid = videoRef.current;
-    if (!vid || !subtitleVttUrl) {
-      setSubMenuOpen(false);
+    if (!vid || !hasSubtitles || !activeTrackDesc) {
       setActiveCueLines([]);
       return;
     }
 
+    const resolveActiveTextTrack = (): TextTrack | null => {
+      const trackEl = trackRefs.current[activeTrackDesc.id];
+      if (trackEl?.track) return trackEl.track;
+      const list = Array.from(vid.textTracks || []);
+      return (
+        list.find(
+          (t) =>
+            t.label === activeTrackDesc.label &&
+            (t.language || 'und') === (activeTrackDesc.lang || 'und'),
+        ) ||
+        list[0] ||
+        null
+      );
+    };
+
     const syncCueLines = () => {
-      const track = vid.textTracks?.[0];
+      const track = resolveActiveTextTrack();
       if (!track || !captionsOn) {
         setActiveCueLines([]);
         return;
@@ -235,12 +338,15 @@ export function VideoPlayer({
     };
 
     const applyMode = () => {
-      const track = vid.textTracks?.[0];
-      if (!track) return;
-      // Keep native rendering hidden on-screen so our positioned overlay renders without duplication;
-      // switch temporarily to 'showing' only during Picture-in-Picture.
-      if (!captionsOn) track.mode = 'disabled';
-      else track.mode = inPip ? 'showing' : 'hidden';
+      const activeTrack = resolveActiveTextTrack();
+      const allTracks = Array.from(vid.textTracks || []);
+      for (const tr of allTracks) {
+        if (tr === activeTrack && captionsOn) {
+          tr.mode = inPip ? 'showing' : 'hidden';
+        } else {
+          tr.mode = 'disabled';
+        }
+      }
       syncCueLines();
     };
 
@@ -248,15 +354,19 @@ export function VideoPlayer({
     const onLeavePip = () => setInPip(false);
 
     const bindTrack = () => {
-      const t = vid.textTracks?.[0];
-      if (!t) return;
-      t.removeEventListener('cuechange', syncCueLines);
-      t.addEventListener('cuechange', syncCueLines);
+      const allTracks = Array.from(vid.textTracks || []);
+      for (const t of allTracks) {
+        t.removeEventListener('cuechange', syncCueLines);
+      }
+      const activeTrack = resolveActiveTextTrack();
+      if (activeTrack) {
+        activeTrack.addEventListener('cuechange', syncCueLines);
+      }
       applyMode();
     };
 
-    vid.addEventListener('loadedmetadata', applyMode);
-    vid.addEventListener('loadeddata', applyMode);
+    vid.addEventListener('loadedmetadata', bindTrack);
+    vid.addEventListener('loadeddata', bindTrack);
     vid.addEventListener('seeked', syncCueLines);
     vid.addEventListener('enterpictureinpicture', onEnterPip);
     vid.addEventListener('leavepictureinpicture', onLeavePip);
@@ -264,15 +374,17 @@ export function VideoPlayer({
     bindTrack();
 
     return () => {
-      vid.removeEventListener('loadedmetadata', applyMode);
-      vid.removeEventListener('loadeddata', applyMode);
+      vid.removeEventListener('loadedmetadata', bindTrack);
+      vid.removeEventListener('loadeddata', bindTrack);
       vid.removeEventListener('seeked', syncCueLines);
       vid.removeEventListener('enterpictureinpicture', onEnterPip);
       vid.removeEventListener('leavepictureinpicture', onLeavePip);
       vid.textTracks?.removeEventListener?.('addtrack', bindTrack);
-      vid.textTracks?.[0]?.removeEventListener('cuechange', syncCueLines);
+      for (const t of Array.from(vid.textTracks || [])) {
+        t.removeEventListener('cuechange', syncCueLines);
+      }
     };
-  }, [subtitleVttUrl, captionsOn, inPip, src, videoRef]);
+  }, [trackSignature, activeTrackDesc?.id, captionsOn, inPip, src, videoRef, hasSubtitles]);
 
   const toggleCaptionsExplicit = () => {
     setCaptionsOn((prev) => !prev);
@@ -361,19 +473,23 @@ export function VideoPlayer({
           onSeeked={onSeekedSave}
           onEnded={onEnded}
         >
-          {subtitleVttUrl && (
+          {effectiveTracks.map((tr) => (
             <track
-              key={subtitleVttUrl}
+              key={tr.url}
+              ref={(el) => {
+                trackRefs.current[tr.id] = el;
+              }}
               kind="subtitles"
-              src={subtitleVttUrl}
-              srcLang="pt"
-              label="Legendas"
+              src={tr.url}
+              srcLang={tr.lang || 'und'}
+              label={tr.label}
+              default={Boolean(activeTrackDesc && tr.id === activeTrackDesc.id)}
             />
-          )}
+          ))}
         </video>
 
         {/* Custom positioned subtitle cue overlay (tracks native WebVTT cuechange without PiP conflict) */}
-        {subtitleVttUrl && captionsOn && !inPip && activeCueLines.length > 0 && (
+        {hasSubtitles && captionsOn && !inPip && activeCueLines.length > 0 && (
           <div
             aria-live="polite"
             {...({ noautohide: '' } as Record<string, string>)}
@@ -414,7 +530,65 @@ export function VideoPlayer({
           </button>
         )}
 
-        {subtitleVttUrl && subMenuOpen && (
+        {hasSubtitles && langMenuOpen && (
+          <div
+            ref={langMenuRef}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="absolute right-12 bottom-14 z-30 w-56 rounded-2xl border border-white/15 bg-[#11121c]/95 p-2.5 text-xs text-white shadow-2xl backdrop-blur-md"
+          >
+            <div className="mb-1.5 flex items-center justify-between border-b border-white/10 px-1.5 pb-1.5">
+              <span className="flex items-center gap-1.5 text-[11px] font-bold text-white">
+                <Languages className="h-3.5 w-3.5 text-[var(--accent)]" />
+                Idioma da Legenda
+              </span>
+              <button
+                type="button"
+                onClick={() => setLangMenuOpen(false)}
+                className="rounded p-0.5 text-white/60 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setCaptionsOn(false);
+                  setLangMenuOpen(false);
+                }}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] transition ${
+                  !captionsOn
+                    ? 'bg-[var(--accent)] font-bold text-white'
+                    : 'text-white/80 hover:bg-white/10'
+                }`}
+              >
+                <span>Desativadas</span>
+                {!captionsOn && <Check className="h-3.5 w-3.5" />}
+              </button>
+              {effectiveTracks.map((tr) => {
+                const isSelected = captionsOn && activeTrackDesc?.id === tr.id;
+                return (
+                  <button
+                    key={tr.id}
+                    type="button"
+                    onClick={() => selectTrack(tr)}
+                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] transition ${
+                      isSelected
+                        ? 'bg-[var(--accent)] font-bold text-white'
+                        : 'text-white/85 hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="truncate">{tr.label}</span>
+                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {hasSubtitles && subMenuOpen && (
           <div
             ref={menuRef}
             onClick={(e) => e.stopPropagation()}
@@ -447,19 +621,42 @@ export function VideoPlayer({
               </div>
             </div>
 
-            <div className="mb-3 flex items-center justify-between rounded-xl bg-white/5 px-3 py-2">
-              <span className="text-[11px] font-medium text-white/85">Legendas (CC)</span>
-              <button
-                type="button"
-                onClick={toggleCaptionsExplicit}
-                className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
-                  captionsOn
-                    ? 'bg-[var(--accent)] text-white'
-                    : 'bg-white/15 text-white/70 hover:bg-white/25'
-                }`}
-              >
-                {captionsOn ? 'Ativadas' : 'Desativadas'}
-              </button>
+            <div className="mb-3 space-y-2 rounded-xl bg-white/5 px-3 py-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-white/85">Legendas (CC)</span>
+                <button
+                  type="button"
+                  onClick={toggleCaptionsExplicit}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold transition ${
+                    captionsOn
+                      ? 'bg-[var(--accent)] text-white'
+                      : 'bg-white/15 text-white/70 hover:bg-white/25'
+                  }`}
+                >
+                  {captionsOn ? 'Ativadas' : 'Desativadas'}
+                </button>
+              </div>
+              {effectiveTracks.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 border-t border-white/10 pt-2">
+                  {effectiveTracks.map((tr) => {
+                    const isSelected = captionsOn && activeTrackDesc?.id === tr.id;
+                    return (
+                      <button
+                        key={tr.id}
+                        type="button"
+                        onClick={() => selectTrack(tr)}
+                        className={`rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+                          isSelected
+                            ? 'bg-[var(--accent)] text-white'
+                            : 'bg-white/10 text-white/80 hover:bg-white/20'
+                        }`}
+                      >
+                        {tr.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Live Preview */}
@@ -652,7 +849,7 @@ export function VideoPlayer({
           <MediaVolumeRange />
           <MediaTimeDisplay showDuration />
           <MediaTimeRange className="flex-1" />
-          {subtitleVttUrl && (
+          {hasSubtitles && (
             <button
               type="button"
               onClick={toggleCaptionsExplicit}
@@ -666,12 +863,33 @@ export function VideoPlayer({
               <Captions className="h-4 w-4" />
             </button>
           )}
-          {subtitleVttUrl && (
+          {effectiveTracks.length > 1 && (
+            <button
+              ref={langBtnRef}
+              type="button"
+              onClick={() => {
+                setLangMenuOpen((prev) => !prev);
+                setSubMenuOpen(false);
+              }}
+              title="Selecionar idioma da legenda"
+              aria-label="Selecionar idioma da legenda"
+              className={`flex h-10 items-center gap-1 rounded-md px-2 text-[11px] font-bold text-white uppercase transition hover:bg-white/15 ${
+                langMenuOpen ? 'bg-white/20 text-[var(--accent)]' : 'text-white/90'
+              }`}
+            >
+              <Languages className="h-3.5 w-3.5" />
+              <span>{(activeTrackDesc?.lang || 'CC').toUpperCase()}</span>
+            </button>
+          )}
+          {hasSubtitles && (
             <button
               ref={menuBtnRef}
               type="button"
-              onClick={() => setSubMenuOpen((prev) => !prev)}
-              title="Estilo e posição da legenda"
+              onClick={() => {
+                setSubMenuOpen((prev) => !prev);
+                setLangMenuOpen(false);
+              }}
+              title="Idioma, estilo e posição da legenda"
               aria-label="Personalizar legendas"
               className={`flex h-10 items-center justify-center rounded-md px-2 text-white transition hover:bg-white/15 ${
                 subMenuOpen ? 'bg-white/20 text-[var(--accent)]' : ''

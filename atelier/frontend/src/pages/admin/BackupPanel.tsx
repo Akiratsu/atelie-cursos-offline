@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   Link2,
   RefreshCw,
   RotateCcw,
+  Save,
   ShieldCheck,
   Sparkles,
   Video,
@@ -39,9 +40,87 @@ export function BackupPanel({
 }: BackupPanelProps) {
   const { notify } = useAuth();
 
+  // Action 0: Acervo Root Configuration
+  const [acervoRoot, setAcervoRoot] = useState('');
+  const [acervoIsCustom, setAcervoIsCustom] = useState(false);
+  const [looseCounts, setLooseCounts] = useState({ videos: 0, courses: 0, ebooks: 0 });
+  const [savingAcervo, setSavingAcervo] = useState(false);
+
   // Action 1: Force manifest sync
   const [syncing, setSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<BackupSyncResult | null>(null);
+
+  const loadBackupSettings = async () => {
+    try {
+      const res = await apiFetch<{
+        acervo_root: string;
+        is_custom: boolean;
+        loose_videos: number;
+        loose_courses: number;
+        loose_ebooks: number;
+      }>('/api/admin/backup/settings');
+      setAcervoRoot(res.acervo_root);
+      setAcervoIsCustom(res.is_custom);
+      setLooseCounts({
+        videos: res.loose_videos,
+        courses: res.loose_courses,
+        ebooks: res.loose_ebooks,
+      });
+    } catch {
+      // ignore initial settings load failure
+    }
+  };
+
+  useEffect(() => {
+    void loadBackupSettings();
+  }, []);
+
+  const handleSaveAcervoRoot = async (nextFolder?: string) => {
+    setSavingAcervo(true);
+    setError('');
+    try {
+      const res = await apiFetch<{
+        acervo_root: string;
+        is_custom: boolean;
+        loose_videos: number;
+        loose_courses: number;
+        loose_ebooks: number;
+      }>('/api/admin/backup/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ acervo_root: (nextFolder ?? acervoRoot).trim() }),
+      });
+      setAcervoRoot(res.acervo_root);
+      setAcervoIsCustom(res.is_custom);
+      setLooseCounts({
+        videos: res.loose_videos,
+        courses: res.loose_courses,
+        ebooks: res.loose_ebooks,
+      });
+      notify('Pasta Raiz do Acervo atualizada! Novos cursos/uploads serão salvos nela.', 'success');
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Erro ao configurar pasta do Acervo.';
+      setError(msg);
+      notify(msg, 'error');
+    } finally {
+      setSavingAcervo(false);
+    }
+  };
+
+  const handlePickAcervoRoot = async () => {
+    setError('');
+    try {
+      const picked = await apiFetch<{ path: string; cancelled?: boolean }>('/api/admin/pick-folder', {
+        method: 'POST',
+        body: JSON.stringify({ initial_dir: acervoRoot }),
+      });
+      if (!picked.cancelled && picked.path) {
+        setAcervoRoot(picked.path);
+        await handleSaveAcervoRoot(picked.path);
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Seletor nativo indisponível.');
+    }
+  };
 
   // Action 2: Restore from Windows folder
   const [folder, setFolder] = useState('');
@@ -65,9 +144,10 @@ export function BackupPanel({
       });
       setSyncResult(res);
       notify(
-        `Manifestos sincronizados: ${res.formations_synced} formação(ões) e ${res.courses_synced} curso(s)!`,
+        `Manifestos sincronizados: ${res.formations_synced} formação(ões), ${res.courses_synced} curso(s) e ${res.files_consolidated || 0} arquivo(s) organizados!`,
         'success',
       );
+      await loadBackupSettings();
       await onRestored();
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Erro ao sincronizar manifestos.';
@@ -197,18 +277,79 @@ export function BackupPanel({
         </div>
       )}
 
-      {/* Action 1: Force Sync Manifests */}
+      {/* Action 0: Acervo Root Folder Configuration */}
+      <div className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
+              <FolderOpen className="h-4 w-4 text-[var(--accent)]" />
+              0. Pasta Raiz do Acervo Auto-Contido (Windows Explorer)
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">
+              Qualquer Formação, Curso, Vídeo, Legenda, Anexo ou E-book enviado manualmente pelo
+              Admin será organizado automaticamente nesta pasta em estrutura real do Windows (
+              <code>01 - Formação\01 - Curso\01 - Aula.mp4</code>), sem duplicar arquivos.
+            </p>
+          </div>
+          {acervoIsCustom && (
+            <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[10px] font-bold text-[var(--accent)] uppercase">
+              Pasta personalizada
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="text"
+            value={acervoRoot}
+            onChange={(e) => setAcervoRoot(e.target.value)}
+            placeholder="C:\MeusCursos\Acervo"
+            className="min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 font-mono text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+          />
+          <button
+            type="button"
+            onClick={() => void handlePickAcervoRoot()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            Escolher Pasta
+          </button>
+          <button
+            type="button"
+            disabled={savingAcervo}
+            onClick={() => void handleSaveAcervoRoot()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {savingAcervo ? 'Salvando...' : 'Salvar Caminho'}
+          </button>
+        </div>
+
+        {(looseCounts.videos > 0 || looseCounts.courses > 0 || looseCounts.ebooks > 0) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-300">
+            <span>
+              Detectados arquivos criados fora do Explorer ({looseCounts.courses} curso(s) sem
+              pasta, {looseCounts.videos} vídeo(s) e {looseCounts.ebooks} e-book(s) em cache).
+              Clique abaixo em <strong>Consolidar Pastas &amp; Sincronizar</strong> para organizar
+              tudo!
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Action 1: Force Sync Manifests & Consolidate */}
       <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
               <HardDrive className="h-4 w-4 text-[var(--accent)]" />
-              1. Forçar Sincronização de Manifestos (Gerar Backup Auto-Contido)
+              1. Consolidar Pastas &amp; Sincronizar Manifestos (Gerar Backup Auto-Contido)
             </h3>
             <p className="mt-0.5 text-xs text-[var(--muted)]">
-              Varre todo o catálogo no SQLite atual, pareia novos arquivos irmãos (.rar, .zip, .7z,
-              .pdf, legendas) encontrados nas pastas e grava imediatamente os arquivos{' '}
-              <code>_formacao_meta.json</code> e <code>_curso_meta.json</code> no disco.
+              Move uploads manuais avulsos para pastas organizadas do Windows Explorer, pareia
+              anexos (.rar, .zip, .7z, .pdf, legendas) e grava{' '}
+              <code>_acervo_meta.json</code>, <code>_formacao_meta.json</code> e{' '}
+              <code>_curso_meta.json</code>.
             </p>
           </div>
           <button
@@ -218,7 +359,7 @@ export function BackupPanel({
             className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
-            {syncing ? 'Sincronizando...' : 'Forçar Sincronização de Manifestos'}
+            {syncing ? 'Consolidando...' : 'Consolidar & Sincronizar Tudo'}
           </button>
         </div>
 
@@ -241,6 +382,19 @@ export function BackupPanel({
               <span className="text-[var(--ink)]">
                 <strong>{syncResult.attachments_paired}</strong> novo(s) anexo(s) pareado(s)
               </span>
+              {typeof syncResult.files_consolidated === 'number' &&
+                syncResult.files_consolidated > 0 && (
+                  <span className="text-[var(--ink)]">
+                    <strong>{syncResult.files_consolidated}</strong> arquivo(s) organizado(s) em
+                    pastas
+                  </span>
+                )}
+              {typeof syncResult.duplicates_merged === 'number' &&
+                syncResult.duplicates_merged > 0 && (
+                  <span className="text-[var(--ink)]">
+                    <strong>{syncResult.duplicates_merged}</strong> duplicidade(s) unificada(s)
+                  </span>
+                )}
             </div>
             {syncResult.warnings.length > 0 && (
               <div className="space-y-1 border-t border-amber-500/20 pt-2 text-[11px] text-amber-600 dark:text-amber-300">

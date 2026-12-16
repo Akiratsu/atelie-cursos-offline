@@ -2,12 +2,14 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
 from PIL import Image
 import av
@@ -795,6 +797,7 @@ class OfflineFlow(unittest.TestCase):
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+
 class FilesystemTruthFlow(unittest.TestCase):
     def _make_sample_video_bytes(self, root: Path) -> bytes:
         frame = Image.new("RGB", (64, 36), "navy")
@@ -1444,6 +1447,263 @@ class FilesystemTruthFlow(unittest.TestCase):
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_self_contained_acervo_root_manual_uploads_consolidation_and_restore(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir()
+            acervo = root / "MeuAcervoWindows"
+            _app, client, headers = self._boot_client(data)
+
+            # 1. Configure custom Acervo root folder
+            s0 = client.get("/api/admin/backup/settings", headers=headers)
+            self.assertEqual(s0.status_code, 200)
+            s1 = client.patch(
+                "/api/admin/backup/settings",
+                json={"acervo_root": str(acervo)},
+                headers=headers,
+            )
+            self.assertEqual(s1.status_code, 200)
+            self.assertEqual(Path(s1.get_json()["acervo_root"]).resolve(), acervo.resolve())
+            self.assertTrue(acervo.is_dir())
+
+            # 2. Manual Admin creations (Custom Category -> Formation -> Course -> Lesson w/ video + attachment + transcript + E-book)
+            cat_res = client.post("/api/admin/categories", json={"label": "Marketing SaaS"}, headers=headers)
+            self.assertEqual(cat_res.status_code, 201)
+            cat_slug = cat_res.get_json()["slug"]
+
+            f_res = client.post(
+                "/api/admin/formations",
+                json={
+                    "title": "Especialização em Marketing para SaaS",
+                    "category": cat_slug,
+                    "description": "Formação manual auto-contida",
+                },
+                headers=headers,
+            )
+            self.assertEqual(f_res.status_code, 201)
+            f_payload = f_res.get_json()
+            fid = f_payload["id"]
+
+            # Find formation + create catalog trail linked to formation
+            cat_json = client.get("/api/admin/catalog", headers=headers).get_json()
+            f_row = next(f for f in cat_json["formations"] if f["id"] == fid)
+            f_dir = Path(f_row["source_folder"])
+            self.assertTrue(f_dir.is_dir())
+            self.assertEqual(f_dir.parent.resolve(), acervo.resolve())
+            self.assertTrue((f_dir / "_formacao_meta.json").is_file())
+
+            t_res = client.post(
+                "/api/admin/trails",
+                json={"formation_id": fid, "title": "Geral"},
+                headers=headers,
+            )
+            self.assertEqual(t_res.status_code, 201)
+            tid = t_res.get_json()["id"]
+
+            c_res = client.post(
+                "/api/admin/courses",
+                json={"title": "Seja bem vindo", "trail_id": tid, "description": "Curso manual"},
+                headers=headers,
+            )
+            self.assertEqual(c_res.status_code, 201)
+            cid = c_res.get_json()["id"]
+            cat_after_c = client.get("/api/admin/catalog", headers=headers).get_json()
+            c_summary0 = next(c for c in cat_after_c["courses"] if c["id"] == cid)
+            c_dir = Path(c_summary0["source_folder"])
+            self.assertTrue(c_dir.is_dir())
+            self.assertEqual(c_dir.parent.resolve(), f_dir.resolve())
+            self.assertTrue((c_dir / "_curso_meta.json").is_file())
+
+            vid_bytes = self._make_sample_video_bytes(root)
+
+            l_res = client.post(
+                f"/api/admin/courses/{cid}/lessons",
+                data={
+                    "title": "Boas Vindas",
+                    "topic": "Comece Aqui",
+                    "description": "Aula inicial do SaaS.",
+                    "resource_links": json.dumps([{"title": "Checklist Notion", "url": "https://example.com/saas"}]),
+                    "video": (io.BytesIO(vid_bytes), "intro_manual.mp4"),
+                    "assets": (io.BytesIO(b"PDF-FAKE-CONTENT"), "GuiaSaaS.pdf"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(l_res.status_code, 201)
+            lid = l_res.get_json()["id"]
+
+            # Verify files landed inside clean Explorer folders under acervo_root (NOT dados/arquivos/)
+            disk_vids = list(c_dir.rglob("*.mp4"))
+            self.assertEqual(len(disk_vids), 1)
+            video_path = disk_vids[0]
+            self.assertNotIn("arquivos", video_path.parts)
+            self.assertTrue(any(p.name.endswith("GuiaSaaS.pdf") for p in video_path.parent.iterdir()))
+
+            # Upload 2 distinct language subtitles (.pt.srt and .en.srt) and verify player tracks + delete one
+            pt_srt = b"1\n00:00:00,000 --> 00:00:02,000\nOla em Portugues\n"
+            en_srt = b"1\n00:00:00,000 --> 00:00:02,000\nHello in English\n"
+            up_sub = client.post(
+                f"/api/admin/subtitles/lesson/{lid}/upload",
+                data={
+                    "files": [
+                        (io.BytesIO(pt_srt), f"{video_path.stem}.pt.srt"),
+                        (io.BytesIO(en_srt), f"{video_path.stem}.en.srt"),
+                    ]
+                },
+                headers=headers,
+            )
+            self.assertEqual(up_sub.status_code, 201)
+            self.assertEqual(sorted(t["lang"] for t in up_sub.get_json()["tracks"] if t["ext"] in {".srt", ".vtt"}), ["en", "pt"])
+
+            st_lesson = client.get(f"/api/student/lessons/{lid}").get_json()
+            sub_tracks = st_lesson["lesson"]["subtitle_tracks"]
+            self.assertEqual([t["lang"] for t in sub_tracks], ["pt", "en"])
+            vtt_pt = client.get(sub_tracks[0]["url"])
+            vtt_en = client.get(sub_tracks[1]["url"])
+            self.assertEqual(vtt_pt.status_code, 200)
+            self.assertEqual(vtt_en.status_code, 200)
+            self.assertIn(b"Ola em Portugues", vtt_pt.data)
+            self.assertIn(b"Hello in English", vtt_en.data)
+
+            # Delete English subtitle via Admin panel API -> Portuguese stays intact
+            en_track = next(t for t in up_sub.get_json()["tracks"] if t["lang"] == "en")
+            del_sub = client.delete(
+                f"/api/admin/subtitles/lesson/{lid}/track",
+                json={"track_path": en_track["path"], "track_name": en_track["name"]},
+                headers=headers,
+            )
+            self.assertEqual(del_sub.status_code, 200)
+            self.assertFalse(Path(en_track["path"]).exists())
+            st_lesson_after = client.get(f"/api/student/lessons/{lid}").get_json()
+            self.assertEqual([t["lang"] for t in st_lesson_after["lesson"]["subtitle_tracks"]], ["pt"])
+
+            # Re-importing the exact same course folder via /api/admin/courses/import-folder must NOT duplicate!
+            reimp = client.post(
+                "/api/admin/courses/import-folder",
+                json={"folder": str(c_dir), "scope": "course", "trail_id": tid},
+                headers=headers,
+            )
+            self.assertEqual(reimp.status_code, 201)
+
+            # Create an E-book platform resource and ensure it moves into <acervo_root>/_atelier_ebooks/
+            eb_res = client.post(
+                "/api/admin/platform-resources",
+                data={
+                    "kind": "ebook",
+                    "title": "Playbook SaaS",
+                    "description": "Ebook oficial",
+                    "file": (io.BytesIO(b"%PDF-1.4\nplaybook"), "PlaybookSaaS.pdf"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(eb_res.status_code, 201)
+            self.assertTrue((acervo / "_acervo_meta.json").is_file())
+            ebooks_dir = acervo / "_atelier_ebooks"
+            self.assertTrue(ebooks_dir.is_dir())
+            self.assertTrue(any(p.name.endswith("PlaybookSaaS.pdf") for p in ebooks_dir.iterdir()))
+
+            # 3. Simulate BOTH a legacy/loose course AND legacy duplicate DB rows before consolidation
+            arquivos_dir = data / "arquivos"
+            arquivos_dir.mkdir(parents=True, exist_ok=True)
+            loose_vid = arquivos_dir / "deadbeef-aula_solta.mp4"
+            loose_vid.write_bytes(vid_bytes)
+            import app_state
+            with _app.app_context(), app_state.db() as conn:
+                # Legacy loose course in dados/arquivos/
+                conn.execute(
+                    "INSERT INTO courses (trail_id, trail, title, source_folder, position, uid) VALUES (?, 'Geral', ?, '', 9, ?)",
+                    (tid, "Curso Solto Antigo", uuid4().hex),
+                )
+                loose_cid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.execute(
+                    "INSERT INTO modules (course, title, position, uid) VALUES (?, 'Principal', 1, ?)",
+                    (loose_cid, uuid4().hex),
+                )
+                loose_mid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.execute(
+                    "INSERT INTO lessons (course, section, module_id, title, video, aula_uid, position) VALUES (?, 'Principal', ?, 'Aula Perdida', ?, 'uid-loose-1', 1)",
+                    (loose_cid, loose_mid, str(loose_vid)),
+                )
+                # Inject a duplicate lesson pointing to the same video inside cid to verify deduplication!
+                c1_mod_id = conn.execute("SELECT module_id FROM lessons WHERE id=?", (lid,)).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO lessons (course, section, module_id, title, video, aula_uid, position) VALUES (?, 'Aulas', ?, 'Boas Vindas Dup', ?, ?, 9)",
+                    (cid, c1_mod_id, str(video_path), uuid4().hex),
+                )
+                conn.commit()
+
+            # Check backup settings detects loose video
+            s2 = client.get("/api/admin/backup/settings", headers=headers).get_json()
+            self.assertGreaterEqual(s2["loose_videos"], 1)
+
+            # 4. Run Consolidate & Sync -> deduplicates AND moves loose file into Explorer folder under acervo_root
+            sync_res = client.post("/api/admin/backup/sync-manifests", headers=headers)
+            self.assertEqual(sync_res.status_code, 200)
+            sync_json = sync_res.get_json()
+            self.assertGreaterEqual(sync_json["files_consolidated"], 1)
+            self.assertGreaterEqual(sync_json["duplicates_merged"], 1)
+            self.assertFalse(loose_vid.exists())
+            s3 = client.get("/api/admin/backup/settings", headers=headers).get_json()
+            self.assertEqual(s3["loose_videos"], 0)
+            self.assertEqual(s3["loose_ebooks"], 0)
+
+            c_detail_dedup = client.get(f"/api/admin/courses/{cid}", headers=headers).get_json()
+            self.assertEqual(len(c_detail_dedup["lessons"]), 1)
+
+            cat_loose = client.get("/api/admin/catalog", headers=headers).get_json()
+            loose_summary = next(c for c in cat_loose["courses"] if c["id"] == loose_cid)
+            loose_sf = Path(loose_summary["source_folder"])
+            self.assertTrue(loose_sf.is_dir())
+            self.assertTrue(str(loose_sf.resolve()).startswith(str(acervo.resolve())))
+            self.assertTrue(any(loose_sf.rglob("*.mp4")))
+
+            # 5. Copy the entire Acervo folder to a brand-new drive/path and restore on an empty DB!
+            copied_acervo = root / "DriveExternoCopia" / "MeuAcervoBackup"
+            shutil.copytree(acervo, copied_acervo)
+
+            data_clean = root / "data_clean"
+            data_clean.mkdir()
+            _app2, client2, headers2 = self._boot_client(data_clean)
+            scan2 = client2.post(
+                "/api/admin/backup/scan-restore",
+                json={"folder": str(copied_acervo), "scope": "auto"},
+                headers=headers2,
+            )
+            self.assertEqual(scan2.status_code, 200)
+            self.assertEqual(scan2.get_json()["detected_scope"], "acervo")
+
+            rest2 = client2.post(
+                "/api/admin/backup/restore",
+                json={"folder": str(copied_acervo), "scope": "auto"},
+                headers=headers2,
+            )
+            self.assertEqual(rest2.status_code, 201)
+
+            cat2 = client2.get("/api/admin/catalog", headers=headers2).get_json()
+            self.assertTrue(any(c["slug"] == cat_slug and c["label"] == "Marketing SaaS" for c in cat2["categories"]))
+            self.assertTrue(any(f["title"] == "Especialização em Marketing para SaaS" for f in cat2["formations"]))
+            self.assertTrue(any(c["title"] == "Seja bem vindo" for c in cat2["courses"]))
+            self.assertTrue(any(c["title"] == "Curso Solto Antigo" for c in cat2["courses"]))
+
+            ebooks2 = client2.get("/api/admin/platform-resources", headers=headers2).get_json()["items"]
+            self.assertTrue(any(it["title"] == "Playbook SaaS" and it["kind"] == "ebook" and it["file_exists"] for it in ebooks2))
+
+            # Also verify restoring ONLY the copied Formation folder onto another fresh blank DB!
+            copied_formation_dir = copied_acervo / f_dir.name
+            data_clean_f = root / "data_clean_formation"
+            data_clean_f.mkdir()
+            _app3, client3, headers3 = self._boot_client(data_clean_f)
+            rest_f = client3.post(
+                "/api/admin/backup/restore",
+                json={"folder": str(copied_formation_dir), "scope": "auto"},
+                headers=headers3,
+            )
+            self.assertEqual(rest_f.status_code, 201)
+            cat3 = client3.get("/api/admin/catalog", headers=headers3).get_json()
+            self.assertTrue(any(c["slug"] == cat_slug and c["label"] == "Marketing SaaS" for c in cat3["categories"]))
+            self.assertTrue(any(f["title"] == "Especialização em Marketing para SaaS" for f in cat3["formations"]))
+            self.assertTrue(any(c["title"] == "Seja bem vindo" for c in cat3["courses"]))
+
 
 class SubtitleStudioFlow(unittest.TestCase):
     def _sample_video_bytes(self, root: Path) -> bytes:
@@ -1794,6 +2054,7 @@ class SubtitleStudioFlow(unittest.TestCase):
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
 
+
 class McpEqualizationFlow(unittest.TestCase):
     def test_mcp_streamable_http_dynamic_all_courses_and_test_endpoint(self):
         import threading
@@ -1964,3 +2225,4 @@ class McpEqualizationFlow(unittest.TestCase):
 
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+

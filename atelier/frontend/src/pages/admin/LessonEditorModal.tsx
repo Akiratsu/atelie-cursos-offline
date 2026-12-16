@@ -24,6 +24,7 @@ import type {
   ModuleItem,
   PromptBlock,
   ResourceLink,
+  SubtitleTrackFile,
 } from '../../types';
 import { parseTranscript } from '../../utils/vtt';
 
@@ -70,6 +71,7 @@ export function LessonEditorModal({
 
   // Transcript
   const [transcript, setTranscript] = useState('');
+  const [subtitleTracks, setSubtitleTracks] = useState<SubtitleTrackFile[]>([]);
   const [subtitleFiles, setSubtitleFiles] = useState<File[]>([]);
   const [subtitlePath, setSubtitlePath] = useState('');
   const [processingKind, setProcessingKind] = useState<'transcript' | 'ocr' | null>(null);
@@ -103,6 +105,7 @@ export function LessonEditorModal({
     setVideoPath('');
     setRemoveVideo(false);
     setTranscript(lesson?.transcript || '');
+    setSubtitleTracks(lesson?.subtitle_tracks || []);
     setSubtitleFiles([]);
     setSubtitlePath('');
     setPrompts(
@@ -161,6 +164,24 @@ export function LessonEditorModal({
     }
   };
 
+  const handleDeleteSubtitleTrack = async (track: SubtitleTrackFile) => {
+    if (!lesson) return;
+    try {
+      const res = await apiFetch<{ tracks: SubtitleTrackFile[] }>(
+        `/api/admin/subtitles/lesson/${lesson.id}/track`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({ track_path: track.path, track_name: track.name }),
+        },
+      );
+      setSubtitleTracks(res.tracks || []);
+      notify(`Legenda "${track.name}" excluída.`, 'success');
+      onSaved();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao excluir legenda.', 'error');
+    }
+  };
+
   const handleDeleteResource = async (resId: number) => {
     try {
       await apiFetch(`/api/admin/resources/${resId}`, { method: 'DELETE' });
@@ -206,7 +227,9 @@ export function LessonEditorModal({
       if (videoPath.trim()) form.set('video_path', videoPath.trim());
 
       form.set('transcript', transcript);
-      if (subtitleFiles[0]) form.set('subtitle', subtitleFiles[0]);
+      for (const sf of subtitleFiles) {
+        form.append('subtitles', sf);
+      }
       if (subtitlePath.trim()) form.set('subtitle_path', subtitlePath.trim());
 
       const cleanedPrompts = prompts.filter((p) => p.content.trim().length > 0);
@@ -540,14 +563,66 @@ export function LessonEditorModal({
               </div>
 
               <DropzoneField
-                label="Importar arquivo de transcrição (.vtt, .srt, .txt)"
-                hint="Ao selecionar um arquivo, o texto abaixo é preenchido automaticamente para você editar."
+                label="Importar arquivo(s) de legenda / transcrição (.vtt, .srt, .txt)"
+                hint="Você pode selecionar vários arquivos de idiomas diferentes (ex: aula.pt.srt e aula.en.srt) — eles serão salvos na pasta da aula."
                 accept=".vtt,.srt,.txt"
+                multiple
                 files={subtitleFiles}
                 onFilesChange={(f) => void handleSubtitleUploadPreview(f)}
                 pathValue={subtitlePath}
                 onPathChange={setSubtitlePath}
               />
+
+              {lesson && (subtitleTracks.length > 0 || transcript.trim()) && (
+                <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">
+                      Legendas na pasta da aula ({subtitleTracks.length})
+                    </span>
+                    {subtitleTracks.length === 0 && transcript.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTranscript('');
+                          void apiFetch(`/api/admin/subtitles/lesson/${lesson.id}/track`, {
+                            method: 'DELETE',
+                            body: JSON.stringify({ clear_db_transcript: true }),
+                          }).then(() => {
+                            notify('Legenda removida.', 'success');
+                            onSaved();
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 bg-red-500/10 px-2 py-0.5 text-[11px] font-semibold text-[var(--danger)] hover:bg-red-500/20"
+                      >
+                        <Trash2 className="h-3 w-3" /> Excluir legenda do banco
+                      </button>
+                    )}
+                  </div>
+                  {subtitleTracks.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {subtitleTracks.map((tr) => (
+                        <div
+                          key={tr.path}
+                          className="inline-flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-xs"
+                        >
+                          <span className="font-mono font-semibold text-[var(--ink)]">
+                            {tr.lang ? `${tr.lang.toUpperCase()} — ` : ''}
+                            {tr.name}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSubtitleTrack(tr)}
+                            title={`Excluir ${tr.name}`}
+                            className="rounded p-1 text-[var(--muted)] hover:bg-red-500/15 hover:text-[var(--danger)]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="grid gap-4 lg:grid-cols-2">
                 <label className="block space-y-1.5">

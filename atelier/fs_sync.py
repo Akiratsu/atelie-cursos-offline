@@ -32,6 +32,7 @@ from uploads import (
 
 logger = logging.getLogger(__name__)
 ASSETS_DIR_NAME = "_atelier_assets"
+EBOOKS_DIR_NAME = "_atelier_ebooks"
 
 _DEBOUNCE_LOCK = threading.Lock()
 _DEBOUNCE_TIMERS: dict[int, threading.Timer] = {}
@@ -70,18 +71,29 @@ def strip_win_long_prefix(path: str) -> str:
     return path
 
 
+def _canon_abs_path(path: Path | str) -> str:
+    cleaned = strip_win_long_prefix(str(path))
+    try:
+        resolved = strip_win_long_prefix(os.path.realpath(cleaned))
+        if resolved:
+            return os.path.abspath(resolved)
+    except OSError:
+        pass
+    return os.path.abspath(cleaned)
+
+
 def norm_path_key(path: Path | str) -> str:
     if not path:
         return ""
-    return os.path.normcase(os.path.abspath(strip_win_long_prefix(str(path))))
+    return os.path.normcase(_canon_abs_path(path))
 
 
 def is_under_dir(path: Path | str, root_dir: Path | str) -> bool:
     if not path or not root_dir:
         return False
     try:
-        p = Path(os.path.abspath(strip_win_long_prefix(str(path))))
-        r = Path(os.path.abspath(strip_win_long_prefix(str(root_dir))))
+        p = Path(_canon_abs_path(path))
+        r = Path(_canon_abs_path(root_dir))
         return p.is_relative_to(r)
     except (OSError, ValueError):
         return False
@@ -385,6 +397,387 @@ def _rewrite_path_prefix_in_db(connection, old_dir: Path, new_dir: Path) -> None
                     f"UPDATE {table} SET {set_clause} WHERE id=?",
                     (*updates.values(), row["id"]),
                 )
+
+
+# ---------------------------------------------------------------------------
+# Self-Contained Acervo Root & Physical Materialization Helpers
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_fs_name(raw: str, fallback: str = "Item", max_len: int = 96) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(raw or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip(" .")
+    return cleaned or fallback
+
+
+def _unique_child_path(parent: Path, name: str) -> Path:
+    candidate = parent / name
+    if not os.path.exists(win_long_path(candidate)):
+        return candidate
+    stem = Path(name).stem
+    suffix = Path(name).suffix
+    idx = 2
+    while os.path.exists(win_long_path(candidate)):
+        candidate = parent / f"{stem} ({idx}){suffix}"
+        idx += 1
+    return candidate
+
+
+def _move_file_into(src: Path, dest: Path) -> Path:
+    src_clean = Path(os.path.abspath(strip_win_long_prefix(str(src))))
+    dest_clean = Path(os.path.abspath(strip_win_long_prefix(str(dest))))
+    if norm_path_key(src_clean) == norm_path_key(dest_clean):
+        return dest_clean
+    os.makedirs(win_long_path(dest_clean.parent), exist_ok=True)
+    if os.path.exists(win_long_path(dest_clean)):
+        dest_clean = _unique_child_path(dest_clean.parent, dest_clean.name)
+    tmp = dest_clean.with_name(f".{dest_clean.name}.{uuid4().hex[:8]}.part")
+    try:
+        try:
+            os.replace(win_long_path(src_clean), win_long_path(dest_clean))
+        except OSError:
+            with open(win_long_path(src_clean), "rb") as rf, open(win_long_path(tmp), "wb") as wf:
+                shutil.copyfileobj(rf, wf)
+            os.replace(win_long_path(tmp), win_long_path(dest_clean))
+            try:
+                os.unlink(win_long_path(src_clean))
+            except OSError:
+                pass
+    finally:
+        if os.path.exists(win_long_path(tmp)):
+            try:
+                os.unlink(win_long_path(tmp))
+            except OSError:
+                pass
+    return dest_clean
+
+
+def get_acervo_root(connection, data_dir: Path, media_dir: Path | None = None) -> Path:
+    resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir or (Path(data_dir) / "arquivos")))))
+    row = connection.execute("SELECT value FROM platform_settings WHERE key='acervo_root'").fetchone()
+    configured = str(row["value"] if row else "").strip().strip('"').strip("'")
+    if configured:
+        cand = Path(os.path.abspath(strip_win_long_prefix(configured)))
+        if cand.is_absolute() and not is_under_dir(cand, resolved_media):
+            os.makedirs(win_long_path(cand), exist_ok=True)
+            return cand
+    default_root = Path(os.path.abspath(strip_win_long_prefix(str(Path(data_dir) / "Acervo"))))
+    os.makedirs(win_long_path(default_root), exist_ok=True)
+    return default_root
+
+
+def set_acervo_root(connection, folder: str, data_dir: Path, media_dir: Path | None = None) -> Path:
+    resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir or (Path(data_dir) / "arquivos")))))
+    cleaned = str(folder or "").strip().strip('"').strip("'")
+    if not cleaned:
+        connection.execute("DELETE FROM platform_settings WHERE key='acervo_root'")
+        return get_acervo_root(connection, data_dir, resolved_media)
+    cand = Path(os.path.abspath(strip_win_long_prefix(cleaned)))
+    if not cand.is_absolute():
+        raise ValueError("Informe o caminho absoluto da pasta do Acervo no Windows.")
+    if is_under_dir(cand, resolved_media):
+        raise ValueError("A pasta do Acervo não pode ficar dentro da pasta interna dados/arquivos.")
+    os.makedirs(win_long_path(cand), exist_ok=True)
+    connection.execute(
+        "INSERT INTO platform_settings(key, value) VALUES('acervo_root', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(cand),),
+    )
+    return cand
+
+
+def ensure_formation_folder(
+    connection, formation_id: int, data_dir: Path, media_dir: Path
+) -> Path | None:
+    frow = connection.execute("SELECT * FROM formations WHERE id=?", (formation_id,)).fetchone()
+    if not frow:
+        return None
+    existing_dir = infer_formation_source_folder(connection, formation_id, media_dir)
+    if existing_dir:
+        return existing_dir
+
+    acervo_root = get_acervo_root(connection, data_dir, media_dir)
+    all_forms = connection.execute(
+        "SELECT id FROM formations WHERE archived=0 ORDER BY position, id"
+    ).fetchall()
+    total = max(1, len(all_forms))
+    idx = next((i for i, r in enumerate(all_forms, 1) if r["id"] == formation_id), 1)
+    folder_name = prefixed_name(_sanitize_fs_name(frow["title"], f"Formacao {formation_id}"), idx, total)
+    dest = _unique_child_path(acervo_root, folder_name)
+    os.makedirs(win_long_path(dest), exist_ok=True)
+    connection.execute("UPDATE formations SET source_folder=? WHERE id=?", (str(dest), formation_id))
+    return dest
+
+
+def ensure_course_folder(
+    connection, course_id: int, data_dir: Path, media_dir: Path
+) -> Path | None:
+    existing_dir = infer_course_source_folder(connection, course_id, media_dir)
+    if existing_dir:
+        return existing_dir
+
+    crow = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
+    if not crow:
+        return None
+    trow = connection.execute("SELECT * FROM trails WHERE id=?", (crow["trail_id"],)).fetchone()
+    if not trow:
+        return None
+    fdir = ensure_formation_folder(connection, trow["formation"], data_dir, media_dir)
+    if not fdir:
+        return None
+
+    catalog_trails = connection.execute(
+        "SELECT id, title, source_folder FROM trails WHERE formation=? AND COALESCE(kind,'catalog')='catalog' ORDER BY position, id",
+        (trow["formation"],),
+    ).fetchall()
+    use_group_dir = (
+        trow["kind"] != "trilha"
+        and (len(catalog_trails) > 1 or (trow["source_folder"] or "").strip() or (trow["title"] or "").strip() not in {"Geral", "Sem trilha", ""})
+    )
+    parent_dir = fdir
+    if use_group_dir:
+        g_sf = (trow["source_folder"] or "").strip()
+        if g_sf and os.path.isdir(win_long_path(g_sf)) and not is_under_dir(g_sf, media_dir):
+            parent_dir = Path(os.path.abspath(strip_win_long_prefix(g_sf)))
+        else:
+            g_total = max(1, len(catalog_trails))
+            g_idx = next((i for i, r in enumerate(catalog_trails, 1) if r["id"] == trow["id"]), 1)
+            g_name = prefixed_name(_sanitize_fs_name(trow["title"], f"Grupo {trow['id']}"), g_idx, g_total)
+            parent_dir = _unique_child_path(fdir, g_name)
+            os.makedirs(win_long_path(parent_dir), exist_ok=True)
+            connection.execute("UPDATE trails SET source_folder=? WHERE id=?", (str(parent_dir), trow["id"]))
+
+    sib_courses = connection.execute(
+        "SELECT id FROM courses WHERE trail_id=? ORDER BY position, id", (trow["id"],)
+    ).fetchall()
+    c_total = max(1, len(sib_courses))
+    c_idx = next((i for i, r in enumerate(sib_courses, 1) if r["id"] == course_id), 1)
+    c_name = prefixed_name(_sanitize_fs_name(crow["title"], f"Curso {course_id}"), c_idx, c_total)
+    dest = _unique_child_path(parent_dir, c_name)
+    os.makedirs(win_long_path(dest), exist_ok=True)
+    connection.execute("UPDATE courses SET source_folder=? WHERE id=?", (str(dest), course_id))
+    return dest
+
+
+def ensure_lesson_target_dir(
+    connection, lesson_row, course_row, data_dir: Path, media_dir: Path
+) -> Path | None:
+    course_id = course_row["id"]
+    cdir = ensure_course_folder(connection, course_id, data_dir, media_dir)
+    if not cdir:
+        return None
+
+    mods = connection.execute(
+        "SELECT * FROM modules WHERE course=? ORDER BY position, id", (course_id,)
+    ).fetchall()
+    mod = next((m for m in mods if m["id"] == lesson_row["module_id"]), None)
+    if not mod:
+        return cdir
+
+    m_total = len(mods)
+    mod_title = (mod["title"] or "").strip()
+    m_sf = (mod["source_folder"] or "").strip()
+    if m_sf and os.path.isdir(win_long_path(m_sf)) and not is_under_dir(m_sf, media_dir):
+        mod_dir = Path(os.path.abspath(strip_win_long_prefix(m_sf)))
+    elif m_total > 1 or mod_title not in {"Aulas", "Geral", ""}:
+        m_idx = next((i for i, m in enumerate(mods, 1) if m["id"] == mod["id"]), 1)
+        m_name = prefixed_name(_sanitize_fs_name(mod_title or f"Sessao {mod['id']}"), m_idx, m_total)
+        # Reuse existing directory with same clean name if already present
+        mod_dir = None
+        clean_mod_cf = _sanitize_fs_name(strip_numeric_prefix(mod_title)).casefold()
+        for sub in _natural_subdirs(cdir):
+            if strip_numeric_prefix(sub.name).casefold() == clean_mod_cf:
+                mod_dir = sub
+                break
+        if mod_dir is None:
+            mod_dir = _unique_child_path(cdir, m_name)
+            os.makedirs(win_long_path(mod_dir), exist_ok=True)
+        connection.execute("UPDATE modules SET source_folder=? WHERE id=?", (str(mod_dir), mod["id"]))
+    else:
+        mod_dir = cdir
+
+    topic = (lesson_row["topic"] if "topic" in lesson_row.keys() else "") or ""
+    if not topic.strip():
+        return mod_dir
+
+    try:
+        topics_list = json.loads(mod["topics_json"] or "[]")
+        if not isinstance(topics_list, list):
+            topics_list = []
+    except ValueError:
+        topics_list = []
+
+    cur_dir = mod_dir
+    parts = [p.strip() for p in topic.split("/") if p.strip()]
+    for depth, raw_part in enumerate(parts):
+        clean_part = _sanitize_fs_name(strip_numeric_prefix(raw_part) or raw_part)
+        matched = None
+        for sub in _natural_subdirs(cur_dir):
+            if strip_numeric_prefix(sub.name).casefold() == clean_part.casefold():
+                matched = sub
+                break
+        if matched is None:
+            if depth == 0 and raw_part in topics_list:
+                t_idx = topics_list.index(raw_part) + 1
+                t_total = max(1, len(topics_list))
+            else:
+                siblings = _natural_subdirs(cur_dir)
+                t_idx = len(siblings) + 1
+                t_total = t_idx
+            matched = _unique_child_path(cur_dir, prefixed_name(clean_part, t_idx, t_total))
+            os.makedirs(win_long_path(matched), exist_ok=True)
+        cur_dir = matched
+    return cur_dir
+
+
+def materialize_lesson_media_to_explorer(
+    connection, lesson_id: int, data_dir: Path, media_dir: Path
+) -> int:
+    """Ensure a lesson's video, subtitle, and attachments sit in clean numbered Explorer folders."""
+    lrow = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if not lrow:
+        return 0
+    crow = connection.execute("SELECT * FROM courses WHERE id=?", (lrow["course"],)).fetchone()
+    if not crow:
+        return 0
+    target_dir = ensure_lesson_target_dir(connection, lrow, crow, data_dir, media_dir)
+    if not target_dir:
+        return 0
+
+    mod_lessons = connection.execute(
+        "SELECT id, position FROM lessons WHERE module_id=? ORDER BY position, id",
+        (lrow["module_id"],),
+    ).fetchall()
+    total = max(1, len(mod_lessons))
+    idx = next((i for i, r in enumerate(mod_lessons, 1) if r["id"] == lesson_id), 1)
+    clean_stem = _sanitize_fs_name(strip_numeric_prefix(lrow["title"]) or lrow["title"], f"Aula {lesson_id}")
+    target_stem = prefixed_name(clean_stem, idx, total)
+    moved_count = 0
+
+    vpath_str = (lrow["video"] or "").strip()
+    active_video: Path | None = None
+    if vpath_str and os.path.isfile(win_long_path(vpath_str)):
+        vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
+        if is_under_dir(vp, media_dir):
+            dest_video = _move_file_into(vp, target_dir / f"{target_stem}{vp.suffix.lower()}")
+            connection.execute("UPDATE lessons SET video=? WHERE id=?", (str(dest_video), lesson_id))
+            active_video = dest_video
+            moved_count += 1
+        else:
+            active_video = vp
+
+    stem_for_siblings = active_video.stem if active_video else target_stem
+    sub_dir = active_video.parent if active_video else target_dir
+    transcript_txt = (lrow["transcript"] or "").strip()
+    if transcript_txt:
+        existing_sub = (
+            find_matching_transcript(active_video, root=ensure_course_folder(connection, crow["id"], data_dir, media_dir))
+            if active_video
+            else None
+        )
+        if existing_sub is None and os.path.isdir(win_long_path(sub_dir)):
+            is_timed = bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", transcript_txt))
+            sub_ext = ".srt" if is_timed else ".txt"
+            sub_target = sub_dir / f"{stem_for_siblings}{sub_ext}"
+            if not os.path.exists(win_long_path(sub_target)):
+                os.makedirs(win_long_path(sub_target.parent), exist_ok=True)
+                with open(win_long_path(sub_target), "w", encoding="utf-8") as fh:
+                    fh.write(transcript_txt + "\n")
+
+    for rrow in connection.execute("SELECT * FROM resources WHERE lesson=? ORDER BY id", (lesson_id,)).fetchall():
+        rpath_str = (rrow["path"] or "").strip()
+        if not rpath_str or not is_under_dir(rpath_str, media_dir):
+            continue
+        rp = Path(os.path.abspath(strip_win_long_prefix(rpath_str)))
+        if not os.path.isfile(win_long_path(rp)):
+            continue
+        orig_name = Path(rrow["title"] or rp.name)
+        clean_desc = _sanitize_fs_name(strip_numeric_prefix(orig_name.stem) or orig_name.stem, "Anexo")
+        if clean_desc.casefold() == clean_stem.casefold():
+            att_name = f"{stem_for_siblings}{orig_name.suffix}"
+        else:
+            att_name = f"{stem_for_siblings} - {clean_desc}{orig_name.suffix}"
+        dest_att = _move_file_into(rp, sub_dir / att_name)
+        connection.execute(
+            "UPDATE resources SET path=?, title=? WHERE id=?",
+            (str(dest_att), dest_att.name, rrow["id"]),
+        )
+        moved_count += 1
+
+    return moved_count
+
+
+def _consolidate_platform_ebooks_and_write_acervo_manifest(
+    connection, data_dir: Path, media_dir: Path
+) -> tuple[Path, int]:
+    acervo_root = get_acervo_root(connection, data_dir, media_dir)
+    ebooks_dir = acervo_root / EBOOKS_DIR_NAME
+    moved = 0
+
+    cats = [
+        {
+            "slug": r["slug"],
+            "label": r["label"],
+            "position": r["position"],
+            "is_system": bool(r["is_system"]),
+        }
+        for r in connection.execute("SELECT * FROM portal_categories ORDER BY position, id").fetchall()
+    ]
+
+    resources_out = []
+    for pr in connection.execute("SELECT * FROM platform_resources ORDER BY position, id").fetchall():
+        fp = (pr["file_path"] or "").strip()
+        rel_path = ""
+        if fp and os.path.isfile(win_long_path(fp)):
+            fp_abs = Path(os.path.abspath(strip_win_long_prefix(fp)))
+            rel_existing = _safe_rel_path(fp_abs, acervo_root)
+            if rel_existing:
+                rel_path = rel_existing
+            else:
+                os.makedirs(win_long_path(ebooks_dir), exist_ok=True)
+                clean_fn = _sanitize_fs_name(
+                    Path(pr["file_name"] or pr["title"] or fp_abs.name).stem, f"ebook_{pr['id']}"
+                ) + (Path(pr["file_name"] or fp_abs.name).suffix or fp_abs.suffix)
+                if is_under_dir(fp_abs, media_dir):
+                    dest = _move_file_into(fp_abs, ebooks_dir / clean_fn)
+                    connection.execute(
+                        "UPDATE platform_resources SET file_path=?, file_name=? WHERE id=?",
+                        (str(dest), dest.name, pr["id"]),
+                    )
+                    moved += 1
+                else:
+                    dest = ebooks_dir / clean_fn
+                    if not os.path.exists(win_long_path(dest)):
+                        with open(win_long_path(fp_abs), "rb") as rf, open(win_long_path(dest), "wb") as wf:
+                            shutil.copyfileobj(rf, wf)
+                rel_path = _safe_rel_path(dest, acervo_root)
+
+        resources_out.append(
+            {
+                "kind": pr["kind"],
+                "title": pr["title"],
+                "description": pr["description"] or "",
+                "url": pr["url"] or "",
+                "file_name": pr["file_name"] or "",
+                "file_rel_path": rel_path,
+                "icon": pr["icon"] or "sparkles",
+                "show_in_menu": bool(pr["show_in_menu"]),
+                "position": pr["position"],
+            }
+        )
+
+    manifest = {
+        "schema_version": 1,
+        "acervo_root": str(acervo_root),
+        "categorias": cats,
+        "recursos_globais": resources_out,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    target = acervo_root / "_acervo_meta.json"
+    _atomic_write_json(target, manifest)
+    return target, moved
 
 
 # ---------------------------------------------------------------------------
@@ -1300,32 +1693,385 @@ def flush_course_manifest_sync(connection, course_id: int, media_dir: Path | Non
 # ---------------------------------------------------------------------------
 
 
-def sync_all_manifests(connection, media_dir: Path) -> dict:
-    """Scan all catalog entries, auto-pair missing disk attachments/subtitles, and write all manifests."""
+def _merge_duplicate_lessons(connection, primary_id: int, dup_id: int) -> None:
+    """Merge study progress, XP, questions, resources, and non-empty metadata from dup_id into primary_id, then delete dup_id."""
+    p = connection.execute("SELECT * FROM lessons WHERE id=?", (primary_id,)).fetchone()
+    d = connection.execute("SELECT * FROM lessons WHERE id=?", (dup_id,)).fetchone()
+    if not p or not d or primary_id == dup_id:
+        return
+
+    connection.execute(
+        """UPDATE lessons SET
+             video = CASE WHEN COALESCE(video,'')='' THEN ? ELSE video END,
+             transcript = CASE WHEN COALESCE(transcript,'')='' THEN ? ELSE transcript END,
+             prompt = CASE WHEN COALESCE(prompt,'')='' THEN ? ELSE prompt END,
+             prompts_json = CASE WHEN COALESCE(prompts_json,'') IN ('','[]') THEN ? ELSE prompts_json END,
+             tasks = CASE WHEN COALESCE(tasks,'')='' THEN ? ELSE tasks END,
+             description = CASE WHEN COALESCE(description,'')='' THEN ? ELSE description END,
+             resource_links = CASE WHEN COALESCE(resource_links,'') IN ('','[]') THEN ? ELSE resource_links END,
+             visual_text = CASE WHEN COALESCE(visual_text,'')='' THEN ? ELSE visual_text END,
+             duration = CASE WHEN COALESCE(duration,0)<=0 THEN ? ELSE duration END
+           WHERE id=?""",
+        (
+            d["video"],
+            d["transcript"],
+            d["prompt"],
+            d["prompts_json"],
+            d["tasks"],
+            d["description"],
+            d["resource_links"],
+            d["visual_text"],
+            d["duration"],
+            primary_id,
+        ),
+    )
+
+    existing_res_keys = {
+        norm_path_key(r["path"])
+        for r in connection.execute("SELECT path FROM resources WHERE lesson=?", (primary_id,)).fetchall()
+        if r["path"]
+    }
+    for rr in connection.execute("SELECT * FROM resources WHERE lesson=?", (dup_id,)).fetchall():
+        rkey = norm_path_key(rr["path"]) if rr["path"] else ""
+        if rkey and rkey in existing_res_keys:
+            connection.execute("DELETE FROM resources WHERE id=?", (rr["id"],))
+        else:
+            connection.execute("UPDATE resources SET lesson=? WHERE id=?", (primary_id, rr["id"]))
+            if rkey:
+                existing_res_keys.add(rkey)
+
+    for st in connection.execute("SELECT * FROM study WHERE lesson=?", (dup_id,)).fetchall():
+        p_st = connection.execute(
+            "SELECT * FROM study WHERE user=? AND lesson=?", (st["user"], primary_id)
+        ).fetchone()
+        if not p_st:
+            connection.execute("UPDATE study SET lesson=? WHERE user=? AND lesson=?", (primary_id, st["user"], dup_id))
+        else:
+            connection.execute(
+                """UPDATE study SET
+                     done = MAX(done, ?),
+                     favorite = MAX(favorite, ?),
+                     position = MAX(position, ?),
+                     reaction = CASE WHEN reaction=0 THEN ? ELSE reaction END,
+                     note = CASE WHEN COALESCE(note,'')='' THEN ? ELSE note END,
+                     tasks = CASE WHEN COALESCE(tasks,'')='' THEN ? ELSE tasks END
+                   WHERE user=? AND lesson=?""",
+                (
+                    st["done"],
+                    st["favorite"],
+                    st["position"],
+                    st["reaction"],
+                    st["note"],
+                    st["tasks"],
+                    st["user"],
+                    primary_id,
+                ),
+            )
+            connection.execute("DELETE FROM study WHERE user=? AND lesson=?", (st["user"], dup_id))
+
+    for xr in connection.execute("SELECT * FROM xp WHERE lesson=?", (dup_id,)).fetchall():
+        connection.execute(
+            "INSERT OR IGNORE INTO xp(user, lesson, activity, points) VALUES(?, ?, ?, ?)",
+            (xr["user"], primary_id, xr["activity"], xr["points"]),
+        )
+    connection.execute("DELETE FROM xp WHERE lesson=?", (dup_id,))
+    connection.execute("UPDATE questions SET lesson=? WHERE lesson=?", (primary_id, dup_id))
+    connection.execute("DELETE FROM media_jobs WHERE lesson=?", (dup_id,))
+    for tbl in ("subtitle_jobs",):
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+            connection.execute(f"DELETE FROM {tbl} WHERE lesson_id=?", (dup_id,))
+    connection.execute("DELETE FROM lesson_uploads WHERE lesson=?", (dup_id,))
+    connection.execute("DELETE FROM lessons WHERE id=?", (dup_id,))
+
+
+def deduplicate_catalog(connection, media_dir: Path | None = None) -> dict:
+    """Merge duplicate resources, lessons, trails, courses, and formations inherited from legacy imports."""
+    merged_resources = 0
+    merged_lessons = 0
+    merged_trails = 0
+    merged_courses = 0
+    merged_formations = 0
+
+    # 1. Duplicate resources per lesson pointing to identical normalized path
+    seen_res: dict[tuple[int, str], int] = {}
+    for rr in connection.execute("SELECT id, lesson, path, uid FROM resources ORDER BY id").fetchall():
+        rp = (rr["path"] or "").strip()
+        if not rp:
+            continue
+        k = (rr["lesson"], norm_path_key(rp))
+        if k in seen_res:
+            connection.execute("DELETE FROM resources WHERE id=?", (rr["id"],))
+            merged_resources += 1
+        else:
+            seen_res[k] = rr["id"]
+
+    # 2. Duplicate lessons inside the same course pointing to exact same video file on disk
+    by_course_vid: dict[tuple[int, str], list[sqlite3.Row]] = {}
+    for lr in connection.execute("SELECT * FROM lessons ORDER BY id").fetchall():
+        vp = (lr["video"] or "").strip()
+        if vp:
+            by_course_vid.setdefault((lr["course"], norm_path_key(vp)), []).append(lr)
+    for _k, rows in by_course_vid.items():
+        if len(rows) <= 1:
+            continue
+        def _lesson_score(r):
+            res_cnt = connection.execute("SELECT COUNT(*) FROM resources WHERE lesson=?", (r["id"],)).fetchone()[0]
+            has_tr = 1 if (r["transcript"] or "").strip() else 0
+            st_cnt = connection.execute("SELECT COUNT(*) FROM study WHERE lesson=?", (r["id"],)).fetchone()[0]
+            return (-(res_cnt + has_tr * 2 + st_cnt * 3), r["id"])
+        ordered = sorted(rows, key=_lesson_score)
+        primary_id = ordered[0]["id"]
+        for dup in ordered[1:]:
+            _merge_duplicate_lessons(connection, primary_id, dup["id"])
+            merged_lessons += 1
+
+    # 3. Duplicate lessons in same module & title where one has valid video on disk and another has missing/empty video
+    by_mod_title: dict[tuple[int, str], list[sqlite3.Row]] = {}
+    for lr in connection.execute("SELECT * FROM lessons ORDER BY id").fetchall():
+        tkey = (lr["title"] or "").strip().casefold()
+        if tkey:
+            by_mod_title.setdefault((lr["module_id"], tkey), []).append(lr)
+    for _k, rows in by_mod_title.items():
+        if len(rows) <= 1:
+            continue
+        valid = [r for r in rows if (r["video"] or "").strip() and os.path.isfile(win_long_path(r["video"]))]
+        invalid = [r for r in rows if r["id"] not in {v["id"] for v in valid}]
+        if valid and invalid:
+            primary_id = valid[0]["id"]
+            for dup in invalid:
+                _merge_duplicate_lessons(connection, primary_id, dup["id"])
+                merged_lessons += 1
+
+    # 4. Duplicate catalog trails inside the same formation with same normalized title
+    seen_trails: dict[tuple[int, str], int] = {}
+    for tr in connection.execute(
+        "SELECT id, formation, title FROM trails WHERE COALESCE(kind,'catalog')='catalog' ORDER BY position, id"
+    ).fetchall():
+        tk = (tr["formation"], (tr["title"] or "").strip().casefold())
+        if tk in seen_trails:
+            keep_tid = seen_trails[tk]
+            keep_row = connection.execute("SELECT title FROM trails WHERE id=?", (keep_tid,)).fetchone()
+            connection.execute(
+                "UPDATE courses SET trail_id=?, trail=? WHERE trail_id=?",
+                (keep_tid, keep_row["title"], tr["id"]),
+            )
+            connection.execute(
+                "UPDATE OR IGNORE formation_trails SET trail_id=? WHERE trail_id=?",
+                (keep_tid, tr["id"]),
+            )
+            connection.execute("DELETE FROM formation_trails WHERE trail_id=?", (tr["id"],))
+            connection.execute("DELETE FROM trails WHERE id=?", (tr["id"],))
+            merged_trails += 1
+        else:
+            seen_trails[tk] = tr["id"]
+
+    # 5. Duplicate courses pointing to exact same source_folder
+    by_course_sf: dict[str, list[sqlite3.Row]] = {}
+    for cr in connection.execute("SELECT * FROM courses WHERE COALESCE(source_folder,'')<>'' ORDER BY id").fetchall():
+        if media_dir and is_under_dir(cr["source_folder"], media_dir):
+            continue
+        by_course_sf.setdefault(norm_path_key(cr["source_folder"]), []).append(cr)
+    for _sfk, rows in by_course_sf.items():
+        if len(rows) <= 1:
+            continue
+        def _course_score(r):
+            lcnt = connection.execute("SELECT COUNT(*) FROM lessons WHERE course=?", (r["id"],)).fetchone()[0]
+            return (-lcnt, r["id"])
+        ordered = sorted(rows, key=_course_score)
+        keep_cid = ordered[0]["id"]
+        for dup in ordered[1:]:
+            dcid = dup["id"]
+            for lr in connection.execute("SELECT id, module_id, title, video FROM lessons WHERE course=?", (dcid,)).fetchall():
+                vp = (lr["video"] or "").strip()
+                match = None
+                if vp:
+                    for cand in connection.execute("SELECT id, video FROM lessons WHERE course=? AND video<>''", (keep_cid,)).fetchall():
+                        if norm_path_key(cand["video"]) == norm_path_key(vp):
+                            match = cand["id"]
+                            break
+                if match:
+                    _merge_duplicate_lessons(connection, match, lr["id"])
+                    merged_lessons += 1
+            connection.execute(
+                "INSERT OR IGNORE INTO course_enrollments(user_id, course_id) SELECT user_id, ? FROM course_enrollments WHERE course_id=?",
+                (keep_cid, dcid),
+            )
+            connection.execute("DELETE FROM course_enrollments WHERE course_id=?", (dcid,))
+            connection.execute(
+                "INSERT OR IGNORE INTO trail_courses(trail_id, course_id, section_id, position) SELECT trail_id, ?, section_id, position FROM trail_courses WHERE course_id=?",
+                (keep_cid, dcid),
+            )
+            connection.execute("DELETE FROM trail_courses WHERE course_id=?", (dcid,))
+            # Delete remaining lessons/modules of duplicate course if empty/duplicates
+            rem = connection.execute("SELECT COUNT(*) FROM lessons WHERE course=?", (dcid,)).fetchone()[0]
+            if rem == 0:
+                connection.execute("DELETE FROM modules WHERE course=?", (dcid,))
+                connection.execute("DELETE FROM courses WHERE id=?", (dcid,))
+                merged_courses += 1
+
+    # 6. Duplicate non-archived formations pointing to exact same source_folder
+    by_form_sf: dict[str, list[sqlite3.Row]] = {}
+    for fr in connection.execute(
+        "SELECT * FROM formations WHERE archived=0 AND COALESCE(source_folder,'')<>'' ORDER BY position, id"
+    ).fetchall():
+        if media_dir and is_under_dir(fr["source_folder"], media_dir):
+            continue
+        by_form_sf.setdefault(norm_path_key(fr["source_folder"]), []).append(fr)
+    for _fk, rows in by_form_sf.items():
+        if len(rows) <= 1:
+            continue
+        keep_fid = rows[0]["id"]
+        for dup in rows[1:]:
+            dfid = dup["id"]
+            connection.execute("UPDATE trails SET formation=? WHERE formation=?", (keep_fid, dfid))
+            connection.execute(
+                "INSERT OR IGNORE INTO formation_trails(formation_id, trail_id, position) SELECT ?, trail_id, position FROM formation_trails WHERE formation_id=?",
+                (keep_fid, dfid),
+            )
+            connection.execute("DELETE FROM formation_trails WHERE formation_id=?", (dfid,))
+            connection.execute(
+                "INSERT OR IGNORE INTO formation_enrollments(user_id, formation_id) SELECT user_id, ? FROM formation_enrollments WHERE formation_id=?",
+                (keep_fid, dfid),
+            )
+            connection.execute("DELETE FROM formation_enrollments WHERE formation_id=?", (dfid,))
+            connection.execute("DELETE FROM formations WHERE id=?", (dfid,))
+            merged_formations += 1
+
+    return {
+        "merged_resources": merged_resources,
+        "merged_lessons": merged_lessons,
+        "merged_trails": merged_trails,
+        "merged_courses": merged_courses,
+        "merged_formations": merged_formations,
+        "merged_total": merged_resources + merged_lessons + merged_trails + merged_courses + merged_formations,
+    }
+
+
+def _consolidate_media_asset_to_folder(
+    connection,
+    table: str,
+    col: str,
+    row_id: int,
+    cur_path: str,
+    folder: Path,
+    asset_name: str,
+    media_dir: Path,
+) -> int:
+    """Move a cover/asset file currently sitting in media_dir into <folder>/_atelier_assets/ cleanly."""
+    if not cur_path or not is_under_dir(cur_path, media_dir):
+        return 0
+    src = Path(os.path.abspath(strip_win_long_prefix(cur_path)))
+    if not os.path.isfile(win_long_path(src)):
+        return 0
+    dest = folder / ASSETS_DIR_NAME / f"{asset_name}{src.suffix.lower() or '.webp'}"
+    # Only move (instead of copying) if no other row references this exact source path
+    refs = 0
+    src_k = norm_path_key(src)
+    for tbl, cols in (
+        ("formations", ("cover", "mobile_cover")),
+        ("trails", ("cover",)),
+        ("courses", ("cover", "horizontal_cover", "copilot_video")),
+        ("modules", ("cover", "copilot_video")),
+    ):
+        for c_name in cols:
+            for r in connection.execute(f"SELECT id, {c_name} AS v FROM {tbl} WHERE {c_name}<>''").fetchall():
+                if not (tbl == table and c_name == col and r["id"] == row_id):
+                    if norm_path_key(r["v"]) == src_k:
+                        refs += 1
+    if refs == 0:
+        final_path = _move_file_into(src, dest)
+    else:
+        os.makedirs(win_long_path(dest.parent), exist_ok=True)
+        final_path = dest if os.path.exists(win_long_path(dest)) else dest
+        if not os.path.exists(win_long_path(final_path)):
+            with open(win_long_path(src), "rb") as rf, open(win_long_path(final_path), "wb") as wf:
+                shutil.copyfileobj(rf, wf)
+    connection.execute(f"UPDATE {table} SET {col}=? WHERE id=?", (str(final_path), row_id))
+    return 1
+
+
+def sync_all_manifests(connection, media_dir: Path, data_dir: Path | None = None) -> dict:
+    """Consolidate loose media into Explorer folders, deduplicate legacy rows, pair attachments, and write all manifests."""
+    resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir))))
+    resolved_data = Path(os.path.abspath(strip_win_long_prefix(str(data_dir or resolved_media.parent))))
+    dedup = deduplicate_catalog(connection, resolved_media)
     formations_synced = 0
     courses_synced = 0
     lessons_synced = 0
     attachments_paired = 0
+    files_consolidated = 0
     warnings: list[str] = []
 
-    courses = connection.execute("SELECT id, title FROM courses ORDER BY position, id").fetchall()
-    for c in courses:
-        cdir = infer_course_source_folder(connection, c["id"], media_dir)
-        if not cdir:
-            warnings.append(f"Curso '{c['title']}' não possui pasta física local vinculada.")
+    acervo_root = get_acervo_root(connection, resolved_data, resolved_media)
+
+    # First ensure every non-empty or non-placeholder formation gets an Explorer folder
+    formations = connection.execute("SELECT * FROM formations ORDER BY position, id").fetchall()
+    for f in formations:
+        course_cnt = connection.execute(
+            "SELECT COUNT(*) FROM courses c JOIN trails t ON t.id=c.trail_id WHERE t.formation=?",
+            (f["id"],),
+        ).fetchone()[0]
+        if f["title"] == "Minha biblioteca" and course_cnt == 0 and not infer_formation_source_folder(connection, f["id"], resolved_media):
             continue
+        fdir = ensure_formation_folder(connection, f["id"], resolved_data, resolved_media)
+        if fdir:
+            files_consolidated += _consolidate_media_asset_to_folder(
+                connection, "formations", "cover", f["id"], f["cover"] or "", fdir, "formation_cover", resolved_media
+            )
+            files_consolidated += _consolidate_media_asset_to_folder(
+                connection, "formations", "mobile_cover", f["id"], f["mobile_cover"] or "", fdir, "formation_mobile_cover", resolved_media
+            )
+            for tr in connection.execute("SELECT id, kind, cover FROM trails WHERE formation=?", (f["id"],)).fetchall():
+                if (tr["cover"] or "").strip():
+                    prefix = "trilha" if (tr["kind"] or "catalog") == "trilha" else "grupo"
+                    files_consolidated += _consolidate_media_asset_to_folder(
+                        connection, "trails", "cover", tr["id"], tr["cover"], fdir, f"{prefix}_{tr['id']}_cover", resolved_media
+                    )
+
+    courses = connection.execute("SELECT * FROM courses ORDER BY position, id").fetchall()
+    for c in courses:
+        cdir = ensure_course_folder(connection, c["id"], resolved_data, resolved_media)
+        if not cdir:
+            warnings.append(f"Curso '{c['title']}' não pôde ter pasta física criada.")
+            continue
+
+        files_consolidated += _consolidate_media_asset_to_folder(
+            connection, "courses", "cover", c["id"], c["cover"] or "", cdir, "course_cover", resolved_media
+        )
+        files_consolidated += _consolidate_media_asset_to_folder(
+            connection, "courses", "horizontal_cover", c["id"], c["horizontal_cover"] or "", cdir, "course_hcover", resolved_media
+        )
+        files_consolidated += _consolidate_media_asset_to_folder(
+            connection, "courses", "copilot_video", c["id"], c["copilot_video"] or "", cdir, "course_copilot", resolved_media
+        )
+
+        # Move module covers & copilot_videos if sitting in media_dir
+        for mod in connection.execute("SELECT id, cover, copilot_video FROM modules WHERE course=?", (c["id"],)).fetchall():
+            files_consolidated += _consolidate_media_asset_to_folder(
+                connection, "modules", "cover", mod["id"], mod["cover"] or "", cdir, f"module_{mod['id']}_cover", resolved_media
+            )
+            files_consolidated += _consolidate_media_asset_to_folder(
+                connection, "modules", "copilot_video", mod["id"], mod["copilot_video"] or "", cdir, f"module_{mod['id']}_copilot", resolved_media
+            )
+
         lessons = connection.execute(
             "SELECT id, video, transcript FROM lessons WHERE course=? ORDER BY position, id",
             (c["id"],),
         ).fetchall()
         for l in lessons:
             lessons_synced += 1
-            vpath_str = (l["video"] or "").strip()
-            if not vpath_str or is_under_dir(vpath_str, media_dir) or not os.path.isfile(win_long_path(vpath_str)):
+            files_consolidated += materialize_lesson_media_to_explorer(
+                connection, l["id"], resolved_data, resolved_media
+            )
+            l_fresh = connection.execute(
+                "SELECT id, video, transcript FROM lessons WHERE id=?", (l["id"],)
+            ).fetchone()
+            vpath_str = (l_fresh["video"] or "").strip()
+            if not vpath_str or is_under_dir(vpath_str, resolved_media) or not os.path.isfile(win_long_path(vpath_str)):
                 continue
             vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
             matched_sub = find_matching_transcript(vp, root=cdir)
-            if not (l["transcript"] or "").strip() and matched_sub and os.path.isfile(win_long_path(matched_sub)):
+            if not (l_fresh["transcript"] or "").strip() and matched_sub and os.path.isfile(win_long_path(matched_sub)):
                 try:
                     with open(win_long_path(matched_sub), "rb") as stream:
                         connection.execute(
@@ -1349,19 +2095,26 @@ def sync_all_manifests(connection, media_dir: Path) -> dict:
                     existing_res_keys.add(norm_path_key(att_abs))
                     attachments_paired += 1
 
-        if write_course_manifest(connection, c["id"], media_dir=media_dir):
+        if write_course_manifest(connection, c["id"], media_dir=resolved_media):
             courses_synced += 1
 
-    formations = connection.execute("SELECT id, title FROM formations ORDER BY position, id").fetchall()
     for f in formations:
-        if write_formation_manifest(connection, f["id"], media_dir=media_dir):
+        if write_formation_manifest(connection, f["id"], media_dir=resolved_media):
             formations_synced += 1
+
+    _, ebooks_moved = _consolidate_platform_ebooks_and_write_acervo_manifest(
+        connection, resolved_data, resolved_media
+    )
+    files_consolidated += ebooks_moved
 
     return {
         "formations_synced": formations_synced,
         "courses_synced": courses_synced,
         "lessons_synced": lessons_synced,
         "attachments_paired": attachments_paired,
+        "files_consolidated": files_consolidated,
+        "duplicates_merged": dedup["merged_total"],
+        "acervo_root": str(acervo_root),
         "warnings": warnings,
     }
 
@@ -1375,7 +2128,9 @@ def _natural_subdirs(folder: Path) -> list[Path]:
     try:
         children = [
             p for p in folder.iterdir()
-            if p.is_dir() and p.name.casefold() not in (IGNORED_DIR_NAMES | SUBTITLE_DIR_NAMES)
+            if p.is_dir()
+            and not p.name.startswith((".", "_"))
+            and p.name.casefold() not in (IGNORED_DIR_NAMES | SUBTITLE_DIR_NAMES)
         ]
     except OSError:
         return []
@@ -1396,7 +2151,7 @@ def _has_any_videos(folder: Path) -> bool:
             if not p.is_file() or p.suffix.lower() not in VIDEO:
                 continue
             rel_parts = [pt.casefold() for pt in p.relative_to(folder).parts[:-1]]
-            if not any(pt in IGNORED_DIR_NAMES for pt in rel_parts):
+            if not any(pt in IGNORED_DIR_NAMES or pt.startswith("_") or pt.startswith(".") for pt in rel_parts):
                 return True
     except OSError:
         return False
@@ -1406,6 +2161,8 @@ def _has_any_videos(folder: Path) -> bool:
 def detect_folder_scope(root: Path, requested_scope: str = "auto") -> str:
     if requested_scope in {"course", "formation", "acervo"}:
         return requested_scope
+    if (root / "_acervo_meta.json").is_file():
+        return "acervo"
     if (root / "_curso_meta.json").is_file():
         return "course"
     if (root / "_formacao_meta.json").is_file():
@@ -1436,7 +2193,7 @@ def _collect_course_videos_ordered(course_dir: Path) -> list[Path]:
         if not p.is_file() or p.suffix.lower() not in VIDEO:
             continue
         rel_parts = [pt.casefold() for pt in p.relative_to(course_dir).parts[:-1]]
-        if any(pt in IGNORED_DIR_NAMES for pt in rel_parts):
+        if any(pt in IGNORED_DIR_NAMES or pt.startswith("_") or pt.startswith(".") for pt in rel_parts):
             continue
         videos.append(p)
     videos.sort(key=lambda p: tuple(natural_sort_key(part) for part in p.relative_to(course_dir).parts))
@@ -2570,6 +3327,55 @@ def restore_from_folder(
         attachments_restored = res["attachments"]
 
     else:  # acervo
+        a_meta = _read_json_file(root / "_acervo_meta.json")
+        if a_meta:
+            for cat in a_meta.get("categorias") or []:
+                slug = str(cat.get("slug") or "").strip()
+                label = str(cat.get("label") or "").strip()
+                if not slug or not label or slug == "trilha":
+                    continue
+                is_sys = 1 if (cat.get("is_system") or slug in {"formacao", "especializacao"}) else 0
+                pos = int(cat.get("position") or 0)
+                connection.execute(
+                    """INSERT INTO portal_categories(slug, label, position, is_system)
+                       VALUES(?, ?, ?, ?)
+                       ON CONFLICT(slug) DO UPDATE SET label=excluded.label""",
+                    (slug, label[:60], pos or 1, is_sys),
+                )
+            for res in a_meta.get("recursos_globais") or []:
+                r_title = str(res.get("title") or "").strip()
+                r_kind = str(res.get("kind") or "link")
+                if not r_title:
+                    continue
+                f_rel = str(res.get("file_rel_path") or "").strip()
+                resolved_file = _resolve_rel_path(root, f_rel) if f_rel else None
+                fp_str = str(resolved_file) if (resolved_file and os.path.isfile(win_long_path(resolved_file))) else ""
+                existing_pr = connection.execute(
+                    "SELECT id FROM platform_resources WHERE kind=? AND title=?", (r_kind, r_title)
+                ).fetchone()
+                if existing_pr:
+                    if fp_str:
+                        connection.execute(
+                            "UPDATE platform_resources SET file_path=?, file_name=? WHERE id=?",
+                            (fp_str, str(res.get("file_name") or Path(fp_str).name), existing_pr["id"]),
+                        )
+                else:
+                    connection.execute(
+                        """INSERT INTO platform_resources(kind, title, description, url, file_path, file_name, icon, show_in_menu, position)
+                           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            r_kind,
+                            r_title,
+                            str(res.get("description") or ""),
+                            str(res.get("url") or ""),
+                            fp_str,
+                            str(res.get("file_name") or (Path(fp_str).name if fp_str else "")),
+                            str(res.get("icon") or "sparkles")[:32],
+                            1 if res.get("show_in_menu", True) else 0,
+                            int(res.get("position") or 0),
+                        ),
+                    )
+
         for f_idx, fdir in enumerate(_natural_subdirs(root), 1):
             res = _upsert_formation_from_disk(
                 connection, fdir, media_dir, nested_mode=nested_mode, position=f_idx
@@ -2582,6 +3388,19 @@ def restore_from_folder(
                 attachments_restored += res["attachments"]
         if formations_restored == 0:
             raise ValueError("Nenhuma formação ou curso encontrado na pasta de acervo.")
+
+        # Bind restored Acervo folder as default acervo_root on clean setups if unset
+        cfg_row = connection.execute("SELECT value FROM platform_settings WHERE key='acervo_root'").fetchone()
+        if not cfg_row or not (cfg_row["value"] or "").strip():
+            root_clean = Path(os.path.abspath(strip_win_long_prefix(str(root))))
+            if not is_under_dir(root_clean, media_dir):
+                connection.execute(
+                    "INSERT INTO platform_settings(key, value) VALUES('acervo_root', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(root_clean),),
+                )
+
+    deduplicate_catalog(connection, media_dir)
 
     return {
         "scope": resolved_scope,

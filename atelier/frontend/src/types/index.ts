@@ -186,6 +186,7 @@ export interface LessonDetail {
   duration: number;
   transcript: string;
   has_transcript: boolean;
+  subtitle_tracks?: SubtitleTrackFile[];
   visual_text: string;
   has_ocr: boolean;
   prompt: string;
@@ -331,6 +332,9 @@ export interface BackupSyncResult {
   courses_synced: number;
   lessons_synced: number;
   attachments_paired: number;
+  files_consolidated?: number;
+  duplicates_merged?: number;
+  acervo_root?: string;
   warnings: string[];
 }
 
@@ -487,6 +491,16 @@ export interface StudentLibraryResponse {
   }>;
 }
 
+export interface StudentSubtitleTrack {
+  id: string;
+  name: string;
+  lang: string;
+  label: string;
+  ext: string;
+  url: string;
+  default?: boolean;
+}
+
 export interface StudentLessonResponse {
   lesson: {
     id: number;
@@ -498,6 +512,7 @@ export interface StudentLessonResponse {
     video_url: string | null;
     duration: number;
     transcript: string;
+    subtitle_tracks?: StudentSubtitleTrack[];
     prompts: PromptBlock[];
     tasks_list: string[];
     resource_links: ResourceLink[];

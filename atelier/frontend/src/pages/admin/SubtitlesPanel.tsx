@@ -16,7 +16,7 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import { ApiError, apiFetch } from '../../api/client';
+import { ApiError, apiFetch, getCsrfToken } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import type {
   AdminCatalogResponse,
@@ -334,6 +334,54 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
       notify(err instanceof ApiError ? err.message : 'Erro ao enfileirar tarefas.', 'error');
     } finally {
       setEnqueuing(false);
+    }
+  };
+
+  const handleDeleteTrack = async (lessonId: number, trackPath: string, trackName: string) => {
+    try {
+      await apiFetch(`/api/admin/subtitles/lesson/${lessonId}/track`, {
+        method: 'DELETE',
+        body: JSON.stringify({ track_path: trackPath, track_name: trackName }),
+      });
+      notify(`Legenda "${trackName}" excluída.`, 'success');
+      if (selectedCourseId) await loadCourseTree(selectedCourseId);
+      onCatalogChanged();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao excluir legenda.', 'error');
+    }
+  };
+
+  const handleClearDbTranscript = async (lessonId: number) => {
+    try {
+      await apiFetch(`/api/admin/subtitles/lesson/${lessonId}/track`, {
+        method: 'DELETE',
+        body: JSON.stringify({ clear_db_transcript: true }),
+      });
+      notify('Legenda do banco removida.', 'success');
+      if (selectedCourseId) await loadCourseTree(selectedCourseId);
+      onCatalogChanged();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao limpar legenda.', 'error');
+    }
+  };
+
+  const handleUploadSubtitleFile = async (lessonId: number, file: File) => {
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      if (sourceLang && sourceLang !== 'auto') form.set('lang', sourceLang);
+      const res = await fetch(`/api/admin/subtitles/lesson/${lessonId}/upload`, {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': getCsrfToken() },
+        body: form,
+      });
+      const json = (await res.json()) as { error?: string };
+      if (!res.ok) throw new Error(json.error || 'Falha ao enviar legenda.');
+      notify(`Legenda "${file.name}" adicionada!`, 'success');
+      if (selectedCourseId) await loadCourseTree(selectedCourseId);
+      onCatalogChanged();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Erro ao enviar legenda.', 'error');
     }
   };
 
@@ -1045,16 +1093,55 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                               {lesson.tracks.map((tr) => (
                                 <span
                                   key={tr.path}
-                                  className="rounded bg-[var(--bg)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink)]"
+                                  className="inline-flex items-center gap-1 rounded bg-[var(--bg)] pl-1.5 pr-1 py-0.5 font-mono text-[10px] text-[var(--ink)]"
                                 >
-                                  {tr.lang ? `${tr.lang.toUpperCase()} (${tr.ext})` : tr.name}
+                                  <span>
+                                    {tr.lang ? `${tr.lang.toUpperCase()} (${tr.ext})` : tr.name}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    title={`Excluir legenda ${tr.name}`}
+                                    aria-label={`Excluir legenda ${tr.name}`}
+                                    onClick={() => void handleDeleteTrack(lesson.id, tr.path, tr.name)}
+                                    className="rounded p-0.5 text-[var(--muted)] hover:bg-red-500/20 hover:text-[var(--danger)]"
+                                  >
+                                    <Trash2 className="h-2.5 w-2.5" />
+                                  </button>
                                 </span>
                               ))}
+                              {lesson.tracks.length === 0 && lesson.has_timed_transcript && (
+                                <span className="inline-flex items-center gap-1 rounded bg-[var(--bg)] pl-1.5 pr-1 py-0.5 text-[10px] text-[var(--ink)]">
+                                  <span>Legenda salva no banco</span>
+                                  <button
+                                    type="button"
+                                    title="Excluir legenda salva no banco"
+                                    aria-label="Excluir legenda salva no banco"
+                                    onClick={() => void handleClearDbTranscript(lesson.id)}
+                                    className="rounded p-0.5 text-[var(--muted)] hover:bg-red-500/20 hover:text-[var(--danger)]"
+                                  >
+                                    <Trash2 className="h-2.5 w-2.5" />
+                                  </button>
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
+                          <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)]">
+                            <Download className="h-3 w-3 rotate-180 text-[var(--accent)]" />
+                            <span>+ .SRT/.VTT</span>
+                            <input
+                              type="file"
+                              accept=".srt,.vtt"
+                              className="hidden"
+                              onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                e.target.value = '';
+                                if (f) void handleUploadSubtitleFile(lesson.id, f);
+                              }}
+                            />
+                          </label>
                           <button
                             type="button"
                             disabled={enqueuing || !lesson.video_exists}

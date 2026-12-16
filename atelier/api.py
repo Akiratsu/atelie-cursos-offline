@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -50,8 +51,15 @@ from services import (
 )
 from fs_sync import (
     FileInUseError,
+    _consolidate_platform_ebooks_and_write_acervo_manifest,
+    ensure_course_folder,
+    ensure_formation_folder,
     flush_course_manifest_sync,
+    get_acervo_root,
     infer_course_source_folder,
+    is_under_dir,
+    materialize_lesson_media_to_explorer,
+    norm_path_key,
     reorder_courses_physically,
     reorder_formations_physically,
     reorder_inner_topics_physically,
@@ -61,6 +69,7 @@ from fs_sync import (
     restore_from_folder,
     scan_folder_tree,
     schedule_course_manifest_sync,
+    set_acervo_root,
     store_lesson_attachment_in_course_folder,
     sync_all_manifests,
     write_course_manifest,
@@ -80,10 +89,13 @@ from subtitle_jobs import (
 from subtitle_translator import (
     ARGOS_REPO_URL,
     SUPPORTED_LANGUAGES,
+    build_student_subtitle_tracks,
+    delete_lesson_subtitle_track,
     detect_lesson_subtitle_tracks,
     install_argos_package,
     list_argos_available_packages,
     list_argos_installed_packages,
+    save_lesson_subtitle_track_file,
 )
 from uploads import (
     TRANSCRIPT_EXTENSIONS,
@@ -203,13 +215,15 @@ def _parse_prompts_input(data):
     return serialize_prompts(None, _field(data, "prompt", ""))
 
 
-def _serialize_lesson(row, resources=None, jobs_list=None):
+def _serialize_lesson(row, resources=None, jobs_list=None, course_dir=None):
     prompts = parse_prompts(row)
     try:
         links = json.loads(row["resource_links"] or "[]")
     except (TypeError, ValueError):
         links = []
     video_path = row["video"] or ""
+    sub_tracks = detect_lesson_subtitle_tracks(row, course_dir=course_dir)
+    has_sub_tracks = any(t["ext"] in {".srt", ".vtt", ".txt"} for t in sub_tracks)
     return {
         "id": row["id"],
         "course": row["course"],
@@ -226,7 +240,8 @@ def _serialize_lesson(row, resources=None, jobs_list=None):
         "video_url": f"/arquivo/video/{row['id']}" if video_path else None,
         "duration": float(row["duration"] or 0),
         "transcript": row["transcript"] or "",
-        "has_transcript": bool((row["transcript"] or "").strip()),
+        "has_transcript": bool((row["transcript"] or "").strip()) or has_sub_tracks,
+        "subtitle_tracks": sub_tracks,
         "visual_text": row["visual_text"] or "",
         "has_ocr": bool((row["visual_text"] or "").strip()),
         "prompt": row["prompt"] or "",
@@ -397,6 +412,7 @@ def _trail_step_links(trail_id, connection=None):
 
 def _course_detail_payload(course_id):
     course_row = get("courses", course_id)
+    course_dir = infer_course_source_folder(db(), course_id, MEDIA)
     modules = db().execute(
         "SELECT * FROM modules WHERE course=? ORDER BY position, id", (course_id,)
     ).fetchall()
@@ -505,6 +521,7 @@ def _course_detail_payload(course_id):
                 lesson,
                 resources=resources_by_lesson.get(lesson["id"], []),
                 jobs_list=jobs_by_lesson.get(lesson["id"], []),
+                course_dir=course_dir,
             )
             for lesson in lessons
         ],
@@ -1061,6 +1078,7 @@ def api_create_category():
                 (slug, label),
             )
             cat_id = cursor.lastrowid
+            _consolidate_platform_ebooks_and_write_acervo_manifest(connection, DATA, MEDIA)
         return jsonify(ok=True, id=cat_id, slug=slug, label=label), 201
     except sqlite3.IntegrityError:
         return jsonify(error="Já existe uma categoria com esse identificador."), 400
@@ -1080,6 +1098,7 @@ def api_update_category(cat_id):
             "SELECT id FROM formations WHERE category=?", (row["slug"],)
         ).fetchall():
             write_formation_manifest(connection, frow["id"], media_dir=MEDIA)
+        _consolidate_platform_ebooks_and_write_acervo_manifest(connection, DATA, MEDIA)
     return jsonify(ok=True, id=cat_id, slug=row["slug"], label=label)
 
 
@@ -1095,6 +1114,7 @@ def api_delete_category(cat_id):
         )
         connection.execute("DELETE FROM category_enrollments WHERE category=?", (row["slug"],))
         connection.execute("DELETE FROM portal_categories WHERE id=?", (cat_id,))
+        _consolidate_platform_ebooks_and_write_acervo_manifest(connection, DATA, MEDIA)
     return jsonify(ok=True)
 
 
@@ -1121,6 +1141,8 @@ def api_create_formation():
                 (title, cover, mobile, cover_alt, description, category, uuid4().hex),
             )
             formation_id = cursor.lastrowid
+            ensure_formation_folder(connection, formation_id, DATA, MEDIA)
+            write_formation_manifest(connection, formation_id, media_dir=MEDIA)
         return jsonify(ok=True, id=formation_id), 201
     except (OSError, ValueError, sqlite3.IntegrityError) as exc:
         msg = "Já existe uma formação com este nome." if isinstance(exc, sqlite3.IntegrityError) else str(exc)
@@ -1153,6 +1175,7 @@ def api_update_formation(formation_id):
                 (title, new_cover, new_mobile, cover_alt, description, category, formation_id),
             )
             cleanup_orphaned_media(connection, [row["cover"], row["mobile_cover"]])
+            ensure_formation_folder(connection, formation_id, DATA, MEDIA)
             write_formation_manifest(connection, formation_id, media_dir=MEDIA)
         return jsonify(ok=True, id=formation_id)
     except (OSError, ValueError, sqlite3.IntegrityError) as exc:
@@ -1553,6 +1576,8 @@ def api_create_course():
                        SELECT ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM trail_courses WHERE trail_id=?""",
                     (trail_id, course_id, section_id, trail_id),
                 )
+            ensure_course_folder(connection, course_id, DATA, MEDIA)
+            write_course_manifest(connection, course_id, media_dir=MEDIA)
             write_formation_manifest(connection, trail_row["formation"], media_dir=MEDIA)
         return jsonify(ok=True, id=course_id), 201
     except (OSError, ValueError) as exc:
@@ -1800,7 +1825,11 @@ def api_import_folder():
             tree = scan_folder_tree(
                 folder_input, scope=scope, nested_mode=nested_mode, session_title=session_title
             )
-            if tree["detected_scope"] in {"formation", "acervo"} and not copy_files:
+            req_trail_id = _int_or_none(data.get("trail_id"))
+            if not copy_files and (
+                tree["detected_scope"] in {"formation", "acervo"}
+                or (tree["detected_scope"] == "course" and not req_trail_id)
+            ):
                 with db() as connection:
                     connection.execute("BEGIN IMMEDIATE")
                     res = restore_from_folder(
@@ -1809,6 +1838,7 @@ def api_import_folder():
                         MEDIA,
                         scope=tree["detected_scope"],
                         nested_mode=nested_mode,
+                        target_trail_id=req_trail_id,
                     )
                 return jsonify(
                     ok=True,
@@ -1858,31 +1888,55 @@ def api_import_folder():
                     return jsonify(error="Escolha uma trilha de uma formação ativa."), 400
                 section_id = _int_or_none(data.get("trail_section_id"))
                 source_folder_val = str(root_hint.resolve()) if (root_hint and not copy_files and root_hint.is_dir()) else ""
-                course_id = connection.execute(
-                    """INSERT INTO courses(title, trail, description, copilot, trail_id, direct, trail_section_id,
-                                           source_folder, nested_mode, uid, position)
-                       SELECT ?, ?, ?, '', ?, 1, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM courses WHERE trail_id=?""",
-                    (
-                        title,
-                        trail_row["title"],
-                        _field(data, "description"),
-                        trail_id,
-                        section_id,
-                        source_folder_val,
-                        effective_mode,
-                        uuid4().hex,
-                        trail_id,
-                    ),
-                ).lastrowid
-                if (trail_row["kind"] if "kind" in trail_row.keys() else "catalog") == "trilha":
-                    connection.execute(
-                        """INSERT OR IGNORE INTO trail_courses(trail_id, course_id, section_id, position)
-                           SELECT ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM trail_courses WHERE trail_id=?""",
-                        (trail_id, course_id, section_id, trail_id),
-                    )
+                existing_course = None
+                if source_folder_val:
+                    sf_key = norm_path_key(source_folder_val)
+                    for cand_c in connection.execute("SELECT * FROM courses WHERE COALESCE(source_folder,'')<>''").fetchall():
+                        if norm_path_key(cand_c["source_folder"]) == sf_key and (cand_c["nested_mode"] or "split") == effective_mode:
+                            existing_course = cand_c
+                            break
+                if not existing_course:
+                    existing_course = connection.execute(
+                        "SELECT * FROM courses WHERE trail_id=? AND LOWER(TRIM(title))=LOWER(TRIM(?)) AND COALESCE(nested_mode,'split')=?",
+                        (trail_id, title, effective_mode),
+                    ).fetchone()
+                if existing_course:
+                    course_id = existing_course["id"]
+                    if source_folder_val and not (existing_course["source_folder"] or "").strip():
+                        connection.execute(
+                            "UPDATE courses SET source_folder=? WHERE id=?",
+                            (source_folder_val, course_id),
+                        )
+                else:
+                    course_id = connection.execute(
+                        """INSERT INTO courses(title, trail, description, copilot, trail_id, direct, trail_section_id,
+                                               source_folder, nested_mode, uid, position)
+                           SELECT ?, ?, ?, '', ?, 1, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM courses WHERE trail_id=?""",
+                        (
+                            title,
+                            trail_row["title"],
+                            _field(data, "description"),
+                            trail_id,
+                            section_id,
+                            source_folder_val,
+                            effective_mode,
+                            uuid4().hex,
+                            trail_id,
+                        ),
+                    ).lastrowid
+                    if (trail_row["kind"] if "kind" in trail_row.keys() else "catalog") == "trilha":
+                        connection.execute(
+                            """INSERT OR IGNORE INTO trail_courses(trail_id, course_id, section_id, position)
+                               SELECT ?, ?, ?, COALESCE(MAX(position), 0)+1 FROM trail_courses WHERE trail_id=?""",
+                            (trail_id, course_id, section_id, trail_id),
+                        )
 
             imported = 0
             touched_modules = set()
+            existing_course_lessons = connection.execute(
+                "SELECT id, module_id, title, video, transcript FROM lessons WHERE course=?",
+                (course_id,),
+            ).fetchall()
             for item in items:
                 video_path = Path(str(item.get("video_path") or "")).expanduser()
                 if not video_path.is_absolute() or not video_path.is_file():
@@ -1928,41 +1982,71 @@ def api_import_folder():
                     shutil.copy2(video_path, dest_video)
                     stored_video = str(track_upload(dest_video).resolve())
 
-                lesson_id = connection.execute(
-                    """INSERT INTO lessons(course, section, title, video, transcript, prompt, tasks,
-                                           module_id, topic, duration, aula_uid, position)
-                       SELECT ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
-                       FROM lessons WHERE module_id=?""",
+                vkey = norm_path_key(stored_video)
+                matched_lesson = next(
                     (
-                        course_id,
-                        module_name,
-                        lesson_title,
-                        stored_video,
-                        transcript,
-                        module_id,
-                        topic_name,
-                        duration,
-                        uuid4().hex,
-                        module_id,
+                        lr for lr in existing_course_lessons
+                        if lr["module_id"] == module_id
+                        and (
+                            (not copy_files and lr["video"] and norm_path_key(lr["video"]) == vkey)
+                            or ((lr["title"] or "").strip().casefold() == lesson_title.casefold())
+                        )
                     ),
-                ).lastrowid
+                    None,
+                )
+                if matched_lesson:
+                    lesson_id = matched_lesson["id"]
+                    connection.execute(
+                        """UPDATE lessons SET section=?, topic=?, title=?, video=?,
+                           transcript=CASE WHEN ?<>'' THEN ? ELSE transcript END,
+                           duration=CASE WHEN ?>0 THEN ? ELSE duration END
+                           WHERE id=?""",
+                        (module_name, topic_name, lesson_title, stored_video, transcript, transcript, duration, duration, lesson_id),
+                    )
+                else:
+                    lesson_id = connection.execute(
+                        """INSERT INTO lessons(course, section, title, video, transcript, prompt, tasks,
+                                               module_id, topic, duration, aula_uid, position)
+                           SELECT ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
+                           FROM lessons WHERE module_id=?""",
+                        (
+                            course_id,
+                            module_name,
+                            lesson_title,
+                            stored_video,
+                            transcript,
+                            module_id,
+                            topic_name,
+                            duration,
+                            uuid4().hex,
+                            module_id,
+                        ),
+                    ).lastrowid
+                existing_att_keys = {
+                    norm_path_key(r["path"])
+                    for r in connection.execute("SELECT path FROM resources WHERE lesson=?", (lesson_id,)).fetchall()
+                    if r["path"]
+                }
                 for asset in find_matching_attachments(video_path, matched_transcript=transcript_candidate):
                     asset_dest = str(asset.resolve())
                     if copy_files:
                         copied_asset = MEDIA / uuid4().hex
                         shutil.copy2(asset, copied_asset)
                         asset_dest = str(track_upload(copied_asset).resolve())
-                    connection.execute(
-                        "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
-                        (lesson_id, asset.name, asset_dest, uuid4().hex),
-                    )
+                    if norm_path_key(asset_dest) not in existing_att_keys:
+                        connection.execute(
+                            "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
+                            (lesson_id, asset.name, asset_dest, uuid4().hex),
+                        )
+                        existing_att_keys.add(norm_path_key(asset_dest))
+                if copy_files:
+                    materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
                 imported += 1
 
-            if not copy_files:
-                write_course_manifest(connection, course_id, media_dir=MEDIA)
-                t_row = connection.execute("SELECT formation FROM trails WHERE id=?", (trail_id,)).fetchone()
-                if t_row:
-                    write_formation_manifest(connection, t_row["formation"], media_dir=MEDIA)
+            write_course_manifest(connection, course_id, media_dir=MEDIA)
+            t_row = connection.execute("SELECT formation FROM trails WHERE id=?", (trail_id,)).fetchone()
+            if t_row:
+                write_formation_manifest(connection, t_row["formation"], media_dir=MEDIA)
 
         return jsonify(ok=True, scope="course", course_id=course_id, imported=imported, module_count=len(touched_modules)), 201
     except (OSError, ValueError) as exc:
@@ -2201,17 +2285,26 @@ def api_create_lesson(course_id):
             else:
                 module_id = named_group(connection, "modules", "course", course_id, section)
 
-            subtitle = request.files.get("subtitle")
-            if subtitle and subtitle.filename:
-                if Path(subtitle.filename).suffix.lower() not in TRANSCRIPT_EXTENSIONS:
-                    raise ValueError("Envie a transcrição em TXT, SRT ou VTT.")
-                transcript = read_transcript(subtitle.stream)
-            elif _field(data, "subtitle_path"):
+            uploaded_subs: list[tuple[bytes, str]] = []
+            subtitle_lang = _field(data, "subtitle_lang")
+            for sub_fs in [request.files.get("subtitle"), *request.files.getlist("subtitles")]:
+                if sub_fs and sub_fs.filename:
+                    if Path(sub_fs.filename).suffix.lower() not in TRANSCRIPT_EXTENSIONS:
+                        raise ValueError("Envie a transcrição em TXT, SRT ou VTT.")
+                    raw_bytes = sub_fs.read()
+                    parsed_txt = read_transcript(io.BytesIO(raw_bytes))
+                    if not transcript:
+                        transcript = parsed_txt
+                    if Path(sub_fs.filename).suffix.lower() in {".srt", ".vtt"}:
+                        uploaded_subs.append((raw_bytes, sub_fs.filename))
+            if not uploaded_subs and _field(data, "subtitle_path"):
                 sub_path = local_file(_field(data, "subtitle_path"))
                 if sub_path.suffix.lower() not in TRANSCRIPT_EXTENSIONS:
                     raise ValueError("Envie a transcrição em TXT, SRT ou VTT.")
-                with sub_path.open("rb") as stream:
-                    transcript = read_transcript(stream)
+                raw_bytes = sub_path.read_bytes()
+                transcript = read_transcript(io.BytesIO(raw_bytes))
+                if sub_path.suffix.lower() in {".srt", ".vtt"}:
+                    uploaded_subs.append((raw_bytes, sub_path.name))
 
             video, measured = save_upload("video", VIDEO, measure=True)
             duration = (minutes * 60) if (minutes is not None and minutes > 0) else measured
@@ -2240,6 +2333,7 @@ def api_create_lesson(course_id):
             )
             lesson_id = cursor.lastrowid
             _ensure_module_topic(connection, module_id, topic)
+            materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
             lesson_row_new = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
             course_row_cur = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
             for item in request.files.getlist("assets"):
@@ -2254,6 +2348,8 @@ def api_create_lesson(course_id):
                         "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
                         (lesson_id, res_title, target, uuid4().hex),
                     )
+            for raw_bytes, sub_name in uploaded_subs:
+                save_lesson_subtitle_track_file(lesson_row_new, course_row_cur, MEDIA, raw_bytes, sub_name, lang_hint=subtitle_lang)
             write_course_manifest(connection, course_id, media_dir=MEDIA)
         return jsonify(ok=True, id=lesson_id), 201
     except (OSError, ValueError) as exc:
@@ -2340,6 +2436,7 @@ def api_upload_queue(course_id):
             ).lastrowid
             _ensure_module_topic(connection, module_id, topic)
             connection.execute("INSERT INTO lesson_uploads VALUES(?, ?, ?)", (*key, lesson_id))
+            materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
             write_course_manifest(connection, course_id, media_dir=MEDIA)
         committed = True
         return jsonify(lesson=lesson_id), 201
@@ -2389,17 +2486,24 @@ def api_update_lesson(lesson_id):
         remove_video = str(data.get("remove_video", "")).lower() in {"1", "true", "on"}
 
         with staged_uploads(), db() as connection:
-            subtitle = request.files.get("subtitle")
-            if subtitle and subtitle.filename:
-                if Path(subtitle.filename).suffix.lower() not in TRANSCRIPT_EXTENSIONS:
-                    raise ValueError("Envie a transcrição em TXT, SRT ou VTT.")
-                transcript = read_transcript(subtitle.stream)
-            elif _field(data, "subtitle_path"):
+            uploaded_subs: list[tuple[bytes, str]] = []
+            subtitle_lang = _field(data, "subtitle_lang")
+            for sub_fs in [request.files.get("subtitle"), *request.files.getlist("subtitles")]:
+                if sub_fs and sub_fs.filename:
+                    if Path(sub_fs.filename).suffix.lower() not in TRANSCRIPT_EXTENSIONS:
+                        raise ValueError("Envie a transcrição em TXT, SRT ou VTT.")
+                    raw_bytes = sub_fs.read()
+                    transcript = read_transcript(io.BytesIO(raw_bytes))
+                    if Path(sub_fs.filename).suffix.lower() in {".srt", ".vtt"}:
+                        uploaded_subs.append((raw_bytes, sub_fs.filename))
+            if not uploaded_subs and _field(data, "subtitle_path"):
                 sub_path = local_file(_field(data, "subtitle_path"))
                 if sub_path.suffix.lower() not in TRANSCRIPT_EXTENSIONS:
                     raise ValueError("Envie a transcrição em TXT, SRT ou VTT.")
-                with sub_path.open("rb") as stream:
-                    transcript = read_transcript(stream)
+                raw_bytes = sub_path.read_bytes()
+                transcript = read_transcript(io.BytesIO(raw_bytes))
+                if sub_path.suffix.lower() in {".srt", ".vtt"}:
+                    uploaded_subs.append((raw_bytes, sub_path.name))
 
             uploaded_video, measured = save_upload("video", VIDEO, measure=True)
             if remove_video and not uploaded_video:
@@ -2437,6 +2541,9 @@ def api_update_lesson(lesson_id):
                 ),
             )
             _ensure_module_topic(connection, module_id, topic)
+            if new_video != row["video"]:
+                cleanup_orphaned_media(connection, [row["video"]])
+            materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
 
             lesson_row_cur = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
             course_row_cur = connection.execute("SELECT * FROM courses WHERE id=?", (row["course"],)).fetchone()
@@ -2470,8 +2577,8 @@ def api_update_lesson(lesson_id):
                     (lesson_id, res_title, target, uuid4().hex),
                 )
 
-            if new_video != row["video"]:
-                cleanup_orphaned_media(connection, [row["video"]])
+            for raw_bytes, sub_name in uploaded_subs:
+                save_lesson_subtitle_track_file(lesson_row_cur, course_row_cur, MEDIA, raw_bytes, sub_name, lang_hint=subtitle_lang)
             write_course_manifest(connection, row["course"], media_dir=MEDIA)
 
         return jsonify(ok=True, id=lesson_id)
@@ -2520,6 +2627,8 @@ def api_add_lesson_resources(lesson_id):
         return jsonify(error="Selecione ao menos um arquivo."), 400
     created = []
     with staged_uploads(), db() as connection:
+        ensure_course_folder(connection, lesson_row["course"], DATA, MEDIA)
+        course_row = connection.execute("SELECT * FROM courses WHERE id=?", (lesson_row["course"],)).fetchone()
         for item in files:
             target, res_title = store_lesson_attachment_in_course_folder(
                 item, lesson_row, course_row, MEDIA
@@ -2532,6 +2641,7 @@ def api_add_lesson_resources(lesson_id):
                 (lesson_id, res_title, target, uuid4().hex),
             ).lastrowid
             created.append({"id": res_id, "title": res_title})
+        materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
         write_course_manifest(connection, lesson_row["course"], media_dir=MEDIA)
     return jsonify(ok=True, resources=created), 201
 
@@ -3294,6 +3404,9 @@ def api_student_lesson(lesson_id):
         "SELECT COUNT(*) FROM modules WHERE course=?", (course_row["id"],)
     ).fetchone()[0]
 
+    course_dir = infer_course_source_folder(db(), course_row["id"], MEDIA)
+    subtitle_tracks = build_student_subtitle_tracks(row, course_dir=course_dir)
+
     return jsonify(
         lesson={
             "id": row["id"],
@@ -3305,6 +3418,7 @@ def api_student_lesson(lesson_id):
             "video_url": f"/arquivo/video/{row['id']}" if row["video"] else None,
             "duration": float(row["duration"] or 0),
             "transcript": row["transcript"] or "",
+            "subtitle_tracks": subtitle_tracks,
             "prompts": parse_prompts(row),
             "tasks_list": [t for t in (row["tasks"] or "").splitlines() if t.strip()],
             "resource_links": links,
@@ -3916,6 +4030,7 @@ def api_create_platform_resource():
                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (kind, title, description, url, saved_path, file_name, icon, show_in_menu, position),
             ).lastrowid
+            _consolidate_platform_ebooks_and_write_acervo_manifest(connection, DATA, MEDIA)
         return jsonify(ok=True, id=item_id), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -3952,6 +4067,7 @@ def api_update_platform_resource(item_id):
                 (kind, title, description, url, new_path, new_name, icon, show_in_menu, item_id),
             )
             cleanup_orphaned_media(connection, [row["file_path"]])
+            _consolidate_platform_ebooks_and_write_acervo_manifest(connection, DATA, MEDIA)
         return jsonify(ok=True)
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -3977,6 +4093,7 @@ def api_delete_platform_resource(item_id):
     with db() as connection:
         connection.execute("DELETE FROM platform_resources WHERE id=?", (item_id,))
         cleanup_orphaned_media(connection, [row["file_path"]])
+        _consolidate_platform_ebooks_and_write_acervo_manifest(connection, DATA, MEDIA)
     return jsonify(ok=True)
 
 
@@ -3985,13 +4102,55 @@ def api_delete_platform_resource(item_id):
 # ---------------------------------------------------------------------------
 
 
+@api_bp.route("/admin/backup/settings", methods=["GET", "PATCH"])
+@api_root_only
+def api_backup_settings():
+    conn = db()
+    if request.method == "PATCH":
+        data = _payload()
+        raw_root = _field(data, "acervo_root")
+        try:
+            with conn:
+                resolved = set_acervo_root(conn, raw_root, DATA, MEDIA)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+    else:
+        resolved = get_acervo_root(conn, DATA, MEDIA)
+
+    cfg_row = conn.execute("SELECT value FROM platform_settings WHERE key='acervo_root'").fetchone()
+    is_custom = bool(cfg_row and (cfg_row["value"] or "").strip())
+    loose_videos = sum(
+        1
+        for r in conn.execute("SELECT video FROM lessons WHERE video<>''").fetchall()
+        if is_under_dir(r["video"], MEDIA)
+    )
+    loose_courses = sum(
+        1
+        for c in conn.execute("SELECT id, source_folder FROM courses").fetchall()
+        if not infer_course_source_folder(conn, c["id"], MEDIA)
+    )
+    loose_ebooks = sum(
+        1
+        for r in conn.execute("SELECT file_path FROM platform_resources WHERE file_path<>''").fetchall()
+        if is_under_dir(r["file_path"], MEDIA)
+    )
+    return jsonify(
+        ok=True,
+        acervo_root=str(resolved),
+        is_custom=is_custom,
+        loose_videos=loose_videos,
+        loose_courses=loose_courses,
+        loose_ebooks=loose_ebooks,
+    )
+
+
 @api_bp.post("/admin/backup/sync-manifests")
 @api_root_only
 def api_backup_sync_manifests():
     try:
         with db() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            result = sync_all_manifests(connection, MEDIA)
+            result = sync_all_manifests(connection, MEDIA, data_dir=DATA)
         return jsonify(ok=True, **result)
     except (OSError, sqlite3.Error, ValueError) as exc:
         return jsonify(error=str(exc)), 400
@@ -4152,6 +4311,67 @@ def api_subtitle_course_tree(course_id):
         modules=[{"id": m["id"], "title": m["title"], "position": m["position"]} for m in modules],
         lessons=lessons_out,
     )
+
+
+@api_bp.post("/admin/subtitles/lesson/<int:lesson_id>/upload")
+@api_root_only
+def api_subtitle_upload_lesson_track(lesson_id):
+    lesson_row = get("lessons", lesson_id)
+    course_row = get("courses", lesson_row["course"])
+    lang_hint = _field(request.form, "lang")
+    uploaded = [f for f in [*request.files.getlist("files"), request.files.get("file")] if f and f.filename]
+    if not uploaded:
+        return jsonify(error="Selecione um arquivo de legenda (.srt ou .vtt)."), 400
+    saved_paths = []
+    try:
+        with db() as connection:
+            materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
+            l_cur = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+            first_txt = ""
+            for fs in uploaded:
+                ext = Path(fs.filename).suffix.lower()
+                if ext not in {".srt", ".vtt"}:
+                    raise ValueError("Envie arquivos .srt ou .vtt válidos.")
+                raw_bytes = fs.read()
+                parsed_txt = read_transcript(io.BytesIO(raw_bytes))
+                if not first_txt:
+                    first_txt = parsed_txt
+                dest = save_lesson_subtitle_track_file(
+                    l_cur, course_row, MEDIA, raw_bytes, fs.filename, lang_hint=lang_hint
+                )
+                if dest:
+                    saved_paths.append(str(dest))
+            if first_txt and not (l_cur["transcript"] or "").strip():
+                connection.execute("UPDATE lessons SET transcript=? WHERE id=?", (first_txt, lesson_id))
+            write_course_manifest(connection, lesson_row["course"], media_dir=MEDIA)
+            course_dir = infer_course_source_folder(connection, lesson_row["course"], MEDIA)
+            tracks = detect_lesson_subtitle_tracks(l_cur, course_dir=course_dir)
+        return jsonify(ok=True, saved=saved_paths, tracks=tracks), 201
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.delete("/admin/subtitles/lesson/<int:lesson_id>/track")
+@api_root_only
+def api_subtitle_delete_lesson_track(lesson_id):
+    get("lessons", lesson_id)
+    data = _payload()
+    track_path = _field(data, "track_path") or (request.args.get("track_path") or "").strip()
+    track_name = _field(data, "track_name") or (request.args.get("track_name") or "").strip()
+    clear_db = bool(data.get("clear_db_transcript")) or str(request.args.get("clear_db_transcript", "")).lower() in {"1", "true"}
+    try:
+        with db() as connection:
+            res = delete_lesson_subtitle_track(
+                connection,
+                lesson_id,
+                track_path=track_path,
+                track_name=track_name,
+                clear_db=clear_db,
+                media_dir=MEDIA,
+            )
+        return jsonify(ok=True, **res)
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
 
 
 @api_bp.post("/admin/subtitles/enqueue")

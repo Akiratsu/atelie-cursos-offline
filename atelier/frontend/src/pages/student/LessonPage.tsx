@@ -532,10 +532,13 @@ export function LessonPage() {
             <div className="mb-2">
               <VideoPlayer
                 src={data.lesson.video_url}
+                subtitleTracks={data.lesson.subtitle_tracks}
                 subtitleVttUrl={
-                  hasTimedSubtitles(data.lesson.transcript)
-                    ? `/aula/${data.lesson.id}/legendas.vtt`
-                    : null
+                  data.lesson.subtitle_tracks && data.lesson.subtitle_tracks.length > 0
+                    ? data.lesson.subtitle_tracks[0].url
+                    : hasTimedSubtitles(data.lesson.transcript)
+                      ? `/aula/${data.lesson.id}/legendas.vtt`
+                      : null
                 }
                 autoCaptions={preferences.auto_captions}
                 videoRef={videoRef}

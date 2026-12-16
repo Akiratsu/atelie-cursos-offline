@@ -168,9 +168,50 @@ def _transcript_to_webvtt(raw_text: str) -> str:
 @app.get("/aula/<int:identifier>/legendas.vtt")
 @signed_in
 def lesson_subtitles_vtt(identifier):
+    from fs_sync import infer_course_source_folder, win_long_path
+    from subtitle_translator import detect_lesson_subtitle_tracks
+    from uploads import read_transcript
+
     row = get("lessons", identifier)
     require_course(row["course"])
-    vtt_text = _transcript_to_webvtt(row["transcript"])
+
+    req_track = (request.args.get("track") or "").strip()
+    req_lang = (request.args.get("lang") or "").strip().lower()
+    raw_sub = ""
+
+    course_dir = infer_course_source_folder(db(), row["course"], MEDIA)
+    disk_tracks = [
+        t for t in detect_lesson_subtitle_tracks(row, course_dir=course_dir)
+        if t["ext"] in {".vtt", ".srt"}
+    ]
+    matched = None
+    if req_track:
+        matched = next(
+            (t for t in disk_tracks if t["name"].casefold() == req_track.casefold()),
+            None,
+        )
+    elif req_lang:
+        matched = next(
+            (t for t in disk_tracks if (t["lang"] or "").lower() == req_lang),
+            None,
+        )
+
+    if matched and os.path.isfile(win_long_path(matched["path"])):
+        try:
+            with open(win_long_path(matched["path"]), "rb") as stream:
+                raw_sub = read_transcript(stream)
+        except (OSError, ValueError):
+            raw_sub = ""
+    elif not req_track and not req_lang:
+        raw_sub = row["transcript"] or ""
+        if not re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", raw_sub) and disk_tracks:
+            try:
+                with open(win_long_path(disk_tracks[0]["path"]), "rb") as stream:
+                    raw_sub = read_transcript(stream)
+            except (OSError, ValueError):
+                pass
+
+    vtt_text = _transcript_to_webvtt(raw_sub)
     if not vtt_text:
         abort(404)
     return Response(

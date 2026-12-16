@@ -9,10 +9,11 @@ import time
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from fs_sync import strip_win_long_prefix, win_long_path
-from uploads import find_all_matching_transcripts
+from fs_sync import norm_path_key, strip_win_long_prefix, win_long_path
+from uploads import find_all_matching_transcripts, find_matching_transcript, read_transcript
 
 ARGOS_REPO_URL = "https://github.com/argosopentech/argos-translate"
 
@@ -96,20 +97,95 @@ def _normalize_lang_code(code: str, for_google: bool = False) -> str:
 
 
 def _infer_lang_from_filename(file_path: Path, video_stem: str) -> str:
+    alias_map = {
+        "pt-br": "pt",
+        "pt_br": "pt",
+        "ptbr": "pt",
+        "por": "pt",
+        "br": "pt",
+        "portuguese": "pt",
+        "portugues": "pt",
+        "português": "pt",
+        "en-us": "en",
+        "en_us": "en",
+        "en-gb": "en",
+        "eng": "en",
+        "english": "en",
+        "ingles": "en",
+        "inglês": "en",
+        "es-es": "es",
+        "es-la": "es",
+        "spa": "es",
+        "spanish": "es",
+        "espanhol": "es",
+        "espanol": "es",
+        "español": "es",
+        "fr": "fr",
+        "fre": "fr",
+        "fra": "fr",
+        "french": "fr",
+        "frances": "fr",
+        "francês": "fr",
+        "de": "de",
+        "ger": "de",
+        "deu": "de",
+        "german": "de",
+        "alemao": "de",
+        "alemão": "de",
+        "it": "it",
+        "ita": "it",
+        "italian": "it",
+        "italiano": "it",
+        "ja": "ja",
+        "jpn": "ja",
+        "jp": "ja",
+        "japanese": "ja",
+        "japones": "ja",
+        "japonês": "ja",
+        "ko": "ko",
+        "kor": "ko",
+        "kr": "ko",
+        "korean": "ko",
+        "coreano": "ko",
+        "zh": "zh",
+        "zho": "zh",
+        "chi": "zh",
+        "chinese": "zh",
+        "chines": "zh",
+        "chinês": "zh",
+        "ru": "ru",
+        "rus": "ru",
+        "russian": "ru",
+        "russo": "ru",
+    }
     fstem = file_path.stem.casefold()
     vstem = video_stem.casefold()
-    if fstem == vstem:
-        return ""
-    for sep in (".", "_", "-"):
-        pref = f"{vstem}{sep}"
-        if fstem.startswith(pref):
-            hint = fstem[len(pref) :].strip("._- ")
-            if hint in {"pt-br", "pt_br", "ptbr", "por", "br", "portuguese", "portugues"}:
-                return "pt"
-            if hint in {"en-us", "en_us", "eng", "english"}:
-                return "en"
-            return hint.split("-")[0].split("_")[0][:8]
+    if fstem != vstem:
+        for sep in (".", "_", "-"):
+            pref = f"{vstem}{sep}"
+            if fstem.startswith(pref):
+                hint = fstem[len(pref) :].strip("._- ")
+                if hint in alias_map:
+                    return alias_map[hint]
+                return hint.split("-")[0].split("_")[0][:8]
+    parent_cf = file_path.parent.name.casefold().strip()
+    if parent_cf in alias_map:
+        return alias_map[parent_cf]
     return ""
+
+
+LANG_DISPLAY_NAMES = {
+    "pt": "Português",
+    "en": "Inglês (EN)",
+    "es": "Espanhol (ES)",
+    "fr": "Francês (FR)",
+    "de": "Alemão (DE)",
+    "it": "Italiano (IT)",
+    "ja": "Japonês (JA)",
+    "ko": "Coreano (KO)",
+    "zh": "Chinês (ZH)",
+    "ru": "Russo (RU)",
+}
 
 
 def detect_lesson_subtitle_tracks(lesson_row, course_dir: Path | None = None) -> list[dict]:
@@ -134,6 +210,195 @@ def detect_lesson_subtitle_tracks(lesson_row, course_dir: Path | None = None) ->
             }
         )
     return tracks
+
+
+def build_student_subtitle_tracks(lesson_row, course_dir: Path | None = None) -> list[dict]:
+    """Return ordered, labeled playable WebVTT track descriptors for the student VideoPlayer."""
+    if not lesson_row:
+        return []
+    lesson_id = lesson_row["id"]
+    disk_tracks = [
+        t for t in detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir)
+        if t["ext"] in {".vtt", ".srt"}
+    ]
+    if not disk_tracks:
+        raw_txt = (lesson_row["transcript"] or "").strip()
+        if raw_txt and re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", raw_txt):
+            return [
+                {
+                    "id": "default",
+                    "name": "legendas.vtt",
+                    "lang": "pt",
+                    "label": "Legendas",
+                    "ext": ".vtt",
+                    "url": f"/aula/{lesson_id}/legendas.vtt",
+                    "default": True,
+                }
+            ]
+        return []
+
+    # Sort: Portuguese first, then alphabetical by language code / filename, .vtt before .srt
+    def _sort_key(item: dict):
+        lg = (item["lang"] or "").lower()
+        prio = 0 if lg == "pt" else (1 if lg == "en" else (2 if lg else 3))
+        ext_prio = 0 if item["ext"] == ".vtt" else 1
+        return (prio, lg, ext_prio, item["name"].casefold())
+
+    ordered = sorted(disk_tracks, key=_sort_key)
+    lang_counts: dict[str, int] = {}
+    for t in ordered:
+        k = (t["lang"] or "").lower()
+        lang_counts[k] = lang_counts.get(k, 0) + 1
+
+    has_pt = any((t["lang"] or "").lower() == "pt" for t in ordered)
+    out: list[dict] = []
+    seen_ids: set[str] = set()
+    for idx, t in enumerate(ordered):
+        lg = (t["lang"] or "").lower()
+        base_label = LANG_DISPLAY_NAMES.get(lg, lg.upper() if lg else "Padrão")
+        if lang_counts.get(lg, 0) > 1:
+            label = f"{base_label} ({t['ext'].lstrip('.').upper()})"
+        else:
+            label = base_label
+        track_id = t["name"]
+        if track_id in seen_ids:
+            track_id = f"{idx}-{t['name']}"
+        seen_ids.add(track_id)
+        is_default = (lg == "pt") if has_pt else (idx == 0)
+        # Only mark first matching language as default
+        if is_default and any(item["default"] for item in out):
+            is_default = False
+        out.append(
+            {
+                "id": track_id,
+                "name": t["name"],
+                "lang": lg or "und",
+                "label": label,
+                "ext": t["ext"],
+                "url": f"/aula/{lesson_id}/legendas.vtt?track={quote(t['name'])}",
+                "default": is_default,
+            }
+        )
+    return out
+
+
+def save_lesson_subtitle_track_file(
+    lesson_row,
+    course_row,
+    media_dir: Path,
+    raw_bytes: bytes,
+    orig_filename: str,
+    lang_hint: str = "",
+) -> Path | None:
+    """Save an uploaded .srt/.vtt subtitle alongside the lesson's video using <video_stem>.<lang><ext>."""
+    if not lesson_row or not raw_bytes:
+        return None
+    ext = Path(orig_filename or "sub.srt").suffix.lower()
+    if ext not in {".srt", ".vtt"}:
+        return None
+
+    vpath_str = (lesson_row["video"] or "").strip()
+    vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str))) if vpath_str else None
+    course_sf = (course_row["source_folder"] or "").strip() if course_row else ""
+
+    if vp and os.path.isdir(win_long_path(vp.parent)) and not (
+        norm_path_key(vp.parent).startswith(norm_path_key(media_dir))
+    ):
+        target_dir = vp.parent
+        base_stem = vp.stem
+    elif course_sf and os.path.isdir(win_long_path(course_sf)):
+        target_dir = Path(os.path.abspath(strip_win_long_prefix(course_sf)))
+        clean_title = re.sub(r'[<>:"/\\|?*]', "_", lesson_row["title"] or f"aula-{lesson_row['id']}").strip(". ")
+        pos = int(lesson_row["position"] or 1)
+        base_stem = f"{pos:02d} - {clean_title}"
+    else:
+        return None
+
+    clean_lang = re.sub(r"[^a-zA-Z0-9_-]", "", (lang_hint or "").strip().lower()).split("-")[0][:8]
+    if not clean_lang:
+        # Try inferring from uploaded filename suffix (e.g. "01 - Aula.en.srt" or "aula.pt-br.srt")
+        f_stem = Path(orig_filename).stem.casefold()
+        for sep in (".", "_", "-"):
+            if sep in f_stem:
+                tail = f_stem.rsplit(sep, 1)[-1].strip()
+                inferred = _infer_lang_from_filename(Path(f"x{sep}{tail}{ext}"), "x")
+                if inferred:
+                    clean_lang = inferred
+                    break
+
+    filename = f"{base_stem}.{clean_lang}{ext}" if clean_lang else f"{base_stem}{ext}"
+    dest = target_dir / filename
+    os.makedirs(win_long_path(dest.parent), exist_ok=True)
+    with open(win_long_path(dest), "wb") as fh:
+        fh.write(raw_bytes)
+    return dest
+
+
+def delete_lesson_subtitle_track(
+    connection,
+    lesson_id: int,
+    track_path: str = "",
+    track_name: str = "",
+    clear_db: bool = False,
+    media_dir: Path | None = None,
+) -> dict:
+    """Safely delete a lesson's disk subtitle file (and/or clear DB transcript) and update manifests."""
+    from fs_sync import infer_course_source_folder, write_course_manifest
+
+    lrow = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if not lrow:
+        raise ValueError("Aula não encontrada.")
+    course_dir = infer_course_source_folder(connection, lrow["course"], media_dir) if media_dir else None
+    tracks = detect_lesson_subtitle_tracks(lrow, course_dir=course_dir)
+
+    deleted_files: list[str] = []
+    if track_path or track_name:
+        req_key = norm_path_key(track_path) if track_path else ""
+        matched = None
+        for tr in tracks:
+            if req_key and norm_path_key(tr["path"]) == req_key:
+                matched = tr
+                break
+            if track_name and tr["name"].casefold() == track_name.strip().casefold():
+                matched = tr
+                break
+        if not matched:
+            raise ValueError("Arquivo de legenda não encontrado para esta aula.")
+        fpath = Path(matched["path"])
+        if os.path.isfile(win_long_path(fpath)):
+            os.unlink(win_long_path(fpath))
+        deleted_files.append(matched["name"])
+
+        # Resync lessons.transcript with remaining best track, or clear if none left
+        remaining_tracks = detect_lesson_subtitle_tracks(lrow, course_dir=course_dir)
+        new_transcript = ""
+        vpath_str = (lrow["video"] or "").strip()
+        if remaining_tracks and vpath_str:
+            vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
+            best = find_matching_transcript(vp, root=course_dir)
+            if best and os.path.isfile(win_long_path(best)):
+                try:
+                    with open(win_long_path(best), "rb") as stream:
+                        new_transcript = read_transcript(stream)
+                except (OSError, ValueError):
+                    new_transcript = ""
+        connection.execute("UPDATE lessons SET transcript=? WHERE id=?", (new_transcript, lesson_id))
+    elif clear_db:
+        connection.execute("UPDATE lessons SET transcript='' WHERE id=?", (lesson_id,))
+    else:
+        raise ValueError("Informe a legenda a excluir.")
+
+    if media_dir:
+        write_course_manifest(connection, lrow["course"], media_dir=media_dir)
+
+    l_fresh = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    updated_tracks = detect_lesson_subtitle_tracks(l_fresh, course_dir=course_dir)
+    return {
+        "deleted": deleted_files,
+        "cleared_db": bool(clear_db or not updated_tracks),
+        "tracks": updated_tracks,
+        "has_timed_transcript": bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", (l_fresh["transcript"] or "")) or any(t["ext"] in {".srt", ".vtt"} for t in updated_tracks)),
+    }
 
 
 # ---------------------------------------------------------------------------
