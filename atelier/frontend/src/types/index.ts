@@ -128,6 +128,7 @@ export interface ModuleItem {
   title: string;
   description: string;
   position: number;
+  source_folder?: string;
   copilot: string;
   copilot_subtitle: string;
   has_copilot_video: boolean;
@@ -218,6 +219,7 @@ export interface CourseDetailResponse {
     display_mode: 'auto' | 'direct' | 'modules';
     level: string;
     badge: string;
+    source_folder?: string;
     has_cover: boolean;
     has_horizontal_cover: boolean;
     cover_url: string | null;

@@ -582,56 +582,19 @@ def ensure_course_folder(
     return dest
 
 
-def ensure_lesson_target_dir(
-    connection, lesson_row, course_row, data_dir: Path, media_dir: Path
+def _is_generic_module_title(title: str) -> bool:
+    return (title or "").strip().casefold() in {"aulas", "geral", ""}
+
+
+def _find_topic_folder_under(
+    base_dir: Path,
+    parts: list[str],
+    topics_list: list[str],
+    *,
+    create: bool = False,
 ) -> Path | None:
-    course_id = course_row["id"]
-    cdir = ensure_course_folder(connection, course_id, data_dir, media_dir)
-    if not cdir:
-        return None
-
-    mods = connection.execute(
-        "SELECT * FROM modules WHERE course=? ORDER BY position, id", (course_id,)
-    ).fetchall()
-    mod = next((m for m in mods if m["id"] == lesson_row["module_id"]), None)
-    if not mod:
-        return cdir
-
-    m_total = len(mods)
-    mod_title = (mod["title"] or "").strip()
-    m_sf = (mod["source_folder"] or "").strip()
-    if m_sf and os.path.isdir(win_long_path(m_sf)) and not is_under_dir(m_sf, media_dir):
-        mod_dir = Path(os.path.abspath(strip_win_long_prefix(m_sf)))
-    elif m_total > 1 or mod_title not in {"Aulas", "Geral", ""}:
-        m_idx = next((i for i, m in enumerate(mods, 1) if m["id"] == mod["id"]), 1)
-        m_name = prefixed_name(_sanitize_fs_name(mod_title or f"Sessao {mod['id']}"), m_idx, m_total)
-        # Reuse existing directory with same clean name if already present
-        mod_dir = None
-        clean_mod_cf = _sanitize_fs_name(strip_numeric_prefix(mod_title)).casefold()
-        for sub in _natural_subdirs(cdir):
-            if strip_numeric_prefix(sub.name).casefold() == clean_mod_cf:
-                mod_dir = sub
-                break
-        if mod_dir is None:
-            mod_dir = _unique_child_path(cdir, m_name)
-            os.makedirs(win_long_path(mod_dir), exist_ok=True)
-        connection.execute("UPDATE modules SET source_folder=? WHERE id=?", (str(mod_dir), mod["id"]))
-    else:
-        mod_dir = cdir
-
-    topic = (lesson_row["topic"] if "topic" in lesson_row.keys() else "") or ""
-    if not topic.strip():
-        return mod_dir
-
-    try:
-        topics_list = json.loads(mod["topics_json"] or "[]")
-        if not isinstance(topics_list, list):
-            topics_list = []
-    except ValueError:
-        topics_list = []
-
-    cur_dir = mod_dir
-    parts = [p.strip() for p in topic.split("/") if p.strip()]
+    """Resolve (and optionally create) nested Explorer subfolders for `topic` parts."""
+    cur_dir = base_dir
     for depth, raw_part in enumerate(parts):
         clean_part = _sanitize_fs_name(strip_numeric_prefix(raw_part) or raw_part)
         matched = None
@@ -640,9 +603,21 @@ def ensure_lesson_target_dir(
                 matched = sub
                 break
         if matched is None:
-            if depth == 0 and raw_part in topics_list:
-                t_idx = topics_list.index(raw_part) + 1
-                t_total = max(1, len(topics_list))
+            if not create:
+                return None
+            if depth == 0:
+                ordered_top: list[str] = []
+                for item in topics_list:
+                    first = str(item or "").split("/")[0].strip()
+                    if first and first not in ordered_top:
+                        ordered_top.append(first)
+                if raw_part in ordered_top:
+                    t_idx = ordered_top.index(raw_part) + 1
+                    t_total = max(len(ordered_top), t_idx)
+                else:
+                    siblings = _natural_subdirs(cur_dir)
+                    t_idx = len(siblings) + 1
+                    t_total = t_idx
             else:
                 siblings = _natural_subdirs(cur_dir)
                 t_idx = len(siblings) + 1
@@ -651,6 +626,416 @@ def ensure_lesson_target_dir(
             os.makedirs(win_long_path(matched), exist_ok=True)
         cur_dir = matched
     return cur_dir
+
+
+def _move_lesson_files_into_dir(
+    connection, lesson_row, target_dir: Path, course_dir: Path, media_dir: Path
+) -> bool:
+    """Move an existing lesson's video and companion siblings into `target_dir`."""
+    lesson_id = lesson_row["id"]
+    vpath_str = (lesson_row["video"] or "").strip()
+    if not vpath_str or not os.path.isfile(win_long_path(vpath_str)):
+        return False
+    vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
+    if norm_path_key(vp.parent) == norm_path_key(target_dir):
+        return False
+    os.makedirs(win_long_path(target_dir), exist_ok=True)
+    old_stem = vp.stem
+    dest_video = _move_file_into(vp, target_dir / vp.name)
+    new_stem = dest_video.stem
+    connection.execute("UPDATE lessons SET video=? WHERE id=?", (str(dest_video), lesson_id))
+
+    for sub in find_all_matching_transcripts(vp, root=course_dir):
+        sub_abs = Path(os.path.abspath(strip_win_long_prefix(str(sub))))
+        if sub_abs.stem.casefold().startswith(old_stem.casefold()):
+            tail = sub_abs.name[len(old_stem) :]
+            _move_file_into(sub_abs, target_dir / f"{new_stem}{tail}")
+
+    res_dirs = find_matching_resource_dirs(vp)
+    moved_rdirs: list[tuple[Path, Path]] = []
+    for rdir in res_dirs:
+        rdir_abs = Path(os.path.abspath(strip_win_long_prefix(str(rdir))))
+        if rdir_abs.name.casefold().startswith(old_stem.casefold()):
+            tail = rdir_abs.name[len(old_stem) :]
+            dest_rdir = _unique_child_path(target_dir, f"{new_stem}{tail}")
+            atomic_two_phase_rename([(rdir_abs, dest_rdir)])
+            moved_rdirs.append((rdir_abs, dest_rdir))
+            _rewrite_path_prefix_in_db(connection, rdir_abs, dest_rdir)
+
+    db_res_rows = connection.execute("SELECT id, title, path FROM resources WHERE lesson=?", (lesson_id,)).fetchall()
+    db_res_by_key = {norm_path_key(r["path"]): r for r in db_res_rows if r["path"]}
+    cand_files: dict[str, Path] = {}
+    for sf in find_matching_attachments(vp):
+        sf_abs = Path(os.path.abspath(strip_win_long_prefix(str(sf))))
+        if any(is_under_dir(sf_abs, rd) for rd in res_dirs):
+            continue
+        cand_files[norm_path_key(sf_abs)] = sf_abs
+    for dkey, drow in db_res_by_key.items():
+        p = Path(os.path.abspath(strip_win_long_prefix(drow["path"])))
+        if any(is_under_dir(p, rd) for rd in res_dirs):
+            continue
+        if norm_path_key(p.parent) == norm_path_key(vp.parent) and os.path.isfile(win_long_path(p)):
+            if not is_under_dir(p, media_dir):
+                cand_files[dkey] = p
+
+    for ckey, sib in cand_files.items():
+        if sib.stem.casefold().startswith(old_stem.casefold()):
+            tail = sib.name[len(old_stem) :]
+            dest_name = f"{new_stem}{tail}"
+        else:
+            dest_name = sib.name
+        dest_sib = _move_file_into(sib, target_dir / dest_name)
+        if ckey in db_res_by_key:
+            drow = db_res_by_key[ckey]
+            new_title = dest_sib.name if drow["title"] == sib.name else drow["title"]
+            connection.execute("UPDATE resources SET path=?, title=? WHERE id=?", (str(dest_sib), new_title, drow["id"]))
+    return True
+
+
+def _migrate_flat_module_into_folder(
+    connection, mod_row, mod_dir: Path, course_dir: Path, data_dir: Path, media_dir: Path
+) -> None:
+    """When a flat 'Aulas' module gains a sibling module, tidy its lessons into `mod_dir`."""
+    acervo_root = get_acervo_root(connection, data_dir, media_dir)
+    if not is_under_dir(course_dir, acervo_root):
+        return
+    try:
+        topics_list = json.loads(mod_row["topics_json"] or "[]")
+        if not isinstance(topics_list, list):
+            topics_list = []
+    except ValueError:
+        topics_list = []
+    lessons = connection.execute(
+        "SELECT * FROM lessons WHERE module_id=? ORDER BY position, id", (mod_row["id"],)
+    ).fetchall()
+    for lr in lessons:
+        t_parts = [p.strip() for p in ((lr["topic"] or "").split("/")) if p.strip()]
+        t_dir = (
+            _find_topic_folder_under(mod_dir, t_parts, topics_list, create=True)
+            if t_parts
+            else mod_dir
+        ) or mod_dir
+        _move_lesson_files_into_dir(connection, lr, t_dir, course_dir, media_dir)
+
+
+def ensure_module_folder(
+    connection, module_id: int, data_dir: Path, media_dir: Path, *, force_dir: bool = False
+) -> Path | None:
+    """Return (and optionally create) a numbered Windows Explorer folder for an outer module."""
+    mod = connection.execute("SELECT * FROM modules WHERE id=?", (module_id,)).fetchone()
+    if not mod:
+        return None
+    course_id = mod["course"]
+    cdir = ensure_course_folder(connection, course_id, data_dir, media_dir)
+    if not cdir:
+        return None
+
+    mods = connection.execute(
+        "SELECT * FROM modules WHERE course=? ORDER BY position, id", (course_id,)
+    ).fetchall()
+    m_total = len(mods)
+    mod_title = (mod["title"] or "").strip()
+    m_sf = (mod["source_folder"] or "").strip()
+    c_key = norm_path_key(cdir)
+
+    if m_sf and os.path.isdir(win_long_path(m_sf)) and not is_under_dir(m_sf, media_dir) and norm_path_key(m_sf) != c_key:
+        return Path(os.path.abspath(strip_win_long_prefix(m_sf)))
+
+    if not force_dir and m_total <= 1 and _is_generic_module_title(mod_title):
+        return cdir
+
+    m_idx = next((i for i, m in enumerate(mods, 1) if m["id"] == module_id), 1)
+    fallback_name = f"Modulo {m_idx}" if _is_generic_module_title(mod_title) else f"Sessao {m_idx}"
+    clean_mod = _sanitize_fs_name(strip_numeric_prefix(mod_title) or mod_title or fallback_name)
+    m_name = prefixed_name(clean_mod, m_idx, max(m_total, m_idx))
+
+    mod_dir = None
+    for sub in _natural_subdirs(cdir):
+        if strip_numeric_prefix(sub.name).casefold() == clean_mod.casefold():
+            mod_dir = sub
+            break
+    if mod_dir is None:
+        mod_dir = _unique_child_path(cdir, m_name)
+        os.makedirs(win_long_path(mod_dir), exist_ok=True)
+    connection.execute("UPDATE modules SET source_folder=? WHERE id=?", (str(mod_dir), module_id))
+
+    if m_total > 1:
+        for sib in mods:
+            if sib["id"] == module_id:
+                continue
+            sib_sf = (sib["source_folder"] or "").strip()
+            if not sib_sf or norm_path_key(sib_sf) == c_key or not os.path.isdir(win_long_path(sib_sf)):
+                sib_idx = next((i for i, m in enumerate(mods, 1) if m["id"] == sib["id"]), 1)
+                sib_title = (sib["title"] or "").strip()
+                sib_clean = _sanitize_fs_name(
+                    strip_numeric_prefix(sib_title) or sib_title or f"Modulo {sib_idx}"
+                )
+                sib_dir = None
+                for sub in _natural_subdirs(cdir):
+                    if norm_path_key(sub) == norm_path_key(mod_dir):
+                        continue
+                    if strip_numeric_prefix(sub.name).casefold() == sib_clean.casefold():
+                        sib_dir = sub
+                        break
+                if sib_dir is None:
+                    sib_dir = _unique_child_path(cdir, prefixed_name(sib_clean, sib_idx, m_total))
+                    os.makedirs(win_long_path(sib_dir), exist_ok=True)
+                connection.execute("UPDATE modules SET source_folder=? WHERE id=?", (str(sib_dir), sib["id"]))
+                _migrate_flat_module_into_folder(connection, sib, sib_dir, cdir, data_dir, media_dir)
+
+    return mod_dir
+
+
+def ensure_topic_folder(
+    connection, module_id: int, topic: str, data_dir: Path, media_dir: Path
+) -> Path | None:
+    """Create numbered Explorer subfolders (unlimited depth via `/`) for an internal module."""
+    mod = connection.execute("SELECT * FROM modules WHERE id=?", (module_id,)).fetchone()
+    if not mod:
+        return None
+    mod_dir = ensure_module_folder(connection, module_id, data_dir, media_dir)
+    if not mod_dir:
+        return None
+    topic_clean = (topic or "").strip()
+    if not topic_clean:
+        return mod_dir
+    try:
+        topics_list = json.loads(mod["topics_json"] or "[]")
+        if not isinstance(topics_list, list):
+            topics_list = []
+    except ValueError:
+        topics_list = []
+    parts = [p.strip() for p in topic_clean.split("/") if p.strip()]
+    if not parts:
+        return mod_dir
+    return _find_topic_folder_under(mod_dir, parts, topics_list, create=True)
+
+
+def rename_module_folder_physically(
+    connection, module_id: int, old_title: str, new_title: str, data_dir: Path, media_dir: Path
+) -> None:
+    mod = connection.execute("SELECT * FROM modules WHERE id=?", (module_id,)).fetchone()
+    if not mod:
+        return
+    course_id = mod["course"]
+    course_dir = infer_course_source_folder(connection, course_id, media_dir)
+    if not course_dir:
+        return
+    mods = connection.execute("SELECT * FROM modules WHERE course=? ORDER BY position, id", (course_id,)).fetchall()
+    m_total = max(1, len(mods))
+    m_idx = next((i for i, m in enumerate(mods, 1) if m["id"] == module_id), 1)
+
+    m_sf = (mod["source_folder"] or "").strip()
+    old_dir: Path | None = None
+    c_key = norm_path_key(course_dir)
+    if m_sf and os.path.isdir(win_long_path(m_sf)) and not is_under_dir(m_sf, media_dir) and norm_path_key(m_sf) != c_key:
+        old_dir = Path(os.path.abspath(strip_win_long_prefix(m_sf)))
+    else:
+        old_clean = _sanitize_fs_name(strip_numeric_prefix(old_title) or old_title).casefold()
+        for sub in _natural_subdirs(course_dir):
+            if strip_numeric_prefix(sub.name).casefold() == old_clean:
+                old_dir = sub
+                break
+
+    if old_dir is not None and norm_path_key(old_dir.parent) == c_key:
+        clean_new = _sanitize_fs_name(strip_numeric_prefix(new_title) or new_title or f"Modulo {m_idx}")
+        new_dir = old_dir.with_name(prefixed_name(clean_new, m_idx, m_total))
+        if norm_path_key(old_dir) != norm_path_key(new_dir):
+            if os.path.exists(win_long_path(new_dir)):
+                new_dir = _unique_child_path(course_dir, new_dir.name)
+            completed = atomic_two_phase_rename([(old_dir, new_dir)])
+            try:
+                for src_d, dst_d in completed:
+                    _rewrite_path_prefix_in_db(connection, src_d, dst_d)
+                connection.execute("UPDATE modules SET source_folder=? WHERE id=?", (str(new_dir), module_id))
+            except Exception:
+                rollback_completed_renames(completed)
+                raise
+    elif not _is_generic_module_title(new_title):
+        mod_dir = ensure_module_folder(connection, module_id, data_dir, media_dir, force_dir=True)
+        if mod_dir and norm_path_key(mod_dir) != c_key:
+            _migrate_flat_module_into_folder(connection, mod, mod_dir, course_dir, data_dir, media_dir)
+
+
+def rename_inner_topic_physically(
+    connection,
+    module_id: int,
+    old_topic: str,
+    new_topic: str,
+    data_dir: Path,
+    media_dir: Path,
+) -> list[str]:
+    mod = connection.execute("SELECT * FROM modules WHERE id=?", (module_id,)).fetchone()
+    if not mod:
+        return []
+    course_id = mod["course"]
+    try:
+        topics = json.loads(mod["topics_json"] or "[]")
+        if not isinstance(topics, list):
+            topics = []
+    except ValueError:
+        topics = []
+
+    old_clean = (old_topic or "").strip()
+    new_clean = (new_topic or "").strip()
+
+    updated_topics: list[str] = []
+    seen: set[str] = set()
+    for item in topics:
+        val = str(item or "").strip()
+        if old_clean and val == old_clean:
+            val = new_clean
+        elif old_clean and val.startswith(f"{old_clean}/"):
+            val = f"{new_clean}/{val[len(old_clean) + 1 :]}" if new_clean else val[len(old_clean) + 1 :]
+        if val and val not in seen:
+            seen.add(val)
+            updated_topics.append(val)
+    if new_clean and new_clean not in seen:
+        updated_topics.append(new_clean)
+
+    course_dir = infer_course_source_folder(connection, course_id, media_dir)
+    if course_dir and old_clean and new_clean:
+        base_dir = ensure_module_folder(connection, module_id, data_dir, media_dir) or course_dir
+        old_parts = [p.strip() for p in old_clean.split("/") if p.strip()]
+        new_parts = [p.strip() for p in new_clean.split("/") if p.strip()]
+        old_dir = _find_topic_folder_under(base_dir, old_parts, topics, create=False)
+        if old_dir is not None and len(old_parts) == len(new_parts):
+            same_parent = [p.casefold() for p in old_parts[:-1]] == [p.casefold() for p in new_parts[:-1]]
+            if same_parent:
+                new_leaf = _sanitize_fs_name(strip_numeric_prefix(new_parts[-1]) or new_parts[-1])
+                siblings = _natural_subdirs(old_dir.parent)
+                idx = next((i for i, s in enumerate(siblings, 1) if norm_path_key(s) == norm_path_key(old_dir)), 1)
+                new_dir = old_dir.with_name(prefixed_name(new_leaf, idx, max(1, len(siblings))))
+                if norm_path_key(old_dir) != norm_path_key(new_dir):
+                    if os.path.exists(win_long_path(new_dir)):
+                        new_dir = _unique_child_path(old_dir.parent, new_dir.name)
+                    completed = atomic_two_phase_rename([(old_dir, new_dir)])
+                    try:
+                        for src_d, dst_d in completed:
+                            _rewrite_path_prefix_in_db(connection, src_d, dst_d)
+                    except Exception:
+                        rollback_completed_renames(completed)
+                        raise
+
+    connection.execute(
+        "UPDATE lessons SET topic=? WHERE module_id=? AND topic=?",
+        (new_clean, module_id, old_clean),
+    )
+    if old_clean:
+        for lr in connection.execute(
+            "SELECT id, topic FROM lessons WHERE module_id=? AND topic LIKE ?",
+            (module_id, f"{old_clean}/%"),
+        ).fetchall():
+            suffix = lr["topic"][len(old_clean) + 1 :]
+            mapped = f"{new_clean}/{suffix}" if new_clean else suffix
+            connection.execute("UPDATE lessons SET topic=? WHERE id=?", (mapped, lr["id"]))
+
+    connection.execute(
+        "UPDATE modules SET topics_json=? WHERE id=?",
+        (json.dumps(updated_topics, ensure_ascii=False), module_id),
+    )
+    write_course_manifest(connection, course_id, media_dir=media_dir)
+    return updated_topics
+
+
+def move_lesson_physically(
+    connection,
+    lesson_id: int,
+    target_module_id: int,
+    target_topic: str,
+    data_dir: Path,
+    media_dir: Path,
+) -> None:
+    lrow = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if not lrow:
+        return
+    src_module_id = lrow["module_id"]
+    target_mod = connection.execute("SELECT * FROM modules WHERE id=?", (target_module_id,)).fetchone()
+    if not target_mod or target_mod["course"] != lrow["course"]:
+        raise ValueError("Módulo inválido para este curso.")
+    course_id = lrow["course"]
+    clean_topic = (target_topic or "").strip()
+
+    if int(target_module_id) != int(src_module_id):
+        next_pos = connection.execute(
+            "SELECT COALESCE(MAX(position), 0) + 1 FROM lessons WHERE module_id=?",
+            (target_module_id,),
+        ).fetchone()[0]
+        connection.execute(
+            "UPDATE lessons SET module_id=?, section=?, topic=?, position=? WHERE id=?",
+            (target_module_id, target_mod["title"], clean_topic, next_pos, lesson_id),
+        )
+    else:
+        connection.execute("UPDATE lessons SET topic=? WHERE id=?", (clean_topic, lesson_id))
+
+    if clean_topic:
+        try:
+            cur_topics = json.loads(target_mod["topics_json"] or "[]")
+            if not isinstance(cur_topics, list):
+                cur_topics = []
+        except ValueError:
+            cur_topics = []
+        if clean_topic not in cur_topics:
+            cur_topics.append(clean_topic)
+            connection.execute(
+                "UPDATE modules SET topics_json=? WHERE id=?",
+                (json.dumps(cur_topics, ensure_ascii=False), target_module_id),
+            )
+
+    crow = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
+    course_dir = infer_course_source_folder(connection, course_id, media_dir) or ensure_course_folder(
+        connection, course_id, data_dir, media_dir
+    )
+    target_dir = ensure_topic_folder(connection, target_module_id, clean_topic, data_dir, media_dir)
+    updated_lrow = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if updated_lrow and target_dir and course_dir:
+        vstr = (updated_lrow["video"] or "").strip()
+        if vstr and is_under_dir(vstr, media_dir):
+            materialize_lesson_media_to_explorer(connection, lesson_id, data_dir, media_dir)
+        elif vstr and os.path.isfile(win_long_path(vstr)):
+            _move_lesson_files_into_dir(connection, updated_lrow, target_dir, course_dir, media_dir)
+
+    for mid in ({int(src_module_id), int(target_module_id)}):
+        m_ids = [
+            r["id"]
+            for r in connection.execute(
+                "SELECT id FROM lessons WHERE module_id=? ORDER BY position, id", (mid,)
+            ).fetchall()
+        ]
+        if m_ids:
+            reorder_lessons_physically(connection, mid, m_ids, media_dir)
+
+    write_course_manifest(connection, course_id, media_dir=media_dir)
+
+
+def ensure_lesson_target_dir(
+    connection, lesson_row, course_row, data_dir: Path, media_dir: Path
+) -> Path | None:
+    course_id = course_row["id"]
+    cdir = ensure_course_folder(connection, course_id, data_dir, media_dir)
+    if not cdir:
+        return None
+    mod_id = lesson_row["module_id"]
+    mod_dir = ensure_module_folder(connection, mod_id, data_dir, media_dir)
+    if not mod_dir:
+        return cdir
+
+    topic = (lesson_row["topic"] if "topic" in lesson_row.keys() else "") or ""
+    if not topic.strip():
+        return mod_dir
+
+    mod = connection.execute("SELECT * FROM modules WHERE id=?", (mod_id,)).fetchone()
+    try:
+        topics_list = json.loads((mod["topics_json"] if mod else None) or "[]")
+        if not isinstance(topics_list, list):
+            topics_list = []
+    except ValueError:
+        topics_list = []
+
+    parts = [p.strip() for p in topic.split("/") if p.strip()]
+    if not parts:
+        return mod_dir
+    return _find_topic_folder_under(mod_dir, parts, topics_list, create=True)
 
 
 def materialize_lesson_media_to_explorer(
@@ -955,7 +1340,9 @@ def reorder_courses_physically(
         write_formation_manifest(connection, fid, media_dir=media_dir)
 
 
-def reorder_modules_physically(connection, ordered_ids: list[int], media_dir: Path) -> None:
+def reorder_modules_physically(
+    connection, ordered_ids: list[int], media_dir: Path, data_dir: Path | None = None
+) -> None:
     rows = [
         connection.execute("SELECT * FROM modules WHERE id=?", (int(mid),)).fetchone()
         for mid in ordered_ids
@@ -966,6 +1353,14 @@ def reorder_modules_physically(connection, ordered_ids: list[int], media_dir: Pa
 
     course_id = rows[0]["course"]
     course_dir = infer_course_source_folder(connection, course_id, media_dir)
+    if course_dir and data_dir and len(rows) >= 2:
+        for r in rows:
+            ensure_module_folder(connection, r["id"], data_dir, media_dir, force_dir=True)
+        rows = [
+            connection.execute("SELECT * FROM modules WHERE id=?", (r["id"],)).fetchone()
+            for r in rows
+        ]
+        rows = [r for r in rows if r is not None]
 
     # Identify dedicated physical module subfolders inside course_dir
     mod_dirs: list[tuple[sqlite3.Row, Path]] = []
@@ -997,12 +1392,17 @@ def reorder_modules_physically(connection, ordered_ids: list[int], media_dir: Pa
                         shared = any(is_under_dir(oh["video"], only_sub) for oh in other_hits)
                         if not shared and os.path.isdir(win_long_path(only_sub)):
                             candidate = only_sub
+                    elif not candidate:
+                        clean_cf = _sanitize_fs_name(strip_numeric_prefix(r["title"]) or r["title"]).casefold()
+                        for sub in _natural_subdirs(course_dir):
+                            if strip_numeric_prefix(sub.name).casefold() == clean_cf:
+                                candidate = sub
+                                break
             if candidate and candidate.parent != candidate and norm_path_key(candidate.parent) == course_key:
                 mod_dirs.append((r, candidate))
 
     rename_pairs: list[tuple[Path, Path]] = []
     if len(mod_dirs) >= 1:
-        # Only rename if at least 2 modules have distinct folders or folder already has numeric prefix / matches module
         if len(mod_dirs) == len(rows) or len(mod_dirs) >= 2:
             total = len(mod_dirs)
             for idx, (r, old_dir) in enumerate(mod_dirs, 1):
@@ -1024,7 +1424,7 @@ def reorder_modules_physically(connection, ordered_ids: list[int], media_dir: Pa
 
 
 def reorder_inner_topics_physically(
-    connection, module_id: int, ordered_topics: list[str], media_dir: Path
+    connection, module_id: int, ordered_topics: list[str], media_dir: Path, data_dir: Path | None = None
 ) -> None:
     mod = connection.execute("SELECT * FROM modules WHERE id=?", (module_id,)).fetchone()
     if not mod:
@@ -1039,39 +1439,88 @@ def reorder_inner_topics_physically(
             if (mod["source_folder"] or "").strip() and os.path.isdir(win_long_path(mod["source_folder"]))
             else course_dir
         )
-        # Map each topic that has lessons pointing to a common immediate subfolder of base_dir
-        topic_dirs: list[tuple[str, Path]] = []
-        seen_dirs: set[str] = set()
-        for topic in ordered_topics:
-            vrows = connection.execute(
-                "SELECT video FROM lessons WHERE module_id=? AND topic=? AND video<>''",
-                (module_id, topic),
-            ).fetchall()
-            subfolders: set[Path] = set()
-            for vr in vrows:
-                vp = Path(os.path.abspath(strip_win_long_prefix(vr["video"])))
-                if is_under_dir(vp, base_dir):
-                    parts = vp.relative_to(base_dir).parts
-                    if len(parts) >= 2:
-                        subfolders.add(base_dir / parts[0])
-            if len(subfolders) == 1:
-                only_dir = next(iter(subfolders))
-                dkey = norm_path_key(only_dir)
-                if dkey not in seen_dirs and os.path.isdir(win_long_path(only_dir)):
-                    # Check it's not shared by lessons of another topic
-                    other = connection.execute(
-                        "SELECT video FROM lessons WHERE module_id=? AND topic<>? AND video<>''",
-                        (module_id, topic),
-                    ).fetchall()
-                    if not any(is_under_dir(o["video"], only_dir) for o in other):
-                        seen_dirs.add(dkey)
-                        topic_dirs.append((topic, only_dir))
 
-        if len(topic_dirs) >= 2:
-            total = len(topic_dirs)
-            for idx, (_topic, old_dir) in enumerate(topic_dirs, 1):
-                new_dir = old_dir.with_name(prefixed_name(old_dir.name, idx, total))
-                rename_pairs.append((old_dir, new_dir))
+        # Group ordered_topics by parent folder path so depth-1 AND nested subfolders all preserve order!
+        by_parent_order: dict[tuple[str, ...], list[str]] = {}
+        for raw_topic in ordered_topics:
+            parts = [p.strip() for p in str(raw_topic or "").split("/") if p.strip()]
+            for depth in range(len(parts)):
+                parent_key = tuple(parts[:depth])
+                leaf = parts[depth]
+                bucket = by_parent_order.setdefault(parent_key, [])
+                if leaf not in bucket:
+                    bucket.append(leaf)
+
+        # Collect matched directories per parent_key (from lessons OR matching folder name under base_dir)
+        for parent_key, ordered_leaves in by_parent_order.items():
+            parent_dir = (
+                _find_topic_folder_under(base_dir, list(parent_key), ordered_topics, create=False)
+                if parent_key
+                else base_dir
+            )
+            if parent_dir is None or not os.path.isdir(win_long_path(parent_dir)):
+                continue
+
+            matched_dirs: list[tuple[str, Path]] = []
+            seen_dirs: set[str] = set()
+            for leaf in ordered_leaves:
+                full_topic = "/".join([*parent_key, leaf])
+                only_dir: Path | None = None
+
+                # 1. Check lessons explicitly assigned to this topic / subtopic
+                vrows = connection.execute(
+                    "SELECT video FROM lessons WHERE module_id=? AND (topic=? OR topic LIKE ?) AND video<>''",
+                    (module_id, full_topic, f"{full_topic}/%"),
+                ).fetchall()
+                subfolders: set[Path] = set()
+                for vr in vrows:
+                    vp = Path(os.path.abspath(strip_win_long_prefix(vr["video"])))
+                    if is_under_dir(vp, parent_dir):
+                        rel = vp.relative_to(parent_dir).parts
+                        if len(rel) >= 2:
+                            subfolders.add(parent_dir / rel[0])
+                if len(subfolders) == 1:
+                    cand = next(iter(subfolders))
+                    other = connection.execute(
+                        "SELECT video FROM lessons WHERE module_id=? AND topic<>? AND topic NOT LIKE ? AND video<>''",
+                        (module_id, full_topic, f"{full_topic}/%"),
+                    ).fetchall()
+                    if not any(is_under_dir(o["video"], cand) for o in other) and os.path.isdir(win_long_path(cand)):
+                        only_dir = cand
+
+                # 2. Match existing empty/named subfolder by sanitized clean name
+                if only_dir is None:
+                    clean_cf = _sanitize_fs_name(strip_numeric_prefix(leaf) or leaf).casefold()
+                    for sub in _natural_subdirs(parent_dir):
+                        if strip_numeric_prefix(sub.name).casefold() == clean_cf:
+                            only_dir = sub
+                            break
+
+                # 3. Create missing Explorer folder if inside self-contained Acervo
+                if only_dir is None and data_dir is not None:
+                    acervo_root = get_acervo_root(connection, data_dir, media_dir)
+                    if is_under_dir(parent_dir, acervo_root):
+                        only_dir = _unique_child_path(
+                            parent_dir,
+                            prefixed_name(_sanitize_fs_name(strip_numeric_prefix(leaf) or leaf), len(matched_dirs) + 1, len(ordered_leaves)),
+                        )
+                        os.makedirs(win_long_path(only_dir), exist_ok=True)
+
+                if only_dir is not None:
+                    dkey = norm_path_key(only_dir)
+                    if dkey not in seen_dirs and os.path.isdir(win_long_path(only_dir)):
+                        seen_dirs.add(dkey)
+                        matched_dirs.append((leaf, only_dir))
+
+            if len(matched_dirs) >= 1 and (parent_key or len(matched_dirs) >= 2 or len(ordered_leaves) >= 1):
+                # Avoid colliding if an external raw course has only 1 topic without prefix yet?
+                # If len(matched_dirs) >= 2 or any already has a numeric prefix or is inside managed Acervo, renumber cleanly
+                total = len(matched_dirs)
+                for idx, (_leaf, old_dir) in enumerate(matched_dirs, 1):
+                    if total == 1 and not extract_numeric_prefix(old_dir.name) and not data_dir:
+                        continue
+                    new_dir = old_dir.with_name(prefixed_name(old_dir.name, idx, total))
+                    rename_pairs.append((old_dir, new_dir))
 
     completed = atomic_two_phase_rename(rename_pairs)
     try:
@@ -2375,6 +2824,12 @@ def _is_course_folder_heuristic(folder: Path) -> bool:
     return False
 
 
+_MODULE_LIKE_FOLDER_RE = re.compile(
+    r"^(?:m[oó]dulo|module|sess[aã]o|session|aulas|cap[ií]tulo|parte|unidade)\b",
+    re.I,
+)
+
+
 def _discover_formation_courses(formation_dir: Path) -> tuple[dict | None, list[dict]]:
     """Return (formacao_meta_or_None, list_of_course_entries) for a formation directory."""
     f_meta = _read_json_file(formation_dir / "_formacao_meta.json")
@@ -2414,19 +2869,24 @@ def _discover_formation_courses(formation_dir: Path) -> tuple[dict | None, list[
 
     # 2. Also scan filesystem subdirectories in Natural Sort order for any new/unlisted courses
     for sub in _natural_subdirs(formation_dir):
+        if norm_path_key(sub) in seen_course_keys:
+            continue
         if (sub / "_curso_meta.json").is_file() or _has_direct_videos(sub):
             _add_course(sub, group_title=strip_numeric_prefix(formation_dir.name) if f_meta is None else "Geral")
         else:
-            # Could be a Group folder (e.g. Sungmoo Heo/Curso 1) OR a Course with session subfolders!
+            # Could be a Group folder (e.g. Sungmoo Heo/Curso 1) OR a Course with nested Module/Topic subfolders!
             sub_children = _natural_subdirs(sub)
             has_child_manifests = any((sc / "_curso_meta.json").is_file() for sc in sub_children)
             if has_child_manifests:
                 for sc in sub_children:
                     _add_course(sc, group_title=strip_numeric_prefix(sub.name))
             elif _has_any_videos(sub):
-                # Check if grandchildren have subdirectories with videos -> sub is a Group folder!
-                grandchild_dirs_with_videos = any(
-                    _natural_subdirs(sc) and _has_any_videos(sc) for sc in sub_children
+                looks_like_modules = any(
+                    _MODULE_LIKE_FOLDER_RE.match(strip_numeric_prefix(sc.name)) for sc in sub_children
+                )
+                grandchild_dirs_with_videos = (
+                    not looks_like_modules
+                    and any(_natural_subdirs(sc) and _has_any_videos(sc) for sc in sub_children)
                 )
                 if grandchild_dirs_with_videos:
                     for sc in sub_children:

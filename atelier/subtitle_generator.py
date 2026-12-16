@@ -207,7 +207,7 @@ def _generate_with_faster_whisper(
     lang: str = "",
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
-) -> str:
+) -> tuple[str, Path]:
     import numpy as np
     from faster_whisper import WhisperModel
     from imageio_ffmpeg import get_ffmpeg_exe
@@ -237,6 +237,7 @@ def _generate_with_faster_whisper(
     chunk_secs = 300
     total_chunks = max(1, int(duration // chunk_secs) + 1)
 
+    detected_lang = ""
     for chunk_no, offset in enumerate(range(0, int(duration) + 1, chunk_secs), 1):
         if cancel_check and cancel_check():
             raise InterruptedError("Processamento cancelado pelo administrador.")
@@ -269,7 +270,11 @@ def _generate_with_faster_whisper(
         )
         audio = np.frombuffer(result.stdout, dtype="<f4")
         if audio.size:
-            segments, _info = whisper_model.transcribe(audio, vad_filter=True, language=whisper_lang)
+            segments, info = whisper_model.transcribe(audio, vad_filter=True, language=whisper_lang)
+            if not detected_lang and info is not None:
+                cand_lang = str(getattr(info, "language", "") or "").strip().lower().split("-")[0]
+                if cand_lang:
+                    detected_lang = cand_lang
             for seg in segments:
                 txt = seg.text.strip()
                 if not txt:
@@ -281,11 +286,15 @@ def _generate_with_faster_whisper(
         if progress_cb:
             progress_cb(min(95.0, (chunk_no / total_chunks) * 90.0))
 
+    final_output_srt = output_srt
+    if (not clean_lang or clean_lang.lower() == "auto") and detected_lang:
+        final_output_srt = build_output_srt_path(video_path, lang=detected_lang)
+
     srt_content = ("\n\n".join(blocks) + "\n") if blocks else "1\n00:00:00,000 --> 00:00:02,000\n[Sem fala detectada]\n"
-    os.makedirs(win_long_path(output_srt.parent), exist_ok=True)
-    with open(win_long_path(output_srt), "w", encoding="utf-8") as fh:
+    os.makedirs(win_long_path(final_output_srt.parent), exist_ok=True)
+    with open(win_long_path(final_output_srt), "w", encoding="utf-8") as fh:
         fh.write(srt_content)
-    return srt_content
+    return srt_content, final_output_srt
 
 
 def generate_subtitle_for_video(
@@ -331,7 +340,7 @@ def generate_subtitle_for_video(
     if cancel_check and cancel_check():
         raise InterruptedError("Cancelado antes do fallback.")
 
-    content = _generate_with_faster_whisper(
+    content, final_srt_path = _generate_with_faster_whisper(
         vp,
         output_srt,
         model_name=model or "tiny",
@@ -345,7 +354,7 @@ def generate_subtitle_for_video(
     if autosubs_err:
         detail += f" — AutoSubs indisponível: {autosubs_err[:180]}"
     return {
-        "srt_path": str(output_srt),
+        "srt_path": str(final_srt_path),
         "engine_used": "faster-whisper",
         "fallback_used": True,
         "content": content,

@@ -20,10 +20,13 @@ import {
   ArrowUp,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Edit3,
   ExternalLink,
   FileText,
   Film,
+  Folder,
   FolderPlus,
   FolderUp,
   GripVertical,
@@ -56,15 +59,23 @@ import { LessonEditorModal } from './LessonEditorModal';
 interface SortableLessonRowProps {
   lesson: LessonDetail;
   moduleTopics: string[];
+  allModules: ModuleItem[];
+  selectable?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (lessonId: number) => void;
   onEdit: (lesson: LessonDetail) => void;
   onDelete: (lesson: LessonDetail) => void;
   onWhisper: (lesson: LessonDetail) => void;
-  onChangeTopic: (lessonId: number, topic: string) => void;
+  onChangeTopic: (lessonId: number, topic: string, targetModuleId?: number) => void;
 }
 
 function SortableLessonRow({
   lesson,
   moduleTopics,
+  allModules,
+  selectable = false,
+  selected = false,
+  onToggleSelect,
   onEdit,
   onDelete,
   onWhisper,
@@ -84,13 +95,28 @@ function SortableLessonRow({
     (j) => j.status === 'na fila' || j.status === 'executando',
   );
 
+  const destinationValue = `${lesson.module_id}::${lesson.topic || ''}`;
+
   return (
     <div
       ref={setNodeRef}
       style={style}
-      className="group flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 transition hover:border-[var(--accent)]/60"
+      className={`group flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition ${
+        selected
+          ? 'border-[var(--accent)] bg-[var(--accent-soft)]/30'
+          : 'border-[var(--line)] bg-[var(--bg)] hover:border-[var(--accent)]/60'
+      }`}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
+        {selectable && (
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={() => onToggleSelect?.(lesson.id)}
+            className="h-4 w-4 shrink-0 accent-[var(--accent)]"
+            title="Selecionar aula para mover em lote"
+          />
+        )}
         <button
           type="button"
           {...attributes}
@@ -119,17 +145,42 @@ function SortableLessonRow({
 
           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
             <select
-              value={lesson.topic || ''}
-              onChange={(e) => onChangeTopic(lesson.id, e.target.value)}
-              title="Mover aula para módulo interno"
-              className="max-w-[175px] truncate rounded-md border border-[var(--line)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink)] outline-none hover:border-[var(--accent)]"
+              value={destinationValue}
+              onChange={(e) => {
+                const raw = e.target.value;
+                const sep = raw.indexOf('::');
+                if (sep === -1) return;
+                const modId = Number(raw.slice(0, sep));
+                const nextTopic = raw.slice(sep + 2);
+                onChangeTopic(lesson.id, nextTopic, modId);
+              }}
+              title="Mover aula para módulo externo ou interno (atualiza a pasta no Explorer)"
+              className="max-w-[230px] truncate rounded-md border border-[var(--line)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink)] outline-none hover:border-[var(--accent)]"
             >
-              <option value="">Sem módulo interno</option>
-              {moduleTopics.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
+              <optgroup label="Neste módulo externo">
+                <option value={`${lesson.module_id}::`}>Sem módulo interno (raiz do módulo)</option>
+                {moduleTopics.map((t, idx) => (
+                  <option key={`${lesson.module_id}::${t}`} value={`${lesson.module_id}::${t}`}>
+                    {String(idx + 1).padStart(2, '0')} - {t}
+                  </option>
+                ))}
+              </optgroup>
+              {allModules.filter((m) => m.id !== lesson.module_id).length > 0 && (
+                <optgroup label="Mover para outro módulo externo">
+                  {allModules
+                    .filter((m) => m.id !== lesson.module_id)
+                    .map((m) => (
+                      <React.Fragment key={m.id}>
+                        <option value={`${m.id}::`}>→ {m.title} (raiz)</option>
+                        {(m.topics || []).map((t) => (
+                          <option key={`${m.id}::${t}`} value={`${m.id}::${t}`}>
+                            → {m.title} / {t}
+                          </option>
+                        ))}
+                      </React.Fragment>
+                    ))}
+                </optgroup>
+              )}
             </select>
             <span
               className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-medium ${
@@ -224,6 +275,7 @@ function SortableLessonRow({
 
 interface SortableModuleCardProps {
   module: ModuleItem;
+  allModules: ModuleItem[];
   moduleIndex: number;
   totalModules: number;
   lessons: LessonDetail[];
@@ -235,15 +287,16 @@ interface SortableModuleCardProps {
   onUpdateModule: (moduleId: number, formData: FormData) => Promise<void>;
   onDeleteModule: (module: ModuleItem) => void;
   onReorderLessons: (moduleId: number, orderedIds: number[]) => Promise<void>;
-  onAddInnerTopic: (moduleId: number, title: string) => Promise<void>;
+  onAddInnerTopics: (moduleId: number, titles: string[]) => Promise<void>;
   onRenameInnerTopic: (moduleId: number, oldTopic: string, newTopic: string) => Promise<void>;
   onDeleteInnerTopic: (moduleId: number, title: string) => Promise<void>;
   onReorderInnerTopics: (moduleId: number, topics: string[]) => Promise<void>;
-  onChangeLessonTopic: (lessonId: number, topic: string) => Promise<void>;
+  onChangeLessonTopic: (lessonId: number, topic: string, targetModuleId?: number) => Promise<void>;
 }
 
 function SortableModuleCard({
   module,
+  allModules,
   moduleIndex,
   totalModules,
   lessons,
@@ -255,7 +308,7 @@ function SortableModuleCard({
   onUpdateModule,
   onDeleteModule,
   onReorderLessons,
-  onAddInnerTopic,
+  onAddInnerTopics,
   onRenameInnerTopic,
   onDeleteInnerTopic,
   onReorderInnerTopics,
@@ -265,6 +318,7 @@ function SortableModuleCard({
     id: `module-${module.id}`,
   });
 
+  const [collapsed, setCollapsed] = useState(false);
   const [editMode, setEditMode] = useState<'geral' | 'copiloto' | null>(null);
   const [previewCopilot, setPreviewCopilot] = useState(false);
   const [modCoverGenOpen, setModCoverGenOpen] = useState(false);
@@ -276,9 +330,15 @@ function SortableModuleCard({
   const [copilotVideoFiles, setCopilotVideoFiles] = useState<File[]>([]);
   const [removeCover, setRemoveCover] = useState(false);
   const [removeCopilotVideo, setRemoveCopilotVideo] = useState(false);
+
   const [newTopicTitle, setNewTopicTitle] = useState('');
+  const [batchTopicMode, setBatchTopicMode] = useState(false);
+  const [batchTopicsText, setBatchTopicsText] = useState('');
   const [renamingTopic, setRenamingTopic] = useState<string | null>(null);
   const [renameTopicValue, setRenameTopicValue] = useState('');
+  const [collapsedTopics, setCollapsedTopics] = useState<Record<string, boolean>>({});
+  const [selectedLessonIds, setSelectedLessonIds] = useState<number[]>([]);
+  const [bulkMoveDest, setBulkMoveDest] = useState('');
 
   const moduleTopics = Array.from(
     new Set([
@@ -286,6 +346,28 @@ function SortableModuleCard({
       ...lessons.map((l) => (l.topic || '').trim()).filter(Boolean),
     ]),
   );
+
+  const toggleLessonSelect = (lid: number) => {
+    setSelectedLessonIds((prev) =>
+      prev.includes(lid) ? prev.filter((id) => id !== lid) : [...prev, lid],
+    );
+  };
+
+  const applyBulkMove = async () => {
+    if (!selectedLessonIds.length) return;
+    const raw = bulkMoveDest;
+    const sep = raw.indexOf('::');
+    const targetModId = sep !== -1 ? Number(raw.slice(0, sep)) : module.id;
+    const targetTopic = sep !== -1 ? raw.slice(sep + 2) : raw;
+    for (const lid of selectedLessonIds) {
+      await onChangeLessonTopic(lid, targetTopic, targetModId);
+    }
+    setSelectedLessonIds([]);
+  };
+
+  const explorerFolderLabel = module.source_folder
+    ? module.source_folder.split(/[\\/]/).filter(Boolean).pop() || ''
+    : `${String(moduleIndex + 1).padStart(2, '0')} - ${module.title}`;
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
@@ -352,10 +434,27 @@ function SortableModuleCard({
           >
             <GripVertical className="h-4 w-4" />
           </button>
+          <button
+            type="button"
+            onClick={() => setCollapsed((c) => !c)}
+            className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
+            title={collapsed ? 'Expandir módulo' : 'Recolher módulo'}
+          >
+            {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+          </button>
           <h3 className="truncate text-sm font-bold text-[var(--ink)]">
-            {totalModules > 1 ? `Sessão ${moduleIndex + 1}: ` : ''}
+            {totalModules > 1 ? `Módulo ${moduleIndex + 1}: ` : ''}
             {module.title}
           </h3>
+          {explorerFolderLabel && (
+            <span
+              className="hidden items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 font-mono text-[10px] text-[var(--muted)] sm:inline-flex"
+              title={`Pasta física no Windows Explorer: ${module.source_folder || explorerFolderLabel}`}
+            >
+              <Folder className="h-3 w-3 text-amber-500" />
+              {explorerFolderLabel}
+            </span>
+          )}
           <span className="rounded-full bg-[var(--surface-muted)] px-2 py-0.5 text-[11px] font-semibold text-[var(--muted)]">
             {lessons.length} {lessons.length === 1 ? 'aula' : 'aulas'}
           </span>
@@ -624,46 +723,156 @@ function SortableModuleCard({
       />
 
       {/* Inner Module Builder Bar */}
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          const clean = newTopicTitle.trim();
-          if (!clean) return;
-          await onAddInnerTopic(module.id, clean);
-          setNewTopicTitle('');
-        }}
-        className="flex flex-wrap items-center gap-2 border-b border-[var(--line)] bg-[var(--bg)]/50 px-4 py-2.5"
-      >
-        <span className="inline-flex items-center gap-1 text-[11px] font-bold tracking-wide text-[var(--muted)] uppercase">
-          <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
-          Módulos Internos:
-        </span>
-        <input
-          type="text"
-          value={newTopicTitle}
-          onChange={(e) => setNewTopicTitle(e.target.value)}
-          placeholder="Criar módulo interno (ex: Introdução, Entendendo o MCP...)"
-          className="min-w-[200px] flex-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
-        />
-        <button
-          type="submit"
-          className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
-        >
-          <FolderPlus className="h-3.5 w-3.5" />
-          Criar módulo interno
-        </button>
-      </form>
+      {!collapsed && (
+        <div className="border-b border-[var(--line)] bg-[var(--bg)]/50 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-[var(--muted)] uppercase">
+              <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
+              Módulos Internos / Subpastas ({moduleTopics.length})
+            </span>
+            <button
+              type="button"
+              onClick={() => setBatchTopicMode((v) => !v)}
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                batchTopicMode
+                  ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                  : 'border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)]'
+              }`}
+            >
+              {batchTopicMode ? 'Modo 1 pasta por vez' : '+ Criar várias pastas de uma vez'}
+            </button>
+          </div>
 
+          {!batchTopicMode ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const clean = newTopicTitle.trim();
+                if (!clean) return;
+                await onAddInnerTopics(module.id, [clean]);
+                setNewTopicTitle('');
+              }}
+              className="mt-2 flex flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                value={newTopicTitle}
+                onChange={(e) => setNewTopicTitle(e.target.value)}
+                placeholder="Nome do módulo interno (ex: Comece por aqui, ou Fase 1 / Subpasta)..."
+                className="min-w-[220px] flex-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                Criar Pasta Interna
+              </button>
+            </form>
+          ) : (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const list = batchTopicsText
+                  .split(/\r?\n/)
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                if (!list.length) return;
+                await onAddInnerTopics(module.id, list);
+                setBatchTopicsText('');
+                setBatchTopicMode(false);
+              }}
+              className="mt-2 space-y-2"
+            >
+              <textarea
+                rows={4}
+                value={batchTopicsText}
+                onChange={(e) => setBatchTopicsText(e.target.value)}
+                placeholder={'Um módulo interno por linha (sem limite de pastas). Use "/" para subpasta:\nComece por aqui\nFundamentos\nEstratégia / Tráfego Pago\nProjeto Prático'}
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] p-2.5 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[var(--muted)]">
+                  Cada linha cria uma pasta numerada automaticamente no Windows Explorer.
+                </span>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  Criar Pastas em Lote
+                </button>
+              </div>
+            </form>
+          )}
+
+          {selectedLessonIds.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2 text-xs">
+              <span className="font-semibold text-[var(--ink)]">
+                {selectedLessonIds.length} {selectedLessonIds.length === 1 ? 'aula selecionada' : 'aulas selecionadas'}
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={bulkMoveDest}
+                  onChange={(e) => setBulkMoveDest(e.target.value)}
+                  className="rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--ink)]"
+                >
+                  <option value="">Escolher destino...</option>
+                  <option value={`${module.id}::`}>Raiz de {module.title}</option>
+                  {moduleTopics.map((t, idx) => (
+                    <option key={t} value={`${module.id}::${t}`}>
+                      {String(idx + 1).padStart(2, '0')} - {t}
+                    </option>
+                  ))}
+                  {allModules
+                    .filter((m) => m.id !== module.id)
+                    .map((m) => (
+                      <React.Fragment key={m.id}>
+                        <option value={`${m.id}::`}>→ {m.title} (raiz)</option>
+                        {(m.topics || []).map((t) => (
+                          <option key={`${m.id}::${t}`} value={`${m.id}::${t}`}>
+                            → {m.title} / {t}
+                          </option>
+                        ))}
+                      </React.Fragment>
+                    ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!bulkMoveDest}
+                  onClick={() => void applyBulkMove()}
+                  className="rounded-lg bg-[var(--accent)] px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-40"
+                >
+                  Mover selecionadas
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedLessonIds([])}
+                  className="rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--muted)]"
+                >
+                  Limpar
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!collapsed && (
       <div className="space-y-3 p-3">
         {moduleTopics.length > 0 ? (
           <>
             {moduleTopics.map((topicName, tIdx) => {
               const topicLessons = lessons.filter((l) => (l.topic || '').trim() === topicName);
               const isRenaming = renamingTopic === topicName;
+              const topicCollapsed = Boolean(collapsedTopics[topicName]);
+              const isSub = topicName.includes('/');
               return (
                 <div
                   key={topicName}
-                  className="rounded-xl border border-[var(--line)] bg-[var(--surface-muted)]/30 p-2.5"
+                  className={`rounded-xl border border-[var(--line)] bg-[var(--surface-muted)]/30 p-2.5 ${
+                    isSub ? 'ml-4 border-l-2 border-l-[var(--accent)]/50' : ''
+                  }`}
                 >
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">
                     {isRenaming ? (
@@ -702,8 +911,26 @@ function SortableModuleCard({
                         </button>
                       </form>
                     ) : (
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold tracking-wide text-[var(--ink)] uppercase">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedTopics((prev) => ({ ...prev, [topicName]: !prev[topicName] }))
+                          }
+                          className="rounded p-0.5 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)]"
+                          title={topicCollapsed ? 'Expandir pasta' : 'Recolher pasta'}
+                        >
+                          {topicCollapsed ? (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                        <span className="rounded bg-[var(--bg)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--muted)]">
+                          {String(tIdx + 1).padStart(2, '0')}
+                        </span>
+                        <span className="text-xs font-bold tracking-wide text-[var(--ink)]">
                           {topicName}
                         </span>
                         <span className="rounded-full bg-[var(--surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--muted)]">
@@ -712,7 +939,18 @@ function SortableModuleCard({
                       </div>
                     )}
 
-                    <div className="flex items-center gap-1">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBatchTopicMode(false);
+                          setNewTopicTitle(`${topicName} / `);
+                        }}
+                        className="rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        title="Criar subpasta dentro deste módulo interno"
+                      >
+                        + Subpasta
+                      </button>
                       <button
                         type="button"
                         disabled={tIdx === 0}
@@ -722,7 +960,7 @@ function SortableModuleCard({
                           void onReorderInnerTopics(module.id, next);
                         }}
                         className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] disabled:opacity-30"
-                        title="Mover seção para cima"
+                        title="Mover pasta para cima"
                       >
                         <ArrowUp className="h-3.5 w-3.5" />
                       </button>
@@ -735,7 +973,7 @@ function SortableModuleCard({
                           void onReorderInnerTopics(module.id, next);
                         }}
                         className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)] disabled:opacity-30"
-                        title="Mover seção para baixo"
+                        title="Mover pasta para baixo"
                       >
                         <ArrowDown className="h-3.5 w-3.5" />
                       </button>
@@ -746,7 +984,7 @@ function SortableModuleCard({
                           setRenameTopicValue(topicName);
                         }}
                         className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--ink)]"
-                        title="Renomear módulo interno"
+                        title="Renomear módulo interno (renomeia a pasta no Windows)"
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
@@ -754,65 +992,70 @@ function SortableModuleCard({
                         type="button"
                         onClick={() => void onDeleteInnerTopic(module.id, topicName)}
                         className="rounded p-1 text-[var(--muted)] hover:bg-[var(--surface)] hover:text-[var(--danger)]"
-                        title="Remover módulo interno (as aulas continuam no curso)"
+                        title="Remover módulo interno (aulas voltam para a raiz do módulo)"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => onAddLesson(module.id, topicName)}
-                        className="ml-1 inline-flex items-center gap-1 rounded-lg bg-[var(--surface)] px-2 py-1 text-[11px] font-semibold text-[var(--accent)] border border-[var(--line)] hover:border-[var(--accent)]"
+                        className="ml-1 inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-[11px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
                       >
                         <Plus className="h-3 w-3" /> Aula aqui
                       </button>
                     </div>
                   </div>
 
-                  {topicLessons.length === 0 ? (
-                    <p className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)]/50 px-3 py-2 text-center text-[11px] text-[var(--muted)]">
-                      Módulo interno vazio — clique em "+ Aula aqui" ou mova uma aula existente usando o seletor ao lado do título.
-                    </p>
-                  ) : (
-                    <DndContext
-                      sensors={sensors}
-                      collisionDetection={closestCenter}
-                      onDragEnd={(e) => {
-                        const { active, over } = e;
-                        if (!over || active.id === over.id) return;
-                        const oldIdx = topicLessons.findIndex((l) => `lesson-${l.id}` === active.id);
-                        const newIdx = topicLessons.findIndex((l) => `lesson-${l.id}` === over.id);
-                        if (oldIdx === -1 || newIdx === -1) return;
-                        const reorderedSub = arrayMove(topicLessons, oldIdx, newIdx);
-                        const subIter = reorderedSub[Symbol.iterator]();
-                        const fullOrdered = lessons.map((l) =>
-                          (l.topic || '').trim() === topicName ? subIter.next().value! : l,
-                        );
-                        void onReorderLessons(
-                          module.id,
-                          fullOrdered.map((l) => l.id),
-                        );
-                      }}
-                    >
-                      <SortableContext
-                        items={topicLessons.map((l) => `lesson-${l.id}`)}
-                        strategy={verticalListSortingStrategy}
+                  {!topicCollapsed &&
+                    (topicLessons.length === 0 ? (
+                      <p className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)]/50 px-3 py-2 text-center text-[11px] text-[var(--muted)]">
+                        Pasta vazia no Explorer — clique em &ldquo;+ Aula aqui&rdquo; ou mova aulas usando o seletor / checkboxes.
+                      </p>
+                    ) : (
+                      <DndContext
+                        sensors={sensors}
+                        collisionDetection={closestCenter}
+                        onDragEnd={(e) => {
+                          const { active, over } = e;
+                          if (!over || active.id === over.id) return;
+                          const oldIdx = topicLessons.findIndex((l) => `lesson-${l.id}` === active.id);
+                          const newIdx = topicLessons.findIndex((l) => `lesson-${l.id}` === over.id);
+                          if (oldIdx === -1 || newIdx === -1) return;
+                          const reorderedSub = arrayMove(topicLessons, oldIdx, newIdx);
+                          const subIter = reorderedSub[Symbol.iterator]();
+                          const fullOrdered = lessons.map((l) =>
+                            (l.topic || '').trim() === topicName ? subIter.next().value! : l,
+                          );
+                          void onReorderLessons(
+                            module.id,
+                            fullOrdered.map((l) => l.id),
+                          );
+                        }}
                       >
-                        <div className="space-y-1.5">
-                          {topicLessons.map((lesson) => (
-                            <SortableLessonRow
-                              key={lesson.id}
-                              lesson={lesson}
-                              moduleTopics={moduleTopics}
-                              onEdit={onEditLesson}
-                              onDelete={onDeleteLesson}
-                              onWhisper={onWhisperLesson}
-                              onChangeTopic={(lid, t) => void onChangeLessonTopic(lid, t)}
-                            />
-                          ))}
-                        </div>
-                      </SortableContext>
-                    </DndContext>
-                  )}
+                        <SortableContext
+                          items={topicLessons.map((l) => `lesson-${l.id}`)}
+                          strategy={verticalListSortingStrategy}
+                        >
+                          <div className="space-y-1.5">
+                            {topicLessons.map((lesson) => (
+                              <SortableLessonRow
+                                key={lesson.id}
+                                lesson={lesson}
+                                moduleTopics={moduleTopics}
+                                allModules={allModules}
+                                selectable
+                                selected={selectedLessonIds.includes(lesson.id)}
+                                onToggleSelect={toggleLessonSelect}
+                                onEdit={onEditLesson}
+                                onDelete={onDeleteLesson}
+                                onWhisper={onWhisperLesson}
+                                onChangeTopic={(lid, t, mId) => void onChangeLessonTopic(lid, t, mId)}
+                              />
+                            ))}
+                          </div>
+                        </SortableContext>
+                      </DndContext>
+                    ))}
                 </div>
               );
             })}
@@ -821,7 +1064,7 @@ function SortableModuleCard({
               <div className="rounded-xl border border-dashed border-[var(--line)] p-2.5">
                 <div className="mb-2 flex items-center justify-between px-1">
                   <span className="text-[11px] font-bold tracking-wide text-[var(--muted)] uppercase">
-                    Aulas sem módulo interno (use o seletor na aula para organizar)
+                    Aulas na raiz do módulo (use os checkboxes ou o seletor para mover para uma pasta interna)
                   </span>
                 </div>
                 <div className="space-y-1.5">
@@ -832,10 +1075,14 @@ function SortableModuleCard({
                         key={lesson.id}
                         lesson={lesson}
                         moduleTopics={moduleTopics}
+                        allModules={allModules}
+                        selectable
+                        selected={selectedLessonIds.includes(lesson.id)}
+                        onToggleSelect={toggleLessonSelect}
                         onEdit={onEditLesson}
                         onDelete={onDeleteLesson}
                         onWhisper={onWhisperLesson}
-                        onChangeTopic={(lid, t) => void onChangeLessonTopic(lid, t)}
+                        onChangeTopic={(lid, t, mId) => void onChangeLessonTopic(lid, t, mId)}
                       />
                     ))}
                 </div>
@@ -844,7 +1091,7 @@ function SortableModuleCard({
           </>
         ) : lessons.length === 0 ? (
           <p className="py-4 text-center text-xs text-[var(--muted)]">
-            Sessão vazia. Crie um Módulo Interno acima (ex: Introdução) ou clique em "+ Nova aula".
+            Módulo vazio. Crie uma ou várias pastas internas acima (ex: Comece por aqui) ou clique em &ldquo;+ Nova aula&rdquo;.
           </p>
         ) : (
           <DndContext
@@ -856,21 +1103,28 @@ function SortableModuleCard({
               items={lessons.map((l) => `lesson-${l.id}`)}
               strategy={verticalListSortingStrategy}
             >
-              {lessons.map((lesson) => (
-                <SortableLessonRow
-                  key={lesson.id}
-                  lesson={lesson}
-                  moduleTopics={moduleTopics}
-                  onEdit={onEditLesson}
-                  onDelete={onDeleteLesson}
-                  onWhisper={onWhisperLesson}
-                  onChangeTopic={(lid, t) => void onChangeLessonTopic(lid, t)}
-                />
-              ))}
+              <div className="space-y-1.5">
+                {lessons.map((lesson) => (
+                  <SortableLessonRow
+                    key={lesson.id}
+                    lesson={lesson}
+                    moduleTopics={moduleTopics}
+                    allModules={allModules}
+                    selectable
+                    selected={selectedLessonIds.includes(lesson.id)}
+                    onToggleSelect={toggleLessonSelect}
+                    onEdit={onEditLesson}
+                    onDelete={onDeleteLesson}
+                    onWhisper={onWhisperLesson}
+                    onChangeTopic={(lid, t, mId) => void onChangeLessonTopic(lid, t, mId)}
+                  />
+                ))}
+              </div>
             </SortableContext>
           </DndContext>
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -1052,13 +1306,36 @@ export function CourseWorkspace({
     }
   };
 
-  const handleAddInnerTopic = async (moduleId: number, topicTitle: string) => {
+  const handleQuickCreateIndexedModule = async () => {
+    if (!detail) return;
+    const nextTitle = `Módulo ${detail.modules.length + 1}`;
+    try {
+      await apiFetch('/api/admin/modules', {
+        method: 'POST',
+        body: JSON.stringify({ course_id: courseId, title: nextTitle }),
+      });
+      notify(`"${nextTitle}" criado no curso e no Explorer!`, 'success');
+      await loadCourse();
+      onCatalogChanged();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao criar módulo.', 'error');
+    }
+  };
+
+  const handleAddInnerTopics = async (moduleId: number, titles: string[]) => {
+    const clean = titles.map((t) => t.trim()).filter(Boolean);
+    if (!clean.length) return;
     try {
       await apiFetch(`/api/admin/modules/${moduleId}/topics`, {
         method: 'POST',
-        body: JSON.stringify({ action: 'add', title: topicTitle }),
+        body: JSON.stringify({ action: 'add', titles: clean }),
       });
-      notify(`Módulo interno "${topicTitle}" criado!`, 'success');
+      notify(
+        clean.length === 1
+          ? `Módulo interno "${clean[0]}" criado no Explorer!`
+          : `${clean.length} módulos internos criados no Explorer!`,
+        'success',
+      );
       await loadCourse();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Erro ao criar módulo interno.', 'error');
@@ -1104,12 +1381,20 @@ export function CourseWorkspace({
     }
   };
 
-  const handleChangeLessonTopic = async (lessonId: number, nextTopic: string) => {
+  const handleChangeLessonTopic = async (
+    lessonId: number,
+    nextTopic: string,
+    targetModuleId?: number,
+  ) => {
     try {
       await apiFetch(`/api/admin/lessons/${lessonId}/topic`, {
         method: 'PATCH',
-        body: JSON.stringify({ topic: nextTopic }),
+        body: JSON.stringify({
+          topic: nextTopic,
+          ...(targetModuleId ? { module_id: targetModuleId } : {}),
+        }),
       });
+      notify('Aula movida e sincronizada no Explorer!', 'success');
       await loadCourse();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Erro ao mover aula.', 'error');
@@ -1152,7 +1437,7 @@ export function CourseWorkspace({
                 </p>
               )}
               <div className="mt-2 flex flex-wrap gap-2 text-xs text-[var(--muted)]">
-                <span>{detail.modules.length} módulos</span>
+                <span>{detail.modules.length} módulos externos</span>
                 <span>•</span>
                 <span>{detail.lessons.length} aulas</span>
                 {totalDuration > 0 && (
@@ -1162,6 +1447,14 @@ export function CourseWorkspace({
                   </>
                 )}
               </div>
+              {detail.course.source_folder && (
+                <div className="mt-2 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 font-mono text-[11px] text-[var(--muted)]">
+                  <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  <span className="truncate" title={detail.course.source_folder}>
+                    Explorer: {detail.course.source_folder}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1286,7 +1579,7 @@ export function CourseWorkspace({
           type="text"
           value={newModuleTitle}
           onChange={(e) => setNewModuleTitle(e.target.value)}
-          placeholder="Nova Sessão / Módulo externo (ex: Sessão 2 — Fundamentos)..."
+          placeholder={`Novo Módulo Externo (ex: Módulo ${detail.modules.length + 1})...`}
           className="min-w-[220px] flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
         />
         <button
@@ -1294,7 +1587,16 @@ export function CourseWorkspace({
           className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ink)] px-4 py-2 text-xs font-semibold text-[var(--surface)] hover:opacity-90"
         >
           <Plus className="h-4 w-4" />
-          Adicionar Módulo / Sessão
+          Criar Módulo Externo
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleQuickCreateIndexedModule()}
+          className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+          title="Criar rapidamente uma nova pasta externa numerada no Explorer"
+        >
+          <Plus className="h-3.5 w-3.5 text-[var(--accent)]" />
+          Módulo {detail.modules.length + 1}
         </button>
         <button
           type="button"
@@ -1322,6 +1624,7 @@ export function CourseWorkspace({
               <SortableModuleCard
                 key={module.id}
                 module={module}
+                allModules={detail.modules}
                 moduleIndex={moduleIndex}
                 totalModules={detail.modules.length}
                 lessons={detail.lessons.filter((l) => l.module_id === module.id)}
@@ -1347,7 +1650,7 @@ export function CourseWorkspace({
                   setConfirmTarget({ kind: 'module', id: mod.id, title: mod.title })
                 }
                 onReorderLessons={handleReorderLessons}
-                onAddInnerTopic={handleAddInnerTopic}
+                onAddInnerTopics={handleAddInnerTopics}
                 onRenameInnerTopic={handleRenameInnerTopic}
                 onDeleteInnerTopic={handleDeleteInnerTopic}
                 onReorderInnerTopics={handleReorderInnerTopics}

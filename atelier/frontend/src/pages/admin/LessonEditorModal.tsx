@@ -426,14 +426,14 @@ export function LessonEditorModal({
                 <div className="space-y-1.5 sm:col-span-2">
                   <label className="block space-y-1">
                     <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                      Módulo Interno (Seção na barra lateral do player)
+                      Módulo Interno / Pasta no Explorer (use &ldquo;/&rdquo; para subpastas)
                     </span>
                     <input
                       type="text"
                       list="lesson-topics-list"
                       value={topic}
                       onChange={(e) => setTopic(e.target.value)}
-                      placeholder="Ex: Introdução, Entendendo o MCP, Servidor e login... (opcional)"
+                      placeholder="Ex: Comece por aqui, Entendendo o MCP, Fase 1 / Subpasta... (opcional)"
                       className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
                     />
                   </label>
@@ -447,7 +447,7 @@ export function LessonEditorModal({
                     return (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-[11px] text-[var(--muted)]">Usar existente:</span>
-                        {suggestedTopics.map((t) => (
+                        {suggestedTopics.map((t, idx) => (
                           <button
                             key={t}
                             type="button"
@@ -458,7 +458,7 @@ export function LessonEditorModal({
                                 : 'border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--accent)]'
                             }`}
                           >
-                            {t}
+                            {String(idx + 1).padStart(2, '0')} - {t}
                           </button>
                         ))}
                       </div>

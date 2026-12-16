@@ -1967,6 +1967,42 @@ class SubtitleStudioFlow(unittest.TestCase):
         self.assertEqual([b["timing"] for b in parsed_argos], [b["timing"] for b in blocks])
         self.assertTrue(parsed_argos[1]["text"].startswith("[ARGOS]"))
 
+        # 4) Auto-detection PT-BR -> EN regression: must NEVER turn 'auto' into 'en' and copy PT text unchanged!
+        pt_srt = (
+            "1\n00:00:00,000 --> 00:00:02,000\nOlá, bem-vindo à nossa aula sobre agentes!\n\n"
+            "2\n00:00:02,500 --> 00:00:05,000\nHoje vamos configurar a automação com segurança.\n"
+        )
+        self.assertEqual(st.detect_text_language(pt_srt), "pt")
+
+        # Missing pt->en package must raise explicit error instead of emitting fake PT-BR .en.srt
+        with patch.dict(sys.modules, {"argostranslate": fake_argos, "argostranslate.package": fake_pkg_mod, "argostranslate.translate": fake_tr_mod}):
+            with self.assertRaises(ValueError):
+                st.translate_srt_content(pt_srt, source_lang="auto", target_lang="en", provider="argos_offline")
+
+        # Available pt->en Argos translation translates properly even with source_lang='auto'
+        fake_pt_to_en = SimpleNamespace(
+            code="pt",
+            name="Portuguese",
+            get_translation=lambda to: (SimpleNamespace(translate=lambda t: "Hello, welcome to our lesson!") if to.code == "en" else None),
+        )
+        fake_tr_pt_en = SimpleNamespace(get_installed_languages=lambda: [fake_pt_to_en, fake_en])
+        fake_argos2 = SimpleNamespace(package=fake_pkg_mod, translate=fake_tr_pt_en)
+        with patch.dict(sys.modules, {"argostranslate": fake_argos2, "argostranslate.package": fake_pkg_mod, "argostranslate.translate": fake_tr_pt_en}):
+            out_pt_en, _ = st.translate_srt_content(pt_srt, source_lang="auto", target_lang="en", provider="argos_offline")
+        self.assertIn("Hello, welcome", out_pt_en)
+
+        # Untranslated echo guard: if provider echoes PT-BR unchanged when target='en', fail loudly
+        class EchoGT:
+            def __init__(self, source="auto", target="en"):
+                pass
+
+            def translate(self, txt: str) -> str:
+                return txt
+
+        with patch("deep_translator.GoogleTranslator", EchoGT):
+            with self.assertRaises(RuntimeError):
+                st.translate_srt_content(pt_srt, source_lang="auto", target_lang="en", provider="google_free")
+
     def test_subtitle_studio_endpoints_generation_fallback_and_queue(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -2334,4 +2370,193 @@ class McpEqualizationFlow(unittest.TestCase):
 
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class ExplorerHierarchyFlow(unittest.TestCase):
+    def _make_sample_video_bytes(self, root: Path) -> bytes:
+        frame = Image.new("RGB", (64, 36), "navy")
+        sample = root / "_sample_explorer.mp4"
+        with av.open(str(sample), "w") as output:
+            stream = output.add_stream("mpeg4", rate=24)
+            stream.width, stream.height, stream.pix_fmt = 64, 36, "yuv420p"
+            output.mux(stream.encode(av.VideoFrame.from_image(frame)))
+            output.mux(stream.encode(None))
+        return sample.read_bytes()
+
+    def test_unlimited_outer_inner_folders_physical_sync_and_restore(self):
+        helper = FilesystemTruthFlow()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir()
+            acervo = root / "MeuAcervo"
+            _app, client, headers = helper._boot_client(data)
+            self.assertEqual(
+                client.patch("/api/admin/backup/settings", json={"acervo_root": str(acervo)}, headers=headers).status_code,
+                200,
+            )
+
+            fid = client.post(
+                "/api/admin/formations",
+                json={"title": "Especialização em Marketing para SaaS", "category": "especializacao"},
+                headers=headers,
+            ).get_json()["id"]
+            tid = client.post(
+                "/api/admin/trails",
+                json={"formation_id": fid, "title": "Geral"},
+                headers=headers,
+            ).get_json()["id"]
+            cid = client.post(
+                "/api/admin/courses",
+                json={"title": "Comece por aqui", "trail_id": tid},
+                headers=headers,
+            ).get_json()["id"]
+
+            # Create 3 outer modules ("Módulo 1", "Módulo 2", "Módulo 3")
+            mod_ids = []
+            for idx in range(1, 4):
+                r = client.post(
+                    "/api/admin/modules",
+                    json={"course_id": cid, "title": f"Módulo {idx}"},
+                    headers=headers,
+                )
+                self.assertEqual(r.status_code, 201)
+                mod_ids.append(r.get_json()["id"])
+
+            detail1 = client.get(f"/api/admin/courses/{cid}", headers=headers).get_json()
+            c_dir = Path(detail1["course"]["source_folder"])
+            self.assertTrue((c_dir / "01 - Módulo 1").is_dir())
+            self.assertTrue((c_dir / "02 - Módulo 2").is_dir())
+            self.assertTrue((c_dir / "03 - Módulo 3").is_dir())
+
+            # Create 5 internal modules in batch (including nested subfolder!) inside Módulo 1 -> NO 2-folder limit!
+            batch_topics = [
+                "Boas Vindas",
+                "Fundamentos SaaS",
+                "Estratégia / Tráfego Pago",
+                "Conversão",
+                "Escala Global",
+            ]
+            t_res = client.post(
+                f"/api/admin/modules/{mod_ids[0]}/topics",
+                json={"action": "add", "titles": batch_topics},
+                headers=headers,
+            )
+            self.assertEqual(t_res.status_code, 201)
+            self.assertEqual(len(t_res.get_json()["topics"]), 5)
+
+            m1_dir = c_dir / "01 - Módulo 1"
+            self.assertTrue((m1_dir / "01 - Boas Vindas").is_dir())
+            self.assertTrue((m1_dir / "02 - Fundamentos SaaS").is_dir())
+            self.assertTrue((m1_dir / "03 - Estratégia" / "01 - Tráfego Pago").is_dir())
+            self.assertTrue((m1_dir / "04 - Conversão").is_dir())
+            self.assertTrue((m1_dir / "05 - Escala Global").is_dir())
+
+            # Upload lesson inside "Boas Vindas" with .srt & .pdf, then move across inner modules and across outer modules!
+            vid_bytes = self._make_sample_video_bytes(root)
+            l_res = client.post(
+                f"/api/admin/courses/{cid}/lessons",
+                data={
+                    "title": "Aula Inicial",
+                    "module_id": str(mod_ids[0]),
+                    "topic": "Boas Vindas",
+                    "video": (io.BytesIO(vid_bytes), "inicial.mp4"),
+                    "assets": (io.BytesIO(b"PDF-OK"), "Guia.pdf"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(l_res.status_code, 201)
+            lid = l_res.get_json()["id"]
+            self.assertTrue((m1_dir / "01 - Boas Vindas" / "01 - Aula Inicial.mp4").is_file())
+            self.assertTrue(
+                any(p.name.endswith("Guia.pdf") for p in (m1_dir / "01 - Boas Vindas").iterdir())
+            )
+
+            # Move lesson into nested subfolder "Estratégia / Tráfego Pago"
+            mv1 = client.patch(
+                f"/api/admin/lessons/{lid}/topic",
+                json={"topic": "Estratégia / Tráfego Pago"},
+                headers=headers,
+            )
+            self.assertEqual(mv1.status_code, 200)
+            self.assertFalse((m1_dir / "01 - Boas Vindas" / "01 - Aula Inicial.mp4").exists())
+            self.assertTrue((m1_dir / "03 - Estratégia" / "01 - Tráfego Pago" / "01 - Aula Inicial.mp4").is_file())
+            self.assertTrue(
+                any(p.name.endswith("Guia.pdf") for p in (m1_dir / "03 - Estratégia" / "01 - Tráfego Pago").iterdir())
+            )
+
+            # Reorder inner topics -> Explorer folders rename cleanly!
+            reord_t = [
+                "Escala Global",
+                "Boas Vindas",
+                "Estratégia / Tráfego Pago",
+                "Fundamentos SaaS",
+                "Conversão",
+            ]
+            self.assertEqual(
+                client.post(
+                    f"/api/admin/modules/{mod_ids[0]}/topics",
+                    json={"action": "reorder", "topics": reord_t},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertTrue((m1_dir / "01 - Escala Global").is_dir())
+            self.assertTrue((m1_dir / "02 - Boas Vindas").is_dir())
+            self.assertTrue((m1_dir / "03 - Estratégia" / "01 - Tráfego Pago" / "01 - Aula Inicial.mp4").is_file())
+
+            # Rename inner topic physically
+            self.assertEqual(
+                client.post(
+                    f"/api/admin/modules/{mod_ids[0]}/rename-topic",
+                    json={"old_topic": "Boas Vindas", "new_topic": "Start Aqui"},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertTrue((m1_dir / "02 - Start Aqui").is_dir())
+            self.assertFalse((m1_dir / "02 - Boas Vindas").exists())
+
+            # Move lesson across outer modules (to Módulo 2 / Onboarding)!
+            mv2 = client.patch(
+                f"/api/admin/lessons/{lid}/topic",
+                json={"module_id": mod_ids[1], "topic": "Onboarding"},
+                headers=headers,
+            )
+            self.assertEqual(mv2.status_code, 200)
+            self.assertTrue((c_dir / "02 - Módulo 2" / "01 - Onboarding" / "01 - Aula Inicial.mp4").is_file())
+
+            # Reorder outer modules -> Módulo 2 first
+            self.assertEqual(
+                client.post(
+                    "/api/admin/modules/reorder",
+                    json={"ordered_ids": [mod_ids[1], mod_ids[0], mod_ids[2]]},
+                    headers=headers,
+                ).status_code,
+                200,
+            )
+            self.assertTrue((c_dir / "01 - Módulo 2" / "01 - Onboarding" / "01 - Aula Inicial.mp4").is_file())
+            self.assertTrue((c_dir / "02 - Módulo 1").is_dir())
+            self.assertTrue((c_dir / "03 - Módulo 3").is_dir())
+
+            # Copy entire Acervo and restore on fresh empty DB -> exact outer & inner structure preserved!
+            backup_copy = root / "AcervoBackup"
+            shutil.copytree(acervo, backup_copy)
+            data2 = root / "data2"
+            data2.mkdir()
+            _app2, client2, headers2 = helper._boot_client(data2)
+            rst = client2.post(
+                "/api/admin/courses/import-folder",
+                json={"folder": str(backup_copy), "scope": "auto"},
+                headers=headers2,
+            )
+            self.assertEqual(rst.status_code, 201)
+            cat2 = client2.get("/api/admin/catalog", headers=headers2).get_json()
+            c2_id = next(c["id"] for c in cat2["courses"] if c["title"] == "Comece por aqui")
+            c2_det = client2.get(f"/api/admin/courses/{c2_id}", headers=headers2).get_json()
+            self.assertGreaterEqual(len(c2_det["lessons"]), 1)
+            restored_l = next(l for l in c2_det["lessons"] if l["title"] == "Aula Inicial")
+            self.assertEqual(restored_l["topic"], "Onboarding")
+            self.assertIn("Módulo 2", restored_l["module_title"])
+
 

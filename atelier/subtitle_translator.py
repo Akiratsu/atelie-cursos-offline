@@ -87,13 +87,97 @@ def render_srt_blocks(blocks: list[dict]) -> str:
 def _normalize_lang_code(code: str, for_google: bool = False) -> str:
     c = str(code or "").strip().lower().replace("_", "-")
     if not c or c == "auto":
-        return "auto" if for_google else "en"
+        return "auto"
     base = c.split("-")[0]
     if for_google and c in {"zh", "zh-cn", "zh-hans"}:
         return "zh-CN"
     if for_google and c in {"zh-tw", "zh-hant"}:
         return "zh-TW"
     return base
+
+
+_LANG_STOPWORDS: dict[str, set[str]] = {
+    "pt": {
+        "não", "nao", "você", "voce", "vocês", "voces", "para", "com", "uma", "como", "mais",
+        "isso", "está", "esta", "estão", "estao", "tudo", "aqui", "então", "entao", "porque",
+        "também", "tambem", "fazer", "pode", "vamos", "nosso", "nossa", "aula", "sobre",
+        "muito", "agora", "já", "são", "sao", "ser", "tem", "meu", "sua", "seu", "pelo",
+        "pela", "dos", "das", "aos", "nas", "nos", "essa", "esse", "isto", "olá", "ola",
+        "bem", "vindo", "hoje", "entender", "voce", "entendendo", "quando", "entre",
+    },
+    "en": {
+        "the", "and", "you", "that", "this", "with", "for", "are", "not", "have", "from",
+        "they", "will", "would", "can", "what", "when", "here", "our", "lesson", "going",
+        "just", "like", "your", "into", "about", "there", "their", "which", "hello", "welcome",
+        "today", "make", "how", "should", "need", "want", "because", "then",
+    },
+    "es": {
+        "para", "pero", "está", "están", "estan", "muy", "aquí", "ahora", "porque", "también",
+        "tambien", "hacer", "puede", "vamos", "nuestro", "nuestra", "clase", "sobre", "los",
+        "las", "del", "con", "una", "como", "más", "mas", "esto", "hola", "bienvenido",
+        "hoy", "ustedes", "nosotros", "qué", "que", "ese", "esa",
+    },
+    "fr": {
+        "les", "des", "une", "est", "vous", "nous", "pour", "avec", "dans", "sur", "mais",
+        "pas", "c'est", "très", "bonjour", "bienvenue", "cours", "alors", "donc", "qui",
+    },
+    "de": {
+        "der", "die", "das", "und", "ist", "nicht", "wir", "sie", "mit", "für", "auf",
+        "eine", "ein", "auch", "wie", "hallo", "willkommen", "heute", "lernen", "kann",
+    },
+    "it": {
+        "che", "non", "per", "con", "una", "sono", "questa", "questo", "come", "più",
+        "anche", "ciao", "benvenuto", "lezione", "della", "degli", "abbiamo", "fare",
+    },
+}
+
+
+def detect_text_language(texts_or_raw: str | list[str]) -> str:
+    """Lightweight offline language detector for subtitle cues ('pt', 'en', 'es', 'fr', 'de', 'it', 'ja', 'ko', 'zh', 'ru')."""
+    if isinstance(texts_or_raw, str):
+        sample = " ".join(b["text"] for b in parse_srt_blocks(texts_or_raw)[:40]) or texts_or_raw[:4000]
+    else:
+        sample = " ".join(texts_or_raw[:40])[:4000]
+    sample = sample.strip()
+    if not sample:
+        return ""
+
+    if re.search(r"[\u3040-\u30ff]", sample):
+        return "ja"
+    if re.search(r"[\uac00-\ud7af]", sample):
+        return "ko"
+    if re.search(r"[\u0400-\u04ff]", sample):
+        return "ru"
+    if re.search(r"[\u4e00-\u9fff]", sample):
+        return "zh"
+
+    low = sample.lower()
+    scores: dict[str, int] = {k: 0 for k in _LANG_STOPWORDS}
+
+    # Strong script/diacritic signals
+    scores["pt"] += 3 * len(re.findall(r"[ãõç]", low))
+    scores["pt"] += len(re.findall(r"[êâô]", low))
+    scores["es"] += 4 * len(re.findall(r"[ñ¿¡]", low))
+    scores["de"] += 4 * len(re.findall(r"[ßäöü]", low))
+    scores["fr"] += 2 * len(re.findall(r"[àâçèéêëîïôùûüÿœæ]", low))
+
+    tokens = re.findall(r"[a-zà-öø-ÿ']+", low)
+    for tok in tokens:
+        clean = tok.strip("'")
+        if len(clean) < 2:
+            continue
+        for lang, sw in _LANG_STOPWORDS.items():
+            if clean in sw:
+                scores[lang] += 2
+
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    best_lang, best_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0
+    if best_score < 2:
+        return ""
+    if best_score == second_score:
+        return ""
+    return best_lang
 
 
 def _infer_lang_from_filename(file_path: Path, video_stem: str) -> str:
@@ -458,8 +542,28 @@ def _translate_batch_google_free(
         ) from exc
 
     src = _normalize_lang_code(source_lang, for_google=True)
+    if not src or src == "auto":
+        detected = detect_text_language(texts)
+        if detected:
+            src = _normalize_lang_code(detected, for_google=True)
     tgt = _normalize_lang_code(target_lang, for_google=True)
     translator = GoogleTranslator(source=src or "auto", target=tgt)
+
+    def _call_gt(payload_text: str) -> str:
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            if cancel_check and cancel_check():
+                raise InterruptedError("Tradução cancelada pelo administrador.")
+            try:
+                out = translator.translate(payload_text)
+                if out is not None:
+                    return str(out)
+                return ""
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(1.5 * (attempt + 1))
+        raise RuntimeError(f"Google Tradutor falhou ou atingiu limite de requisições: {last_exc}")
 
     results = [""] * len(texts)
     # Chunk up to ~2800 chars or 20 cues per request with safe rate-limit delay
@@ -482,10 +586,15 @@ def _translate_batch_google_free(
         joined = f"\n{_DELIM_MARKER}\n".join(chunk_texts)
         translated_parts: list[str] | None = None
         try:
-            raw_joined = translator.translate(joined) or ""
-            parts = [p.strip() for p in re.split(r"\[\[\[ATELIE_SPLIT_9821\]\]\]", raw_joined)]
+            raw_joined = _call_gt(joined)
+            parts = [
+                p.strip()
+                for p in re.split(r"\[\s*\[\s*\[\s*ATELIE[_\s]*SPLIT[_\s]*9821\s*\]\s*\]\s*\]", raw_joined, flags=re.IGNORECASE)
+            ]
             if len(parts) == len(chunk_texts):
                 translated_parts = parts
+        except InterruptedError:
+            raise
         except Exception:
             translated_parts = None
 
@@ -493,10 +602,8 @@ def _translate_batch_google_free(
             # Fallback to single-cue translation for this small batch
             translated_parts = []
             for single in chunk_texts:
-                if cancel_check and cancel_check():
-                    raise InterruptedError("Tradução cancelada pelo administrador.")
-                translated_parts.append(str(translator.translate(single) or single))
-                time.sleep(0.25)
+                translated_parts.append(_call_gt(single) or single)
+                time.sleep(0.35)
 
         for pos, orig_idx in enumerate(batch_indices):
             results[orig_idx] = translated_parts[pos] or texts[orig_idx]
@@ -504,7 +611,7 @@ def _translate_batch_google_free(
         if progress_cb:
             progress_cb(min(95.0, (idx / total) * 90.0))
         if idx < len(texts):
-            time.sleep(0.35)
+            time.sleep(0.4)
 
     return results
 
@@ -587,8 +694,18 @@ def _translate_batch_argos_offline(
     _pkg_mod, tr_mod = _ensure_argos_loaded()
     src = _normalize_lang_code(source_lang)
     tgt = _normalize_lang_code(target_lang)
-    if src == "auto":
-        src = "en"
+    detected_txt = detect_text_language(texts)
+    if not src or src == "auto":
+        src = detected_txt
+    elif src == tgt and detected_txt and detected_txt != tgt:
+        src = detected_txt
+
+    if not src or src == "auto":
+        raise ValueError(
+            "Não foi possível detectar o idioma de origem da legenda automaticamente para usar o Argos Offline. Selecione o idioma de Origem manualmente (ex: PT)."
+        )
+    if not tgt or tgt == "auto":
+        raise ValueError("Selecione um idioma de destino válido para traduzir.")
     if src == tgt:
         return list(texts)
 
@@ -597,12 +714,12 @@ def _translate_batch_argos_offline(
     to_lang = next((l for l in installed_langs if l.code == tgt), None)
     if not from_lang or not to_lang:
         raise ValueError(
-            f"Pacote offline Argos '{src} -> {tgt}' não está instalado. Instale-o no Gerenciador de Pacotes Argos."
+            f"Pacote offline Argos '{src} -> {tgt}' não está instalado. Instale-o no Gerenciador de Pacotes Argos ou use Google (Gratuito)."
         )
     translation = from_lang.get_translation(to_lang)
     if not translation:
         raise ValueError(
-            f"Não há rota de tradução offline instalada de '{src}' para '{tgt}' no Argos Translate."
+            f"Não há rota de tradução offline instalada de '{src}' para '{tgt}' no Argos Translate. Instale o pacote '{src} -> {tgt}'."
         )
 
     out: list[str] = []
@@ -632,18 +749,34 @@ def translate_srt_content(
         raise ValueError("Nenhuma legenda com timestamps válidos (.srt/.vtt) encontrada para traduzir.")
 
     cue_texts = [b["text"] for b in blocks]
+    eff_source = _normalize_lang_code(source_lang)
+    detected_src = detect_text_language(cue_texts)
+    if (not eff_source or eff_source == "auto") and detected_src:
+        eff_source = detected_src
+
     if provider == "google_official":
-        translated = _translate_batch_google_official(cue_texts, source_lang, target_lang, google_api_key)
+        translated = _translate_batch_google_official(cue_texts, eff_source, target_lang, google_api_key)
     elif provider == "google_free":
         translated = _translate_batch_google_free(
-            cue_texts, source_lang, target_lang, cancel_check=cancel_check, progress_cb=progress_cb
+            cue_texts, eff_source, target_lang, cancel_check=cancel_check, progress_cb=progress_cb
         )
     elif provider == "argos_offline":
         translated = _translate_batch_argos_offline(
-            cue_texts, source_lang, target_lang, cancel_check=cancel_check, progress_cb=progress_cb
+            cue_texts, eff_source, target_lang, cancel_check=cancel_check, progress_cb=progress_cb
         )
     else:
         raise ValueError(f"Provedor de tradução inválido: {provider}")
+
+    tgt_base = _normalize_lang_code(target_lang)
+    if detected_src and tgt_base and detected_src != tgt_base:
+        substantial = [(cue_texts[i], translated[i]) for i in range(len(cue_texts)) if len(cue_texts[i].strip()) >= 12]
+        if len(substantial) >= 2:
+            unchanged = sum(1 for a, b in substantial if a.strip() == (b or "").strip())
+            detected_out = detect_text_language(translated)
+            if unchanged / len(substantial) >= 0.85 and detected_out == detected_src:
+                raise RuntimeError(
+                    f"A tradução para '{tgt_base.upper()}' manteve o texto original em '{detected_src.upper()}' sem traduzir (motor: {provider})."
+                )
 
     out_blocks = [
         {"index": b["index"], "timing": b["timing"], "text": translated[i]}
@@ -678,10 +811,16 @@ def translate_lesson_srt(
         chosen_src_path = Path(os.path.abspath(strip_win_long_prefix(source_file)))
     elif vp and os.path.isfile(win_long_path(vp)):
         tracks = detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir)
-        # Prefer .srt/.vtt not already in target_lang
-        preferred = [t for t in tracks if t["ext"] in {".srt", ".vtt"} and t["lang"] != clean_target.lower()]
+        clean_src_req = _normalize_lang_code(source_lang)
+        timed = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
+        preferred = []
+        if clean_src_req and clean_src_req != "auto":
+            preferred = [t for t in timed if t["lang"] == clean_src_req]
         if not preferred:
-            preferred = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
+            # Prefer a track whose language differs from target_lang (prioritize known non-target language over unknown '')
+            non_target = [t for t in timed if t["lang"] != clean_target.lower()]
+            non_target.sort(key=lambda t: (0 if t["lang"] else 1, t["name"].casefold()))
+            preferred = non_target or timed
         if preferred:
             chosen_src_path = Path(preferred[0]["path"])
 
@@ -698,9 +837,14 @@ def translate_lesson_srt(
     if not raw_content.strip():
         raise ValueError("Esta aula não possui legenda/transcrição de origem para traduzir.")
 
+    if not source_lang or source_lang == "auto":
+        detected = detect_text_language(raw_content)
+        if detected:
+            source_lang = detected
+
     translated_srt, cues_count = translate_srt_content(
         raw_content,
-        source_lang=source_lang or "en",
+        source_lang=source_lang or "auto",
         target_lang=clean_target,
         provider=provider,
         google_api_key=google_api_key,

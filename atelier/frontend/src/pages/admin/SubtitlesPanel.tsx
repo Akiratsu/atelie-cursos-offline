@@ -181,21 +181,22 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     void loadCourseTree(selectedCourseId);
   }, [selectedCourseId, loadCourseTree]);
 
-  // Poll queue automatically while jobs are pending/running; refresh tree when a job completes
+  // Poll queue automatically while jobs are pending/running; refresh tree when any job completes/errors
   useEffect(() => {
     const active = Boolean(queue && queue.total_pending > 0 && !queue.paused);
     if (!active) return;
     const prevDone = queue?.done_count || 0;
+    const prevErr = queue?.error_count || 0;
     const timer = window.setInterval(() => {
       void loadQueue().then((next) => {
-        if (next && next.done_count > prevDone) {
+        if (next && (next.done_count > prevDone || next.error_count > prevErr)) {
           if (selectedCourseId) void loadCourseTree(selectedCourseId);
           onCatalogChanged();
         }
       });
     }, 1500);
     return () => window.clearInterval(timer);
-  }, [queue?.total_pending, queue?.paused, queue?.done_count, loadQueue, loadCourseTree, selectedCourseId, onCatalogChanged]);
+  }, [queue?.total_pending, queue?.paused, queue?.done_count, queue?.error_count, loadQueue, loadCourseTree, selectedCourseId, onCatalogChanged]);
 
   const handleSaveSettings = async (clearKey = false) => {
     setSavingSettings(true);
@@ -534,7 +535,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
           )}
 
           {queue.jobs.length > 0 && (
-            <details className="text-xs">
+            <details open={queue.error_count > 0} className="text-xs">
               <summary className="cursor-pointer font-semibold text-[var(--muted)] hover:text-[var(--ink)]">
                 Logs da fila ({queue.jobs.length} recentes)
               </summary>
@@ -972,7 +973,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                     kind: 'generate',
                     course_id: selectedCourseId,
                     model,
-                    source_lang: sourceLang,
+                    source_lang: settings.autosubs_lang || 'auto',
                     skip_existing: skipExisting,
                   },
                   'o curso selecionado',
@@ -1151,7 +1152,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                                   kind: 'generate',
                                   lesson_id: lesson.id,
                                   model,
-                                  source_lang: sourceLang,
+                                  source_lang: settings.autosubs_lang || 'auto',
                                   skip_existing: false,
                                 },
                                 lesson.title,

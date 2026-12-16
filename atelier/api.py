@@ -56,14 +56,19 @@ from fs_sync import (
     consolidate_formation_assets,
     ensure_course_folder,
     ensure_formation_folder,
+    ensure_module_folder,
+    ensure_topic_folder,
     flush_course_manifest_sync,
     get_acervo_root,
     infer_course_source_folder,
     is_under_dir,
     materialize_lesson_media_to_explorer,
+    move_lesson_physically,
     norm_path_key,
     purge_orphaned_media_dir,
     quarantine_acervo_item,
+    rename_inner_topic_physically,
+    rename_module_folder_physically,
     reorder_courses_physically,
     reorder_formations_physically,
     reorder_inner_topics_physically,
@@ -497,6 +502,7 @@ def _course_detail_payload(course_id):
             "display_mode": course_row["display_mode"] or "auto",
             "level": course_row["level"] or "",
             "badge": course_row["badge"] or "",
+            "source_folder": (course_row["source_folder"] if "source_folder" in course_row.keys() else "") or "",
             "has_cover": bool(course_row["cover"]),
             "has_horizontal_cover": bool(course_row["horizontal_cover"]),
             "cover_url": f"/arquivo/capa/{course_row['id']}"
@@ -513,6 +519,7 @@ def _course_detail_payload(course_id):
                 "title": m["title"],
                 "description": m["description"] or "",
                 "position": m["position"],
+                "source_folder": (m["source_folder"] if "source_folder" in m.keys() else "") or "",
                 "copilot": m["copilot"] or "",
                 "copilot_subtitle": m["copilot_subtitle"] or "",
                 "has_copilot_video": bool(m["copilot_video"]),
@@ -2106,8 +2113,11 @@ def api_create_module():
                 (description, copilot, copilot_subtitle, cover, copilot_video, uuid4().hex, module_id),
             )
             consolidate_course_assets(connection, course_id, DATA, MEDIA)
+            ensure_module_folder(connection, module_id, DATA, MEDIA, force_dir=True)
             write_course_manifest(connection, course_id, media_dir=MEDIA)
         return jsonify(ok=True, id=module_id), 201
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     except sqlite3.IntegrityError:
@@ -2139,8 +2149,12 @@ def api_update_module(module_id):
             connection.execute("UPDATE lessons SET section=? WHERE module_id=?", (title, module_id))
             cleanup_orphaned_media(connection, [row["cover"], row["copilot_video"]])
             consolidate_course_assets(connection, row["course"], DATA, MEDIA)
+            if title != row["title"]:
+                rename_module_folder_physically(connection, module_id, row["title"], title, DATA, MEDIA)
             write_course_manifest(connection, row["course"], media_dir=MEDIA)
         return jsonify(ok=True)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     except sqlite3.IntegrityError:
@@ -2154,7 +2168,7 @@ def api_reorder_modules():
     ordered_ids = [int(mid) for mid in (data.get("ordered_ids") or []) if str(mid).isdigit()]
     try:
         with db() as connection:
-            reorder_modules_physically(connection, ordered_ids, MEDIA)
+            reorder_modules_physically(connection, ordered_ids, MEDIA, data_dir=DATA)
         return jsonify(ok=True)
     except FileInUseError as exc:
         return jsonify(error=exc.message, locked_path=exc.file_path), 423
@@ -2165,31 +2179,20 @@ def api_reorder_modules():
 @api_bp.post("/admin/modules/<int:module_id>/rename-topic")
 @api_root_only
 def api_rename_module_topic(module_id):
-    row = get("modules", module_id)
+    get("modules", module_id)
     data = _payload()
     old_topic = _field(data, "old_topic")
     new_topic = _field(data, "new_topic")
-    topics = _parse_topics_json(row["topics_json"] if "topics_json" in row.keys() else "[]")
-    updated_topics = []
-    seen = set()
-    for item in topics:
-        val = new_topic if item == old_topic else item
-        if val and val not in seen:
-            seen.add(val)
-            updated_topics.append(val)
-    if new_topic and new_topic not in seen:
-        updated_topics.append(new_topic)
-    with db() as connection:
-        connection.execute(
-            "UPDATE lessons SET topic=? WHERE module_id=? AND topic=?",
-            (new_topic, module_id, old_topic),
-        )
-        connection.execute(
-            "UPDATE modules SET topics_json=? WHERE id=?",
-            (json.dumps(updated_topics, ensure_ascii=False), module_id),
-        )
-        write_course_manifest(connection, row["course"], media_dir=MEDIA)
-    return jsonify(ok=True, topics=updated_topics)
+    try:
+        with db() as connection:
+            updated_topics = rename_inner_topic_physically(
+                connection, module_id, old_topic, new_topic, DATA, MEDIA
+            )
+        return jsonify(ok=True, topics=updated_topics)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
+    except (FileExistsError, OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 409
 
 
 @api_bp.post("/admin/modules/<int:module_id>/topics")
@@ -2204,52 +2207,69 @@ def api_manage_module_topics(module_id):
         for r in db().execute("SELECT DISTINCT topic FROM lessons WHERE module_id=? AND topic<>''", (module_id,)).fetchall()
     ]
     merged = _merge_module_topics(json.dumps(topics, ensure_ascii=False), lesson_topics)
-    with db() as connection:
-        if action == "add":
-            title = _field(data, "title")
-            if not title:
-                return jsonify(error="Informe o nome do módulo interno."), 400
-            if title not in merged:
-                merged.append(title)
-            connection.execute(
-                "UPDATE modules SET topics_json=? WHERE id=?",
-                (json.dumps(merged, ensure_ascii=False), module_id),
-            )
-            write_course_manifest(connection, row["course"], media_dir=MEDIA)
-            return jsonify(ok=True, topics=merged), 201
-        if action == "delete":
-            title = _field(data, "title")
-            merged = [t for t in merged if t != title]
-            connection.execute(
-                "UPDATE lessons SET topic='' WHERE module_id=? AND topic=?",
-                (module_id, title),
-            )
-            connection.execute(
-                "UPDATE modules SET topics_json=? WHERE id=?",
-                (json.dumps(merged, ensure_ascii=False), module_id),
-            )
-            write_course_manifest(connection, row["course"], media_dir=MEDIA)
-            return jsonify(ok=True, topics=merged)
-        if action == "reorder":
-            raw_list = data.get("topics") or []
-            ordered = []
-            seen = set()
-            for item in raw_list:
-                clean = str(item or "").strip()
-                if clean and clean not in seen:
-                    seen.add(clean)
-                    ordered.append(clean)
-            for item in merged:
-                if item not in seen:
-                    seen.add(item)
-                    ordered.append(item)
-            try:
-                reorder_inner_topics_physically(connection, module_id, ordered, MEDIA)
-            except FileInUseError as exc:
-                return jsonify(error=exc.message, locked_path=exc.file_path), 423
-            except (FileExistsError, OSError, ValueError) as exc:
-                return jsonify(error=str(exc)), 409
-            return jsonify(ok=True, topics=ordered)
+    try:
+        with db() as connection:
+            if action == "add":
+                raw_titles = data.get("titles")
+                candidates: list[str] = []
+                if isinstance(raw_titles, list):
+                    candidates.extend(str(t or "").strip() for t in raw_titles)
+                elif isinstance(raw_titles, str) and raw_titles.strip():
+                    candidates.extend(line.strip() for line in re.split(r"[\r\n;]+", raw_titles))
+                single_title = _field(data, "title")
+                if single_title:
+                    candidates.append(single_title)
+                clean_candidates = [c for c in dict.fromkeys(c for c in candidates if c)]
+                if not clean_candidates:
+                    return jsonify(error="Informe o nome do módulo interno."), 400
+                for item in clean_candidates:
+                    if item not in merged:
+                        merged.append(item)
+                connection.execute(
+                    "UPDATE modules SET topics_json=? WHERE id=?",
+                    (json.dumps(merged, ensure_ascii=False), module_id),
+                )
+                for item in clean_candidates:
+                    ensure_topic_folder(connection, module_id, item, DATA, MEDIA)
+                write_course_manifest(connection, row["course"], media_dir=MEDIA)
+                return jsonify(ok=True, topics=merged), 201
+            if action == "delete":
+                title = _field(data, "title")
+                merged = [t for t in merged if t != title and not t.startswith(f"{title}/")]
+                affected_ids = [
+                    r["id"]
+                    for r in connection.execute(
+                        "SELECT id FROM lessons WHERE module_id=? AND (topic=? OR topic LIKE ?)",
+                        (module_id, title, f"{title}/%"),
+                    ).fetchall()
+                ]
+                connection.execute(
+                    "UPDATE modules SET topics_json=? WHERE id=?",
+                    (json.dumps(merged, ensure_ascii=False), module_id),
+                )
+                for lid in affected_ids:
+                    move_lesson_physically(connection, lid, module_id, "", DATA, MEDIA)
+                write_course_manifest(connection, row["course"], media_dir=MEDIA)
+                return jsonify(ok=True, topics=merged)
+            if action == "reorder":
+                raw_list = data.get("topics") or []
+                ordered = []
+                seen = set()
+                for item in raw_list:
+                    clean = str(item or "").strip()
+                    if clean and clean not in seen:
+                        seen.add(clean)
+                        ordered.append(clean)
+                for item in merged:
+                    if item not in seen:
+                        seen.add(item)
+                        ordered.append(item)
+                reorder_inner_topics_physically(connection, module_id, ordered, MEDIA, data_dir=DATA)
+                return jsonify(ok=True, topics=ordered)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
+    except (FileExistsError, OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 409
     return jsonify(error="Ação inválida."), 400
 
 
@@ -2259,11 +2279,15 @@ def api_update_lesson_topic(lesson_id):
     row = get("lessons", lesson_id)
     data = _payload()
     topic = _field(data, "topic")
-    with db() as connection:
-        connection.execute("UPDATE lessons SET topic=? WHERE id=?", (topic, lesson_id))
-        _ensure_module_topic(connection, row["module_id"], topic)
-        write_course_manifest(connection, row["course"], media_dir=MEDIA)
-    return jsonify(ok=True)
+    target_module_id = _int_or_none(data.get("module_id") or data.get("module")) or row["module_id"]
+    try:
+        with db() as connection:
+            move_lesson_physically(connection, lesson_id, target_module_id, topic, DATA, MEDIA)
+        return jsonify(ok=True)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
+    except (FileExistsError, OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 409
 
 
 @api_bp.delete("/admin/modules/<int:module_id>")
@@ -2571,7 +2595,10 @@ def api_update_lesson(lesson_id):
             _ensure_module_topic(connection, module_id, topic)
             if new_video != row["video"]:
                 cleanup_orphaned_media(connection, [row["video"]])
-            materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
+            if int(module_id) != int(row["module_id"]) or topic.strip() != ((row["topic"] if "topic" in row.keys() else "") or "").strip():
+                move_lesson_physically(connection, lesson_id, module_id, topic, DATA, MEDIA)
+            else:
+                materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
 
             lesson_row_cur = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
             course_row_cur = connection.execute("SELECT * FROM courses WHERE id=?", (row["course"],)).fetchone()
