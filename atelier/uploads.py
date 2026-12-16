@@ -1,3 +1,4 @@
+import os
 import re
 from contextlib import contextmanager
 from pathlib import Path
@@ -73,6 +74,70 @@ def strip_numeric_prefix(name: str) -> str:
     return raw
 
 
+def clean_title_from_filename(filename: str) -> str:
+    """Derive a clean lesson title from a video filename without extension or numeric prefix."""
+    stem = Path(str(filename or "").strip()).stem
+    cleaned = strip_numeric_prefix(stem) or stem
+    return cleaned[:300]
+
+
+def win_long_path(path: Path | str) -> str:
+    """Return a Windows extended-length path (\\\\?\\...) when running on Windows."""
+    raw = str(path)
+    if not raw or os.name != "nt":
+        return raw
+    if raw.startswith("\\\\?\\"):
+        return raw
+    abs_path = os.path.abspath(raw)
+    if abs_path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_path[2:]
+    return "\\\\?\\" + abs_path
+
+
+def strip_win_long_prefix(path: str) -> str:
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
+
+
+def fs_is_file(path: Path | str | None) -> bool:
+    if not path:
+        return False
+    try:
+        return os.path.isfile(win_long_path(path))
+    except OSError:
+        return False
+
+
+def fs_is_dir(path: Path | str | None) -> bool:
+    if not path:
+        return False
+    try:
+        return os.path.isdir(win_long_path(path))
+    except OSError:
+        return False
+
+
+def fs_exists(path: Path | str | None) -> bool:
+    if not path:
+        return False
+    try:
+        return os.path.exists(win_long_path(path))
+    except OSError:
+        return False
+
+
+def fs_stat_size(path: Path | str | None) -> int:
+    if not path:
+        return 0
+    try:
+        return os.stat(win_long_path(path)).st_size
+    except OSError:
+        return 0
+
+
 @contextmanager
 def staged_uploads():
     paths = []
@@ -120,7 +185,7 @@ def read_transcript(stream):
 
 def local_file(value):
     path = Path(value.strip().strip('"')).expanduser()
-    if not path.is_absolute() or str(path).startswith(("\\\\","//")) or not path.is_file():
+    if not path.is_absolute() or str(path).startswith(("\\\\","//")) or not fs_is_file(path):
         raise ValueError("Informe o caminho completo de um arquivo existente neste PC.")
     return path
 
@@ -208,15 +273,27 @@ def _lang_rank(hint: str) -> int:
 
 def _collect_dir_transcripts(directory: Path):
     try:
-        entries = [entry for entry in directory.iterdir()]
+        with os.scandir(win_long_path(directory)) as it:
+            return [Path(strip_win_long_prefix(entry.path)) for entry in it]
     except OSError:
         return []
-    return entries
+
+
+def _walk_files(root_dir: Path) -> list[Path]:
+    out: list[Path] = []
+    try:
+        for dirpath, _dirnames, filenames in os.walk(win_long_path(root_dir)):
+            clean_dir = Path(strip_win_long_prefix(dirpath))
+            for fn in filenames:
+                out.append(clean_dir / fn)
+    except OSError:
+        return []
+    return out
 
 
 def _score_transcript_file(entry: Path, stem_variants, dir_rank: int, extra_lang_hint: str = ""):
     suffix = entry.suffix.lower()
-    if suffix not in TRANSCRIPT_EXTENSIONS or not entry.is_file():
+    if suffix not in TRANSCRIPT_EXTENSIONS or not fs_is_file(entry):
         return None
     file_stem = entry.stem.casefold()
     for base_rank, target_stem in stem_variants:
@@ -266,23 +343,20 @@ def _collect_scored_transcripts(video_path, root=None):
     search_bases = [(1, parent)]
     if root is not None:
         root_path = Path(root)
-        if root_path.is_dir() and root_path.resolve() != parent.resolve():
+        if fs_is_dir(root_path) and os.path.normcase(os.path.abspath(strip_win_long_prefix(str(root_path)))) != os.path.normcase(os.path.abspath(strip_win_long_prefix(str(parent)))):
             search_bases.append((2, root_path))
 
     seen_dirs = set()
     for base_rank, base_dir in search_bases:
         for child in _collect_dir_transcripts(base_dir):
-            if not child.is_dir() or child.name.casefold() not in SUBTITLE_DIR_NAMES:
+            if not fs_is_dir(child) or child.name.casefold() not in SUBTITLE_DIR_NAMES:
                 continue
-            try:
-                resolved_child = child.resolve()
-            except OSError:
-                continue
+            resolved_child = os.path.normcase(os.path.abspath(strip_win_long_prefix(str(child))))
             if resolved_child in seen_dirs:
                 continue
             seen_dirs.add(resolved_child)
-            for item in child.rglob("*"):
-                if not item.is_file():
+            for item in _walk_files(child):
+                if not fs_is_file(item):
                     continue
                 rel_parts = item.relative_to(child).parts[:-1]
                 lang_hint = rel_parts[-1] if rel_parts else ""
@@ -345,7 +419,7 @@ def find_matching_resource_dirs(video_path: Path) -> list[Path]:
     stem_cf = video_path.stem.casefold()
     found = []
     for child in sorted(_collect_dir_transcripts(parent), key=lambda p: natural_sort_key(p.name)):
-        if not child.is_dir():
+        if not fs_is_dir(child):
             continue
         cname = child.name.casefold()
         if cname in SUBTITLE_DIR_NAMES or cname in IGNORED_DIR_NAMES:
@@ -353,10 +427,7 @@ def find_matching_resource_dirs(video_path: Path) -> list[Path]:
         if any(cname == f"{stem_cf}{sfx}" for sfx in LESSON_RESOURCE_FOLDER_SUFFIXES):
             found.append(child)
         elif cname == stem_cf:
-            try:
-                has_videos = any(p.is_file() and p.suffix.lower() in VIDEO for p in child.rglob("*"))
-            except OSError:
-                has_videos = False
+            has_videos = any(p.suffix.lower() in VIDEO for p in _walk_files(child))
             if not has_videos:
                 found.append(child)
     return found
@@ -370,55 +441,43 @@ def find_matching_attachments(video_path, matched_transcript=None):
     all_video_stems = {
         entry.stem.casefold()
         for entry in entries
-        if entry.is_file() and entry.suffix.lower() in VIDEO
+        if fs_is_file(entry) and entry.suffix.lower() in VIDEO
     }
     all_video_stems.add(stem_cf)
 
-    transcript_resolved = None
-    if matched_transcript is not None:
-        try:
-            transcript_resolved = Path(matched_transcript).resolve()
-        except OSError:
-            transcript_resolved = None
+    transcript_key = (
+        os.path.normcase(os.path.abspath(strip_win_long_prefix(str(matched_transcript))))
+        if matched_transcript is not None
+        else ""
+    )
 
     found = []
     seen = set()
     for entry in sorted(entries, key=lambda p: natural_sort_key(p.name)):
-        if not entry.is_file():
+        if not fs_is_file(entry):
             continue
         suffix = entry.suffix.lower()
         if suffix in VIDEO or suffix in {".vtt", ".srt"} or entry.name in META_FILES:
             continue
         if suffix not in ATTACHMENT_EXTENSIONS:
             continue
-        try:
-            entry_resolved = entry.resolve()
-        except OSError:
-            entry_resolved = entry
-        if transcript_resolved is not None and entry_resolved == transcript_resolved:
+        key = os.path.normcase(os.path.abspath(strip_win_long_prefix(str(entry))))
+        if transcript_key and key == transcript_key:
             continue
         if _stem_matches_video(entry.stem.casefold(), stem_cf, all_video_stems):
-            key = str(entry_resolved).casefold()
             if key not in seen:
                 seen.add(key)
                 found.append(entry)
 
     for res_dir in find_matching_resource_dirs(video_path):
-        try:
-            sub_items = sorted(
-                (p for p in res_dir.rglob("*") if p.is_file()),
-                key=lambda p: tuple(natural_sort_key(part) for part in p.relative_to(res_dir).parts),
-            )
-        except OSError:
-            sub_items = []
+        sub_items = sorted(
+            _walk_files(res_dir),
+            key=lambda p: tuple(natural_sort_key(part) for part in p.relative_to(res_dir).parts),
+        )
         for item in sub_items:
             if item.suffix.lower() in VIDEO or item.name in META_FILES:
                 continue
-            try:
-                item_resolved = item.resolve()
-            except OSError:
-                item_resolved = item
-            key = str(item_resolved).casefold()
+            key = os.path.normcase(os.path.abspath(strip_win_long_prefix(str(item))))
             if key not in seen:
                 seen.add(key)
                 found.append(item)
@@ -429,15 +488,15 @@ def find_matching_attachments(video_path, matched_transcript=None):
 def scan(folder):
     cleaned = str(folder or "").strip().strip('"').strip("'")
     root = Path(cleaned).expanduser()
-    if not cleaned or not root.is_absolute() or not root.is_dir():
+    if not cleaned or not root.is_absolute() or not fs_is_dir(root):
         raise ValueError("Informe o caminho absoluto de uma pasta existente.")
 
     def order(path):
         return tuple(natural_sort_key(part) for part in path.relative_to(root).parts)
 
     videos = []
-    for path in root.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in VIDEO:
+    for path in _walk_files(root):
+        if not fs_is_file(path) or path.suffix.lower() not in VIDEO:
             continue
         rel_parts = [part.casefold() for part in path.relative_to(root).parts[:-1]]
         if any(part in IGNORED_DIR_NAMES for part in rel_parts):

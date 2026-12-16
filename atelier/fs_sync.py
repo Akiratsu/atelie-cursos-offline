@@ -26,9 +26,15 @@ from uploads import (
     find_matching_attachments,
     find_matching_resource_dirs,
     find_matching_transcript,
+    fs_exists,
+    fs_is_dir,
+    fs_is_file,
+    fs_stat_size,
     natural_sort_key,
     read_transcript,
     strip_numeric_prefix,
+    strip_win_long_prefix,
+    win_long_path,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,27 +71,6 @@ class FileInUseError(OSError):
             f"({self.file_path}). Feche-o e tente novamente."
         )
         super().__init__(self.message)
-
-
-def win_long_path(path: Path | str) -> str:
-    """Return a Windows extended-length path (\\\\?\\...) when running on Windows."""
-    raw = str(path)
-    if os.name != "nt":
-        return raw
-    if raw.startswith("\\\\?\\"):
-        return raw
-    abs_path = os.path.abspath(raw)
-    if abs_path.startswith("\\\\"):
-        return "\\\\?\\UNC\\" + abs_path[2:]
-    return "\\\\?\\" + abs_path
-
-
-def strip_win_long_prefix(path: str) -> str:
-    if path.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path[8:]
-    if path.startswith("\\\\?\\"):
-        return path[4:]
-    return path
 
 
 def _canon_abs_path(path: Path | str) -> str:
@@ -1052,10 +1037,15 @@ def materialize_lesson_media_to_explorer(
     if not target_dir:
         return 0
 
-    mod_lessons = connection.execute(
-        "SELECT id, position FROM lessons WHERE module_id=? ORDER BY position, id",
-        (lrow["module_id"],),
-    ).fetchall()
+    cur_topic = ((lrow["topic"] if "topic" in lrow.keys() else "") or "").strip()
+    mod_lessons = [
+        r
+        for r in connection.execute(
+            "SELECT id, position, topic FROM lessons WHERE module_id=? ORDER BY position, id",
+            (lrow["module_id"],),
+        ).fetchall()
+        if ((r["topic"] if "topic" in r.keys() else "") or "").strip() == cur_topic
+    ]
     total = max(1, len(mod_lessons))
     idx = next((i for i, r in enumerate(mod_lessons, 1) if r["id"] == lesson_id), 1)
     clean_stem = _sanitize_fs_name(strip_numeric_prefix(lrow["title"]) or lrow["title"], f"Aula {lesson_id}")
@@ -2600,6 +2590,207 @@ def quarantine_acervo_item(
     return moved_main
 
 
+def _calc_path_size_and_files(path: Path) -> tuple[int, int]:
+    """Return (total_bytes, file_count) for a file or folder, long-path safe."""
+    if fs_is_file(path):
+        return fs_stat_size(path), 1
+    total_bytes = 0
+    file_count = 0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(win_long_path(path)):
+            for fn in filenames:
+                fp = Path(strip_win_long_prefix(dirpath)) / fn
+                total_bytes += fs_stat_size(fp)
+                file_count += 1
+    except OSError:
+        pass
+    return total_bytes, file_count
+
+
+def _force_remove_tree_or_file(path: Path) -> None:
+    """Permanently delete a file or folder tree on Windows (Shift+Del, handles >260 chars & readonly)."""
+    import stat
+
+    def _clear_readonly(func, target_path, _exc_info=None):
+        try:
+            os.chmod(target_path, stat.S_IWRITE)
+            func(target_path)
+        except OSError:
+            raise
+
+    lp = win_long_path(path)
+    if fs_is_file(path):
+        try:
+            os.chmod(lp, stat.S_IWRITE)
+        except OSError:
+            pass
+        os.unlink(lp)
+    elif fs_is_dir(path):
+        try:
+            shutil.rmtree(lp, onexc=_clear_readonly)
+        except TypeError:
+            shutil.rmtree(lp, onerror=_clear_readonly)
+
+
+def list_acervo_trash(connection, data_dir: Path, media_dir: Path) -> dict:
+    """List items quarantined in <AcervoRoot>/_Lixeira with counts and disk usage."""
+    acervo_root = get_acervo_root(connection, data_dir, media_dir)
+    trash_root = acervo_root / "_Lixeira"
+    items: list[dict] = []
+    total_bytes = 0
+    total_files = 0
+
+    if not fs_is_dir(trash_root):
+        return {
+            "trash_root": str(trash_root),
+            "exists": False,
+            "items": [],
+            "item_count": 0,
+            "total_files": 0,
+            "total_bytes": 0,
+        }
+
+    def _collect_entry(entry_path: Path, rel_path: str) -> None:
+        nonlocal total_bytes, total_files
+        sz, cnt = _calc_path_size_and_files(entry_path)
+        try:
+            mtime = os.stat(win_long_path(entry_path)).st_mtime
+        except OSError:
+            mtime = 0.0
+        total_bytes += sz
+        total_files += cnt
+        items.append(
+            {
+                "name": entry_path.name,
+                "rel_path": rel_path.replace("\\", "/"),
+                "kind": "folder" if fs_is_dir(entry_path) else "file",
+                "size_bytes": sz,
+                "file_count": cnt,
+                "modified_at": datetime.fromtimestamp(mtime, timezone.utc).isoformat() if mtime else "",
+            }
+        )
+
+    try:
+        with os.scandir(win_long_path(trash_root)) as it:
+            top_entries = sorted(
+                (Path(strip_win_long_prefix(e.path)) for e in it),
+                key=lambda p: natural_sort_key(p.name),
+            )
+    except OSError:
+        top_entries = []
+
+    for entry in top_entries:
+        if entry.name.casefold() == "aulas" and fs_is_dir(entry):
+            try:
+                with os.scandir(win_long_path(entry)) as sub_it:
+                    sub_entries = sorted(
+                        (Path(strip_win_long_prefix(se.path)) for se in sub_it),
+                        key=lambda p: natural_sort_key(p.name),
+                    )
+            except OSError:
+                sub_entries = []
+            for sub_entry in sub_entries:
+                _collect_entry(sub_entry, f"aulas/{sub_entry.name}")
+        else:
+            _collect_entry(entry, entry.name)
+
+    items.sort(key=lambda item: item.get("modified_at") or "", reverse=True)
+    return {
+        "trash_root": str(trash_root),
+        "exists": True,
+        "items": items,
+        "item_count": len(items),
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+    }
+
+
+def delete_acervo_trash_item(
+    connection, data_dir: Path, media_dir: Path, rel_path: str
+) -> dict:
+    """Permanently delete a single item inside <AcervoRoot>/_Lixeira."""
+    acervo_root = get_acervo_root(connection, data_dir, media_dir)
+    trash_root = acervo_root / "_Lixeira"
+    clean_rel = str(rel_path or "").strip().lstrip("/\\")
+    if not clean_rel:
+        raise ValueError("Informe o item da lixeira para excluir.")
+    cand = _resolve_rel_path(trash_root, clean_rel)
+    if cand is None or norm_path_key(cand) == norm_path_key(trash_root) or not is_under_dir(cand, trash_root):
+        raise ValueError("Caminho inválido dentro da lixeira.")
+    if not fs_exists(cand):
+        return {"deleted_items": 0, "freed_bytes": 0}
+    freed_bytes, _ = _calc_path_size_and_files(cand)
+    notify_internal_write(4.0)
+    try:
+        _force_remove_tree_or_file(cand)
+    except PermissionError as exc:
+        raise FileInUseError(cand) from exc
+    aulas_dir = trash_root / "aulas"
+    if fs_is_dir(aulas_dir):
+        try:
+            with os.scandir(win_long_path(aulas_dir)) as it:
+                if next(it, None) is None:
+                    os.rmdir(win_long_path(aulas_dir))
+        except OSError:
+            pass
+    return {"deleted_items": 1, "freed_bytes": freed_bytes}
+
+
+def empty_acervo_trash(connection, data_dir: Path, media_dir: Path) -> dict:
+    """Permanently delete everything inside <AcervoRoot>/_Lixeira (Shift+Del all)."""
+    acervo_root = get_acervo_root(connection, data_dir, media_dir)
+    trash_root = acervo_root / "_Lixeira"
+    if not fs_is_dir(trash_root):
+        return {"deleted_items": 0, "freed_bytes": 0, "errors": []}
+
+    notify_internal_write(5.0)
+    deleted_items = 0
+    freed_bytes = 0
+    errors: list[str] = []
+
+    try:
+        with os.scandir(win_long_path(trash_root)) as it:
+            entries = [Path(strip_win_long_prefix(e.path)) for e in it]
+    except OSError as exc:
+        raise OSError(f"Não foi possível acessar a lixeira: {exc}") from exc
+
+    for entry in entries:
+        if entry.name.casefold() == "aulas" and fs_is_dir(entry):
+            try:
+                with os.scandir(win_long_path(entry)) as sub_it:
+                    sub_entries = [Path(strip_win_long_prefix(se.path)) for se in sub_it]
+            except OSError:
+                sub_entries = []
+            for sub in sub_entries:
+                sz, _ = _calc_path_size_and_files(sub)
+                try:
+                    _force_remove_tree_or_file(sub)
+                    deleted_items += 1
+                    freed_bytes += sz
+                except OSError as exc:
+                    errors.append(f"{sub.name}: {exc}")
+            try:
+                with os.scandir(win_long_path(entry)) as sub_it:
+                    if next(sub_it, None) is None:
+                        os.rmdir(win_long_path(entry))
+            except OSError:
+                pass
+        else:
+            sz, _ = _calc_path_size_and_files(entry)
+            try:
+                _force_remove_tree_or_file(entry)
+                deleted_items += 1
+                freed_bytes += sz
+            except OSError as exc:
+                errors.append(f"{entry.name}: {exc}")
+
+    return {
+        "deleted_items": deleted_items,
+        "freed_bytes": freed_bytes,
+        "errors": errors,
+    }
+
+
 def sync_all_manifests(connection, media_dir: Path, data_dir: Path | None = None) -> dict:
     """Consolidate loose media into Explorer folders, deduplicate legacy rows, pair attachments, and write all manifests."""
     resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir))))
@@ -2738,12 +2929,14 @@ def sync_all_manifests(connection, media_dir: Path, data_dir: Path | None = None
 
 def _natural_subdirs(folder: Path) -> list[Path]:
     try:
-        children = [
-            p for p in folder.iterdir()
-            if p.is_dir()
-            and not p.name.startswith((".", "_"))
-            and p.name.casefold() not in (IGNORED_DIR_NAMES | SUBTITLE_DIR_NAMES)
-        ]
+        with os.scandir(win_long_path(folder)) as it:
+            children = [
+                Path(strip_win_long_prefix(e.path))
+                for e in it
+                if e.is_dir(follow_symlinks=False)
+                and not e.name.startswith((".", "_"))
+                and e.name.casefold() not in (IGNORED_DIR_NAMES | SUBTITLE_DIR_NAMES)
+            ]
     except OSError:
         return []
     children.sort(key=lambda p: natural_sort_key(p.name))
@@ -2752,19 +2945,25 @@ def _natural_subdirs(folder: Path) -> list[Path]:
 
 def _has_direct_videos(folder: Path) -> bool:
     try:
-        return any(p.is_file() and p.suffix.lower() in VIDEO for p in folder.iterdir())
+        with os.scandir(win_long_path(folder)) as it:
+            return any(
+                e.is_file(follow_symlinks=False) and Path(e.name).suffix.lower() in VIDEO
+                for e in it
+            )
     except OSError:
         return False
 
 
 def _has_any_videos(folder: Path) -> bool:
     try:
-        for p in folder.rglob("*"):
-            if not p.is_file() or p.suffix.lower() not in VIDEO:
-                continue
-            rel_parts = [pt.casefold() for pt in p.relative_to(folder).parts[:-1]]
-            if not any(pt in IGNORED_DIR_NAMES or pt.startswith("_") or pt.startswith(".") for pt in rel_parts):
-                return True
+        for dirpath, dirnames, filenames in os.walk(win_long_path(folder)):
+            dirnames[:] = [
+                d for d in dirnames
+                if not d.startswith(("_", ".")) and d.casefold() not in IGNORED_DIR_NAMES
+            ]
+            for fn in filenames:
+                if Path(fn).suffix.lower() in VIDEO:
+                    return True
     except OSError:
         return False
     return False
@@ -2773,51 +2972,54 @@ def _has_any_videos(folder: Path) -> bool:
 def detect_folder_scope(root: Path, requested_scope: str = "auto") -> str:
     if requested_scope in {"course", "formation", "acervo"}:
         return requested_scope
-    if (root / "_acervo_meta.json").is_file():
+    if fs_is_file(root / "_acervo_meta.json"):
         return "acervo"
-    if (root / "_curso_meta.json").is_file():
+    if fs_is_file(root / "_curso_meta.json"):
         return "course"
-    if (root / "_formacao_meta.json").is_file():
+    if fs_is_file(root / "_formacao_meta.json"):
         return "formation"
 
     subdirs = _natural_subdirs(root)
-    if any((d / "_formacao_meta.json").is_file() for d in subdirs):
+    if any(fs_is_file(d / "_formacao_meta.json") for d in subdirs):
         return "acervo"
-    if any((d / "_curso_meta.json").is_file() for d in subdirs):
+    if any(fs_is_file(d / "_curso_meta.json") for d in subdirs):
         return "formation"
     for d in subdirs:
         sub2 = _natural_subdirs(d)
-        if any((s2 / "_curso_meta.json").is_file() for s2 in sub2):
+        if any(fs_is_file(s2 / "_curso_meta.json") for s2 in sub2):
             return "formation"
         for s2 in sub2:
-            if any((s3 / "_curso_meta.json").is_file() for s3 in _natural_subdirs(s2)):
+            if any(fs_is_file(s3 / "_curso_meta.json") for s3 in _natural_subdirs(s2)):
                 return "acervo"
 
     if _has_direct_videos(root):
         return "course"
-    # If root has subdirectories that contain videos: default to 'course' for single course import unless deep
     return "course"
 
 
 def _collect_course_videos_ordered(course_dir: Path) -> list[Path]:
-    videos = []
-    for p in course_dir.rglob("*"):
-        if not p.is_file() or p.suffix.lower() not in VIDEO:
-            continue
-        rel_parts = [pt.casefold() for pt in p.relative_to(course_dir).parts[:-1]]
-        if any(pt in IGNORED_DIR_NAMES or pt.startswith("_") or pt.startswith(".") for pt in rel_parts):
-            continue
-        videos.append(p)
+    videos: list[Path] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(win_long_path(course_dir)):
+            dirnames[:] = [
+                d for d in dirnames
+                if not d.startswith(("_", ".")) and d.casefold() not in IGNORED_DIR_NAMES
+            ]
+            clean_dir = Path(strip_win_long_prefix(dirpath))
+            for fn in filenames:
+                if Path(fn).suffix.lower() in VIDEO:
+                    videos.append(clean_dir / fn)
+    except OSError:
+        return []
     videos.sort(key=lambda p: tuple(natural_sort_key(part) for part in p.relative_to(course_dir).parts))
     return videos
 
 
 def _is_course_folder_heuristic(folder: Path) -> bool:
-    if (folder / "_curso_meta.json").is_file():
+    if fs_is_file(folder / "_curso_meta.json"):
         return True
     if _has_direct_videos(folder):
         return True
-    # Check if its children are section/topic folders containing videos directly
     subdirs = _natural_subdirs(folder)
     if subdirs and any(_has_direct_videos(sd) for sd in subdirs):
         return True
@@ -2840,7 +3042,7 @@ def _discover_formation_courses(formation_dir: Path) -> tuple[dict | None, list[
         ckey = norm_path_key(cdir)
         if ckey in seen_course_keys or not os.path.isdir(win_long_path(cdir)):
             return
-        if not (cdir / "_curso_meta.json").is_file() and not _has_any_videos(cdir):
+        if not fs_is_file(cdir / "_curso_meta.json") and not _has_any_videos(cdir):
             return
         seen_course_keys.add(ckey)
         discovered.append(
@@ -2871,12 +3073,12 @@ def _discover_formation_courses(formation_dir: Path) -> tuple[dict | None, list[
     for sub in _natural_subdirs(formation_dir):
         if norm_path_key(sub) in seen_course_keys:
             continue
-        if (sub / "_curso_meta.json").is_file() or _has_direct_videos(sub):
+        if fs_is_file(sub / "_curso_meta.json") or _has_direct_videos(sub):
             _add_course(sub, group_title=strip_numeric_prefix(formation_dir.name) if f_meta is None else "Geral")
         else:
             # Could be a Group folder (e.g. Sungmoo Heo/Curso 1) OR a Course with nested Module/Topic subfolders!
             sub_children = _natural_subdirs(sub)
-            has_child_manifests = any((sc / "_curso_meta.json").is_file() for sc in sub_children)
+            has_child_manifests = any(fs_is_file(sc / "_curso_meta.json") for sc in sub_children)
             if has_child_manifests:
                 for sc in sub_children:
                     _add_course(sc, group_title=strip_numeric_prefix(sub.name))
@@ -2958,7 +3160,7 @@ def _parse_course_preview(
         transcript_file = None
         if a_meta and a_meta.get("legenda_rel_path"):
             cand = _resolve_rel_path(course_dir, a_meta["legenda_rel_path"])
-            if cand and cand.is_file():
+            if cand and fs_is_file(cand):
                 transcript_file = cand
         if transcript_file is None:
             transcript_file = find_matching_transcript(vpath, root=course_dir)
@@ -2975,7 +3177,7 @@ def _parse_course_preview(
                 if isinstance(ax, dict):
                     rel = str(ax.get("rel_path") or "").strip()
                     cand = _resolve_rel_path(course_dir, rel) if rel else None
-                    if cand and cand.is_file() and cand.name.casefold() not in seen_att:
+                    if cand and fs_is_file(cand) and cand.name.casefold() not in seen_att:
                         att_names.append(cand.name)
                         seen_att.add(cand.name.casefold())
 
@@ -3011,7 +3213,7 @@ def _parse_course_preview(
         for idx, a in enumerate(c_meta["aulas"]):
             if isinstance(a, dict) and a.get("arquivo_fisico"):
                 order_index[str(a["arquivo_fisico"]).replace("\\", "/").casefold()] = idx
-                if not (course_dir / str(a["arquivo_fisico"])).is_file():
+                if not fs_is_file(course_dir / str(a["arquivo_fisico"])):
                     warnings.append(f"Vídeo referenciado no manifesto não encontrado: {a['arquivo_fisico']}")
         items.sort(key=lambda it: (0, order_index[it["relative_path"].casefold()]) if it["relative_path"].casefold() in order_index else (1, natural_sort_key(it["relative_path"])))
 
@@ -3056,7 +3258,7 @@ def scan_folder_tree(
 ) -> dict:
     cleaned = str(folder or "").strip().strip('"').strip("'")
     root = Path(cleaned).expanduser()
-    if not cleaned or not root.is_absolute() or not root.is_dir():
+    if not cleaned or not root.is_absolute() or not fs_is_dir(root):
         raise ValueError("Informe o caminho absoluto de uma pasta existente.")
 
     resolved_scope = detect_folder_scope(root, requested_scope=scope)
@@ -3775,7 +3977,7 @@ def _upsert_formation_from_disk(
             group_map[g_title],
             media_dir,
             nested_mode=nested_mode,
-            position=c_idx if not (ce["dir"] / "_curso_meta.json").is_file() else None,
+            position=c_idx if not fs_is_file(ce["dir"] / "_curso_meta.json") else None,
         )
         crow = connection.execute("SELECT uid FROM courses WHERE id=?", (cid,)).fetchone()
         if crow and crow["uid"]:
@@ -3886,7 +4088,7 @@ def restore_from_folder(
     """Idempotently restore a Course, Formation, or full Acervo from disk into SQLite."""
     cleaned = str(folder or "").strip().strip('"').strip("'")
     root = Path(cleaned).expanduser()
-    if not cleaned or not root.is_absolute() or not root.is_dir():
+    if not cleaned or not root.is_absolute() or not fs_is_dir(root):
         raise ValueError("Informe o caminho absoluto de uma pasta existente.")
 
     resolved_scope = detect_folder_scope(root, requested_scope=scope)

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 from knowledge import lesson_material, search
+from uploads import fs_is_file, win_long_path
 
 server = FastMCP("Ateliê")
 DATA = Path(os.environ.get("ATELIER_DATA", Path(__file__).parent / "dados"))
@@ -246,9 +247,10 @@ def _tool_ler_recurso(db: sqlite3.Connection, connection, recurso_id: int) -> di
     suffix = Path(res["title"]).suffix.lower() or path.suffix.lower()
     content = ""
     readable = suffix in TEXT_EXTENSIONS
-    if readable and path.is_file():
+    if readable and fs_is_file(res["path"]):
         try:
-            content = path.read_text(encoding="utf-8-sig", errors="replace")[:50000]
+            with open(win_long_path(res["path"]), "r", encoding="utf-8-sig", errors="replace") as fh:
+                content = fh.read(50000)
         except OSError:
             content = ""
     return {

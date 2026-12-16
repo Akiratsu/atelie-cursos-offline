@@ -42,6 +42,15 @@ interface LessonEditorModalProps {
 
 type EditorTab = 'video' | 'transcript' | 'prompts' | 'resources';
 
+const NUMERIC_PREFIX_RE = /^\s*(?:0\d{1,3}|[1-9]\d{0,2})\s*(?:[-–—]+|\.(?=\s)|\)(?=\s)|_(?=\s))\s*(.+)$/;
+
+function cleanTitleFromFilename(raw: string): string {
+  const leaf = raw.trim().split(/[\\/]/).pop() || '';
+  const stem = leaf.replace(/\.[^.]+$/, '').trim();
+  const match = NUMERIC_PREFIX_RE.exec(stem);
+  return (match && match[1].trim() ? match[1].trim() : stem).slice(0, 300);
+}
+
 export function LessonEditorModal({
   open,
   courseId,
@@ -201,8 +210,14 @@ export function LessonEditorModal({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) {
-      setError('Informe o título da aula.');
+    const derivedFromVideo = videoFiles[0]
+      ? cleanTitleFromFilename(videoFiles[0].name)
+      : videoPath.trim()
+        ? cleanTitleFromFilename(videoPath.trim())
+        : '';
+    const effectiveTitle = title.trim() || derivedFromVideo;
+    if (!effectiveTitle) {
+      setError('Informe o título da aula ou envie um vídeo.');
       setTab('video');
       return;
     }
@@ -213,7 +228,7 @@ export function LessonEditorModal({
 
     try {
       const form = new FormData();
-      form.set('title', title.trim());
+      form.set('title', effectiveTitle);
       if (moduleId) {
         form.set('module_id', moduleId);
       } else {
@@ -364,14 +379,13 @@ export function LessonEditorModal({
               <div className="grid gap-4 sm:grid-cols-2">
                 <label className="block space-y-1 sm:col-span-2">
                   <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                    Título da aula *
+                    Título da aula (opcional ao enviar vídeo)
                   </span>
                   <input
                     type="text"
-                    required
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
-                    placeholder="Ex: Aula 01 — Criando o primeiro agente"
+                    placeholder="Deixe vazio para usar automaticamente o nome do vídeo"
                     className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
                   />
                 </label>
@@ -519,15 +533,27 @@ export function LessonEditorModal({
 
               <DropzoneField
                 label={previewVideoUrl ? 'Substituir vídeo da aula' : 'Enviar vídeo da aula'}
-                hint="MP4 (H.264/AAC recomendado), WebM, MOV, MKV"
+                hint="MP4 (H.264/AAC recomendado), WebM, MOV, MKV • Título é preenchido automaticamente se estiver vazio"
                 accept="video/*,.mp4,.webm,.mov,.m4v,.mkv,.ogv"
                 files={videoFiles}
                 onFilesChange={(f) => {
                   setVideoFiles(f);
-                  if (f.length) setRemoveVideo(false);
+                  if (f.length) {
+                    setRemoveVideo(false);
+                    if (!title.trim()) {
+                      const derived = cleanTitleFromFilename(f[0].name);
+                      if (derived) setTitle(derived);
+                    }
+                  }
                 }}
                 pathValue={videoPath}
-                onPathChange={setVideoPath}
+                onPathChange={(val) => {
+                  setVideoPath(val);
+                  if (val.trim() && !title.trim()) {
+                    const derived = cleanTitleFromFilename(val);
+                    if (derived) setTitle(derived);
+                  }
+                }}
               />
             </div>
           )}

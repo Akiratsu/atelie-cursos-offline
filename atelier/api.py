@@ -54,6 +54,8 @@ from fs_sync import (
     _consolidate_platform_ebooks_and_write_acervo_manifest,
     consolidate_course_assets,
     consolidate_formation_assets,
+    delete_acervo_trash_item,
+    empty_acervo_trash,
     ensure_course_folder,
     ensure_formation_folder,
     ensure_module_folder,
@@ -62,6 +64,7 @@ from fs_sync import (
     get_acervo_root,
     infer_course_source_folder,
     is_under_dir,
+    list_acervo_trash,
     materialize_lesson_media_to_explorer,
     move_lesson_physically,
     norm_path_key,
@@ -115,8 +118,11 @@ from subtitle_translator import (
 from uploads import (
     TRANSCRIPT_EXTENSIONS,
     VIDEO,
+    clean_title_from_filename,
     find_matching_attachments,
     find_matching_transcript,
+    fs_is_file,
+    fs_stat_size,
     local_file,
     read_transcript,
     resource_links as parse_resource_links_text,
@@ -127,6 +133,7 @@ from uploads import (
     store_upload,
     strip_numeric_prefix,
     track_upload,
+    win_long_path,
 )
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
@@ -250,7 +257,7 @@ def _serialize_lesson(row, resources=None, jobs_list=None, course_dir=None):
         "title": row["title"],
         "description": row["description"] or "",
         "has_video": bool(video_path),
-        "video_exists": bool(video_path and Path(video_path).is_file()),
+        "video_exists": bool(video_path and fs_is_file(video_path)),
         "video_name": Path(video_path).name if video_path else "",
         "video_url": f"/arquivo/video/{row['id']}" if video_path else None,
         "duration": float(row["duration"] or 0),
@@ -454,15 +461,15 @@ def _course_detail_payload(course_id):
     for res in resource_rows:
         ext = Path(res["title"]).suffix.lower()
         is_image = ext in IMAGE_EXTENSIONS
-        res_path = Path(res["path"]) if res["path"] else None
-        exists = bool(res_path and res_path.is_file())
+        res_path = res["path"]
+        exists = fs_is_file(res_path)
         resources_by_lesson.setdefault(res["lesson"], []).append(
             {
                 "id": res["id"],
                 "lesson": res["lesson"],
                 "title": res["title"],
                 "is_image": is_image,
-                "size_bytes": res_path.stat().st_size if exists else 0,
+                "size_bytes": fs_stat_size(res_path) if exists else 0,
                 "download_url": f"/arquivo/recurso/{res['id']}",
                 "preview_url": f"/arquivo/imagem/{res['id']}" if is_image else None,
                 "exists": exists,
@@ -781,7 +788,7 @@ def admin_system_status():
     for row in db().execute(
         "SELECT id, course, title, video FROM lessons WHERE video <> ''"
     ).fetchall():
-        if not Path(row["video"]).is_file():
+        if not fs_is_file(row["video"]):
             missing_videos.append(
                 {"id": row["id"], "course": row["course"], "title": row["title"], "video": row["video"]}
             )
@@ -1970,7 +1977,7 @@ def api_import_folder():
             ).fetchall()
             for item in items:
                 video_path = Path(str(item.get("video_path") or "")).expanduser()
-                if not video_path.is_absolute() or not video_path.is_file():
+                if not video_path.is_absolute() or not fs_is_file(video_path):
                     continue
                 lesson_title = str(item.get("title") or strip_numeric_prefix(video_path.stem)).strip()[:300]
                 if fixed_module_id:
@@ -2000,10 +2007,10 @@ def api_import_folder():
                 transcript = ""
                 explicit_transcript = str(item.get("transcript_path") or "").strip()
                 transcript_candidate = Path(explicit_transcript) if explicit_transcript else None
-                if not (transcript_candidate and transcript_candidate.is_file()):
+                if not (transcript_candidate and fs_is_file(transcript_candidate)):
                     transcript_candidate = find_matching_transcript(video_path, root=root_hint)
-                if transcript_candidate and transcript_candidate.is_file():
-                    with transcript_candidate.open("rb") as stream:
+                if transcript_candidate and fs_is_file(transcript_candidate):
+                    with open(win_long_path(transcript_candidate), "rb") as stream:
                         transcript = read_transcript(stream)
 
                 stored_video = str(video_path.resolve())
@@ -2314,7 +2321,13 @@ def api_create_lesson(course_id):
     data = _payload()
     title = _field(data, "title")
     if not title:
-        return jsonify(error="Informe o título da aula."), 400
+        raw_v = request.files.get("video")
+        if raw_v and raw_v.filename:
+            title = clean_title_from_filename(raw_v.filename)
+        elif _field(data, "video_path"):
+            title = clean_title_from_filename(Path(_field(data, "video_path")).name)
+    if not title:
+        return jsonify(error="Informe o título da aula ou envie um vídeo."), 400
     description = _field(data, "description")
     topic = _field(data, "topic")
     tasks = str(data.get("tasks") or "")
@@ -2415,6 +2428,11 @@ def api_upload_queue(course_id):
     token = _field(request.form, "token")
     title = _field(request.form, "title")
     destination = _field(request.form, "destination")
+    item = request.files.get("video")
+    if not item or not item.filename:
+        return jsonify(error="Selecione um vídeo."), 400
+    if not title:
+        title = clean_title_from_filename(item.filename)
     if not re.fullmatch(r"[0-9a-f-]{36}", token) or not title or len(title) > 300:
         return jsonify(error="Informe um título e um identificador válidos."), 400
     connection = db()
@@ -2423,9 +2441,6 @@ def api_upload_queue(course_id):
     prior = connection.execute(lookup, key).fetchone()
     if prior:
         return jsonify(lesson=prior["lesson"])
-    item = request.files.get("video")
-    if not item or not item.filename:
-        return jsonify(error="Selecione um vídeo."), 400
 
     transcript = str(request.form.get("transcript") or "")
     subtitle = request.files.get("subtitle")
@@ -3419,13 +3434,13 @@ def api_student_lesson(lesson_id):
     formatted_assets = []
     for asset in assets:
         is_image = Path(asset["title"]).suffix.lower() in IMAGE_EXTENSIONS
-        asset_path = Path(asset["path"]) if asset["path"] else None
+        asset_path = asset["path"] or ""
         formatted_assets.append(
             {
                 "id": asset["id"],
                 "title": asset["title"],
                 "is_image": is_image,
-                "size_bytes": asset_path.stat().st_size if (asset_path and asset_path.is_file()) else 0,
+                "size_bytes": fs_stat_size(asset_path) if fs_is_file(asset_path) else 0,
                 "download_url": f"/arquivo/recurso/{asset['id']}",
                 "preview_url": f"/arquivo/imagem/{asset['id']}" if is_image else None,
             }
@@ -4018,8 +4033,7 @@ def _validate_platform_url(raw_url):
 
 def _serialize_platform_resource(row):
     path_str = row["file_path"] or ""
-    file_obj = Path(path_str) if path_str else None
-    exists = bool(file_obj and file_obj.is_file())
+    exists = fs_is_file(path_str)
     suffix = Path(row["file_name"] or path_str).suffix.lower() if (row["file_name"] or path_str) else ""
     return {
         "id": row["id"],
@@ -4030,7 +4044,7 @@ def _serialize_platform_resource(row):
         "file_name": row["file_name"] or "",
         "has_file": bool(path_str),
         "file_exists": exists,
-        "size_bytes": file_obj.stat().st_size if exists else 0,
+        "size_bytes": fs_stat_size(path_str) if exists else 0,
         "is_pdf": suffix == ".pdf",
         "file_url": f"/arquivo/plataforma-recurso/{row['id']}" if path_str else None,
         "download_url": f"/arquivo/plataforma-recurso/{row['id']}?download=1" if path_str else None,
@@ -4291,6 +4305,44 @@ def api_backup_restore():
         return jsonify(error=str(exc)), 400
 
 
+@api_bp.get("/admin/backup/trash")
+@api_root_only
+def api_backup_trash_list():
+    try:
+        info = list_acervo_trash(db(), DATA, MEDIA)
+        return jsonify(ok=True, **info)
+    except OSError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/backup/trash/empty")
+@api_root_only
+def api_backup_trash_empty():
+    try:
+        with db() as connection:
+            res = empty_acervo_trash(connection, DATA, MEDIA)
+            info = list_acervo_trash(connection, DATA, MEDIA)
+        return jsonify(ok=True, **res, trash=info)
+    except OSError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.delete("/admin/backup/trash/item")
+@api_root_only
+def api_backup_trash_delete_item():
+    data = _payload()
+    rel_path = _field(data, "rel_path")
+    try:
+        with db() as connection:
+            res = delete_acervo_trash_item(connection, DATA, MEDIA, rel_path)
+            info = list_acervo_trash(connection, DATA, MEDIA)
+        return jsonify(ok=True, **res, trash=info)
+    except FileInUseError as exc:
+        return jsonify(error=exc.message, locked_path=exc.file_path), 423
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
 # ---------------------------------------------------------------------------
 # Admin: Subtitles & Translation Studio (AutoSubs CLI + Argos + Google)
 # ---------------------------------------------------------------------------
@@ -4374,7 +4426,7 @@ def api_subtitle_course_tree(course_id):
     lessons_out = []
     for l in lessons:
         vpath = (l["video"] or "").strip()
-        video_exists = bool(vpath and Path(vpath).is_file())
+        video_exists = bool(vpath and fs_is_file(vpath))
         tracks = detect_lesson_subtitle_tracks(l, course_dir=course_dir)
         timed_tracks = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
         has_timed_db = bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", l["transcript"] or ""))
@@ -4529,7 +4581,7 @@ def api_subtitle_enqueue():
 
         if kind == "generate":
             vpath = (l["video"] or "").strip()
-            if not vpath or not Path(vpath).is_file():
+            if not vpath or not fs_is_file(vpath):
                 skipped += 1
                 continue
             if skip_existing and (timed_tracks or has_timed_db):

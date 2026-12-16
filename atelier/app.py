@@ -16,7 +16,7 @@ from catalog import named_group
 from fs_sync import flush_course_manifest_sync
 from local_server import STATUS_PATH, run
 from services import allowed, require_course
-from uploads import VIDEO, store_upload
+from uploads import VIDEO, fs_is_file, store_upload, win_long_path
 
 if "api" not in app.blueprints:
     app.register_blueprint(api_bp)
@@ -266,11 +266,11 @@ def study(identifier):
 def cover_image(path, size, focus="center"):
     from PIL import Image, ImageOps
 
-    if not path or not Path(path).is_file():
+    if not path or not fs_is_file(path):
         abort(404)
     centers = {"top": (0.5, 0), "bottom": (0.5, 1), "left": (0, 0.5), "right": (1, 0.5)}
     try:
-        with Image.open(path, formats=["JPEG", "PNG", "WEBP"]) as image:
+        with Image.open(win_long_path(path), formats=["JPEG", "PNG", "WEBP"]) as image:
             framed = ImageOps.fit(
                 image,
                 size,
@@ -366,11 +366,11 @@ def file(kind, identifier):
     elif kind == "plataforma-recurso":
         res = get("platform_resources", identifier)
         path = res["file_path"]
-        if not path or not Path(path).is_file():
+        if not path or not fs_is_file(path):
             abort(404)
         as_attach = request.args.get("download") == "1"
         return send_file(
-            Path(path),
+            Path(win_long_path(path)),
             as_attachment=as_attach,
             download_name=res["file_name"] or Path(path).name,
             conditional=True,
@@ -378,7 +378,7 @@ def file(kind, identifier):
     else:
         abort(404)
 
-    if not path or not Path(path).is_file():
+    if not path or not fs_is_file(path):
         abort(404)
     if kind == "imagem" and resource is not None:
         from PIL import Image, ImageOps
@@ -386,7 +386,7 @@ def file(kind, identifier):
         if Path(resource["title"]).suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
             abort(404)
         try:
-            with Image.open(path, formats=["JPEG", "PNG", "WEBP"]) as image:
+            with Image.open(win_long_path(path), formats=["JPEG", "PNG", "WEBP"]) as image:
                 if image.width * image.height > 24_000_000:
                     abort(404)
                 result = io.BytesIO()
@@ -398,7 +398,7 @@ def file(kind, identifier):
         except (OSError, Image.DecompressionBombError):
             abort(404)
     return send_file(
-        Path(path),
+        Path(win_long_path(path)),
         conditional=True,
         as_attachment=kind == "recurso",
         download_name=resource["title"] if (kind == "recurso" and resource) else None,

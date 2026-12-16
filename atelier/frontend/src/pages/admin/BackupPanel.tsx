@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   DatabaseBackup,
   FileArchive,
+  Folder,
   FolderOpen,
   FolderSearch,
   HardDrive,
@@ -13,9 +14,11 @@ import {
   Save,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Video,
 } from 'lucide-react';
 import { ApiError, apiFetch } from '../../api/client';
+import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { useAuth } from '../../context/AuthContext';
 import type {
   BackupRestoreResult,
@@ -25,6 +28,25 @@ import type {
   ImportScope,
   LiveSyncStatus,
 } from '../../types';
+import { formatBytes } from '../../utils/format';
+
+interface TrashItem {
+  name: string;
+  rel_path: string;
+  kind: 'folder' | 'file';
+  size_bytes: number;
+  file_count: number;
+  modified_at: string;
+}
+
+interface TrashState {
+  trash_root: string;
+  exists: boolean;
+  items: TrashItem[];
+  item_count: number;
+  total_files: number;
+  total_bytes: number;
+}
 
 interface BackupPanelProps {
   formations: Formation[];
@@ -53,6 +75,73 @@ export function BackupPanel({
   // Action 1: Force manifest sync
   const [syncing, setSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<BackupSyncResult | null>(null);
+
+  // Action 3: Trash (_Lixeira) permanent deletion (Shift+Del)
+  const [trash, setTrash] = useState<TrashState | null>(null);
+  const [loadingTrash, setLoadingTrash] = useState(false);
+  const [emptyingTrash, setEmptyingTrash] = useState(false);
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+
+  const loadTrash = async () => {
+    setLoadingTrash(true);
+    try {
+      const res = await apiFetch<TrashState>('/api/admin/backup/trash');
+      setTrash(res);
+    } catch {
+      /* optional initial load */
+    } finally {
+      setLoadingTrash(false);
+    }
+  };
+
+  const handleEmptyTrash = async () => {
+    setEmptyingTrash(true);
+    try {
+      const res = await apiFetch<{
+        deleted_items: number;
+        freed_bytes: number;
+        errors: string[];
+        trash: TrashState;
+      }>('/api/admin/backup/trash/empty', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setTrash(res.trash);
+      setConfirmEmptyTrash(false);
+      if (res.errors?.length) {
+        notify(
+          `Excluídos ${res.deleted_items} item(ns), mas alguns arquivos estão em uso no Windows: ${res.errors[0]}`,
+          'error',
+        );
+      } else {
+        notify(
+          `Lixeira esvaziada (${res.deleted_items} item(ns) removidos, ${formatBytes(res.freed_bytes)} liberados)!`,
+          'success',
+        );
+      }
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao esvaziar lixeira.', 'error');
+    } finally {
+      setEmptyingTrash(false);
+    }
+  };
+
+  const handleDeleteTrashItem = async (relPath: string) => {
+    try {
+      const res = await apiFetch<{
+        deleted_items: number;
+        freed_bytes: number;
+        trash: TrashState;
+      }>('/api/admin/backup/trash/item', {
+        method: 'DELETE',
+        body: JSON.stringify({ rel_path: relPath }),
+      });
+      setTrash(res.trash);
+      notify(`Item removido definitivamente (${formatBytes(res.freed_bytes)} liberados).`, 'success');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao excluir item da lixeira.', 'error');
+    }
+  };
 
   const loadBackupSettings = async () => {
     try {
@@ -83,6 +172,7 @@ export function BackupPanel({
 
   useEffect(() => {
     void loadBackupSettings();
+    void loadTrash();
     const timer = window.setInterval(() => {
       void loadBackupSettings();
     }, 6000);
@@ -799,6 +889,97 @@ export function BackupPanel({
           </div>
         )}
       </div>
+
+      {/* Action 3: Permanent Trash (_Lixeira) Workflow (Shift+Del) */}
+      <div className="space-y-4 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
+              <Trash2 className="h-4 w-4 text-[var(--danger)]" />
+              3. Lixeira do Acervo (_Lixeira · Exclusão Permanente)
+            </h3>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">
+              Cursos, módulos e aulas removidos pelo Admin ficam isolados em <code>_Lixeira</code>{' '}
+              para evitar re-importação acidental. Use esta área para liberar espaço em disco definitivamente (estilo <strong>Shift+Del</strong>).
+            </p>
+            {trash?.trash_root && (
+              <p className="mt-1 font-mono text-[11px] text-[var(--muted)]">
+                Pasta: {trash.trash_root}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={loadingTrash}
+              onClick={() => void loadTrash()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingTrash ? 'animate-spin' : ''}`} />
+              Atualizar
+            </button>
+            <button
+              type="button"
+              disabled={!trash || trash.item_count === 0 || emptyingTrash}
+              onClick={() => setConfirmEmptyTrash(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--danger)] px-4 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Esvaziar Lixeira ({trash ? `${trash.item_count} · ${formatBytes(trash.total_bytes)}` : '0'})
+            </button>
+          </div>
+        </div>
+
+        {trash && trash.items.length > 0 ? (
+          <div className="max-h-56 divide-y divide-[var(--line)] overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--bg)]">
+            {trash.items.map((item) => (
+              <div
+                key={item.rel_path}
+                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  {item.kind === 'folder' ? (
+                    <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  ) : (
+                    <FileArchive className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+                  )}
+                  <span className="truncate font-medium text-[var(--ink)]" title={item.rel_path}>
+                    {item.name}
+                  </span>
+                  <span className="shrink-0 rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                    {item.file_count} {item.file_count === 1 ? 'arquivo' : 'arquivos'} •{' '}
+                    {formatBytes(item.size_bytes)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteTrashItem(item.rel_path)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 px-2 py-1 text-[11px] font-semibold text-[var(--danger)] hover:bg-red-500/10"
+                  title="Excluir este item permanentemente do disco"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Excluir
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)]/50 px-4 py-3 text-center text-xs text-[var(--muted)]">
+            A lixeira do Acervo está vazia (0 bytes ocupados).
+          </div>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={confirmEmptyTrash}
+        title="Esvaziar lixeira definitivamente (Shift+Del)?"
+        description={`Todos os ${trash?.item_count || 0} item(ns) (${trash?.total_files || 0} arquivo(s), ${formatBytes(trash?.total_bytes || 0)}) em _Lixeira serão apagados permanentemente do Windows para liberar espaço em disco. Esta ação não pode ser desfeita.`}
+        confirmLabel="Excluir tudo permanentemente"
+        busy={emptyingTrash}
+        onConfirm={() => void handleEmptyTrash()}
+        onCancel={() => setConfirmEmptyTrash(false)}
+      />
     </div>
   );
 }

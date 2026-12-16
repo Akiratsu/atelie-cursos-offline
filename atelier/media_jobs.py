@@ -6,6 +6,14 @@ import tempfile
 from pathlib import Path
 
 
+def _win_long(path) -> str:
+    raw = str(path or "")
+    if not raw or os.name != "nt" or raw.startswith("\\\\?\\"):
+        return raw
+    ap = os.path.abspath(raw)
+    return ("\\\\?\\UNC\\" + ap[2:]) if ap.startswith("\\\\") else ("\\\\?\\" + ap)
+
+
 def timestamp(seconds):
     whole = int(max(0, seconds) * 1000)
     minutes, remainder = divmod(whole, 60000)
@@ -62,15 +70,16 @@ def ocr(video):
 
 
 def process(kind,video):
-    if not video or not Path(video).is_file():
+    if not video or not os.path.isfile(_win_long(video)):
         raise ValueError("Vídeo não encontrado.")
-    return transcribe(video) if kind == "transcript" else ocr(video)
+    vpath = _win_long(video)
+    return transcribe(vpath) if kind == "transcript" else ocr(vpath)
 
 
 def inspect_video(path):
     import av
     try:
-        with av.open(str(path)) as media:
+        with av.open(_win_long(path)) as media:
             if not media.streams.video:
                 raise ValueError("O arquivo não tem uma faixa de vídeo.")
             return max(0, (media.duration or 0) / av.time_base)

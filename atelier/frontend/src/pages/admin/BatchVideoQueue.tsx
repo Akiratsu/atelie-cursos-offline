@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   FileText,
@@ -56,6 +56,12 @@ const SUBTITLE_DIR_SET = new Set([
 ]);
 const PT_HINTS = new Set(['pt', 'pt-br', 'pt_br', 'ptbr', 'por', 'br', 'portuguese', 'portugues', 'português']);
 const EN_HINTS = new Set(['en', 'en-us', 'en_us', 'eng', 'english', 'ingles', 'inglês']);
+
+function cleanTitleFromFilename(filename: string) {
+  const stem = filename.replace(/\.[^.]+$/, '').trim();
+  const match = /^\s*(?:0\d{1,3}|[1-9]\d{0,2})\s*(?:[-–—]+|\.(?=\s)|\)(?=\s)|_(?=\s))\s*(.+)$/.exec(stem);
+  return (match && match[1].trim() ? match[1].trim() : stem).slice(0, 300);
+}
 
 function stemOf(filename: string) {
   return filename.replace(/\.[^.]+$/, '').toLowerCase();
@@ -161,6 +167,17 @@ export function BatchVideoQueue({
   const [running, setRunning] = useState(false);
   const stopFlagRef = useRef(false);
 
+  const allExistingTopics = Array.from(
+    new Set(modules.flatMap((m) => m.topics || []).filter(Boolean)),
+  );
+
+  useEffect(() => {
+    if (!modules.length) return;
+    if (defaultDestination === 'name:Aulas' || !defaultDestination) {
+      setDefaultDestination(`id:${modules[0].id}`);
+    }
+  }, [modules, defaultDestination]);
+
   const collator = new Intl.Collator('pt-BR', { numeric: true, sensitivity: 'base' });
 
   const ingestFiles = (rawList: Array<{ file: File; path: string }>) => {
@@ -211,7 +228,7 @@ export function BatchVideoQueue({
           token: crypto.randomUUID(),
           file,
           relativePath: path,
-          title: file.name.replace(/\.[^.]+$/, '').slice(0, 300),
+          title: cleanTitleFromFilename(file.name),
           destination: dest,
           newModuleName: '',
           topic: defaultTopic.trim(),
@@ -287,7 +304,8 @@ export function BatchVideoQueue({
 
       const form = new FormData();
       form.set('token', item.token);
-      form.set('title', item.title.trim() || item.file.name);
+      const derivedTitle = item.title.trim() || cleanTitleFromFilename(item.file.name);
+      form.set('title', derivedTitle);
       form.set(
         'destination',
         item.destination === '__new__'
@@ -373,11 +391,17 @@ export function BatchVideoQueue({
           </label>
           <input
             type="text"
+            list="batch-topics-datalist"
             value={defaultTopic}
             onChange={(e) => setDefaultTopic(e.target.value)}
             placeholder="Módulo interno padrão (opcional)"
-            className="w-48 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+            className="w-56 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
           />
+          <datalist id="batch-topics-datalist">
+            {allExistingTopics.map((t) => (
+              <option key={t} value={t} />
+            ))}
+          </datalist>
         </div>
       </div>
 
@@ -465,7 +489,7 @@ export function BatchVideoQueue({
                       disabled={running || item.state === 'done'}
                       value={item.title}
                       onChange={(e) => updateEntry(item.uid, { title: e.target.value })}
-                      placeholder="Título da aula"
+                      placeholder={`Automático: ${cleanTitleFromFilename(item.file.name)}`}
                       className="w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-medium text-[var(--ink)] disabled:opacity-60"
                     />
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--muted)]">
@@ -511,10 +535,11 @@ export function BatchVideoQueue({
                     )}
                     <input
                       type="text"
+                      list="batch-topics-datalist"
                       disabled={running || item.state === 'done'}
                       value={item.topic}
                       onChange={(e) => updateEntry(item.uid, { topic: e.target.value })}
-                      placeholder="Módulo interno (ex: Introdução)"
+                      placeholder="Módulo interno (ex: Comece por aqui)"
                       className="w-full rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs text-[var(--ink)]"
                     />
                   </div>

@@ -2559,4 +2559,110 @@ class ExplorerHierarchyFlow(unittest.TestCase):
             self.assertEqual(restored_l["topic"], "Onboarding")
             self.assertIn("Módulo 2", restored_l["module_title"])
 
+    def test_long_path_internal_module_video_auto_title_and_empty_trash(self):
+        helper = FilesystemTruthFlow()
+        tmp_dir = Path(tempfile.mkdtemp())
+        try:
+            root = tmp_dir
+            data = root / "data"
+            data.mkdir()
+            acervo = root / "AcervoSuperProfundoComNomeLongo"
+            _app, client, headers = helper._boot_client(data)
+            self.assertEqual(
+                client.patch("/api/admin/backup/settings", json={"acervo_root": str(acervo)}, headers=headers).status_code,
+                200,
+            )
+
+            fid = client.post(
+                "/api/admin/formations",
+                json={"title": "Especialização Completa em Marketing Digital para SaaS B2B"},
+                headers=headers,
+            ).get_json()["id"]
+            tid = client.post(
+                "/api/admin/trails",
+                json={"formation_id": fid, "title": "Trilha Principal de Marketing e Vendas SaaS"},
+                headers=headers,
+            ).get_json()["id"]
+            cid = client.post(
+                "/api/admin/courses",
+                json={"title": "Pilares Estratégicos e Primeiros Passos no Mercado Global", "trail_id": tid},
+                headers=headers,
+            ).get_json()["id"]
+            mod_id = client.post(
+                "/api/admin/modules",
+                json={"course_id": cid, "title": "Módulo 1 Fundamentos Avançados"},
+                headers=headers,
+            ).get_json()["id"]
+
+            vid_bytes = self._make_sample_video_bytes(root)
+            long_video_filename = "03 - Como Vender Qualquer Coisa na Internet Usando Audiências Personas e Funis.mp4"
+
+            # 1. Empty title -> derived automatically from video filename, inside nested internal module (>260 chars on Windows!)
+            up_res = client.post(
+                f"/api/admin/courses/{cid}/lessons",
+                data={
+                    "title": "",
+                    "module_id": str(mod_id),
+                    "topic": "Personas e Audiência / Segmentação Avançada",
+                    "video": (io.BytesIO(vid_bytes), long_video_filename),
+                },
+                headers=headers,
+            )
+            self.assertEqual(up_res.status_code, 201)
+            lid = up_res.get_json()["id"]
+
+            det = client.get(f"/api/admin/courses/{cid}", headers=headers).get_json()
+            lesson_obj = next(l for l in det["lessons"] if l["id"] == lid)
+            self.assertEqual(
+                lesson_obj["title"],
+                "Como Vender Qualquer Coisa na Internet Usando Audiências Personas e Funis",
+            )
+            self.assertTrue(lesson_obj["has_video"])
+            self.assertTrue(lesson_obj["video_exists"])
+
+            # Verify video streams HTTP 200 even if Windows path >= 260 chars!
+            stream_res = client.get(f"/arquivo/video/{lid}")
+            self.assertEqual(stream_res.status_code, 200)
+            self.assertEqual(stream_res.data, vid_bytes)
+            stream_res.close()
+
+            # 2. Batch upload queue also accepts empty title and derives clean name
+            tok = str(uuid4())
+            q_res = client.post(
+                f"/api/admin/courses/{cid}/upload-queue",
+                data={
+                    "token": tok,
+                    "title": "",
+                    "destination": f"id:{mod_id}",
+                    "topic": "Personas e Audiência",
+                    "video": (io.BytesIO(vid_bytes), "04 - Aula Via Fila Automática.mp4"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(q_res.status_code, 201)
+            q_lid = q_res.get_json()["lesson"]
+            det2 = client.get(f"/api/admin/courses/{cid}", headers=headers).get_json()
+            q_obj = next(l for l in det2["lessons"] if l["id"] == q_lid)
+            self.assertEqual(q_obj["title"], "Aula Via Fila Automática")
+            self.assertTrue(q_obj["video_exists"])
+
+            # 3. Delete lesson -> moves to _Lixeira -> Shift+Del Empty Trash permanently deletes files!
+            self.assertEqual(client.delete(f"/api/admin/lessons/{lid}", headers=headers).status_code, 200)
+            trash1 = client.get("/api/admin/backup/trash", headers=headers).get_json()
+            self.assertGreaterEqual(trash1["item_count"], 1)
+            self.assertGreater(trash1["total_bytes"], 0)
+
+            emp = client.post("/api/admin/backup/trash/empty", json={}, headers=headers)
+            self.assertEqual(emp.status_code, 200)
+            emp_json = emp.get_json()
+            self.assertGreaterEqual(emp_json["deleted_items"], 1)
+            self.assertGreater(emp_json["freed_bytes"], 0)
+            self.assertEqual(emp_json["trash"]["item_count"], 0)
+            self.assertEqual(emp_json["trash"]["total_bytes"], 0)
+        finally:
+            import fs_sync
+
+            shutil.rmtree(fs_sync.win_long_path(tmp_dir), ignore_errors=True)
+
+
 
