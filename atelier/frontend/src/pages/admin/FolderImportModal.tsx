@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   FileText,
@@ -20,10 +20,19 @@ import type {
 } from '../../types';
 import { formatDuration } from '../../utils/format';
 
+const EMPTY_MODULES: ModuleItem[] = [];
+
+function cleanFolderPrefix(name: string): string {
+  const raw = name.trim();
+  const match = /^\s*(?:0\d{1,3}|[1-9]\d{0,2})\s*(?:[-–—]+|\.(?=\s)|\)(?=\s)|_(?=\s))\s*(.+)$/.exec(raw);
+  return match && match[1].trim() ? match[1].trim() : raw;
+}
+
 interface FolderImportModalProps {
   open: boolean;
   existingCourseId?: number | null;
   defaultModuleId?: number | null;
+  defaultTopic?: string | null;
   defaultCreateNewSession?: boolean;
   modules?: ModuleItem[];
   defaultTrailId?: number | null;
@@ -40,8 +49,9 @@ export function FolderImportModal({
   open,
   existingCourseId,
   defaultModuleId,
+  defaultTopic,
   defaultCreateNewSession = false,
-  modules: modulesProp = [],
+  modules: modulesProp = EMPTY_MODULES,
   defaultTrailId,
   trails,
   onClose,
@@ -54,6 +64,7 @@ export function FolderImportModal({
   const [modules, setModules] = useState<ModuleItem[]>(modulesProp);
   const [sessionMode, setSessionMode] = useState<'auto' | 'existing' | 'new'>('auto');
   const [targetModuleId, setTargetModuleId] = useState<number>(0);
+  const [targetTopic, setTargetTopic] = useState('');
   const [newSessionTitle, setNewSessionTitle] = useState('');
   const [nestedMode, setNestedMode] = useState<'internal' | 'split' | 'join'>('internal');
   const [importScope, setImportScope] = useState<ImportScope>('auto');
@@ -66,8 +77,21 @@ export function FolderImportModal({
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState('');
 
+  const wasOpenRef = useRef(false);
+  const lastTargetKeyRef = useRef('');
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const targetKey = `${existingCourseId || ''}|${defaultModuleId || ''}|${defaultTopic || ''}|${defaultCreateNewSession ? 1 : 0}`;
+    if (wasOpenRef.current && lastTargetKeyRef.current === targetKey) {
+      return;
+    }
+    wasOpenRef.current = true;
+    lastTargetKeyRef.current = targetKey;
+
     setFolder('');
     setCourseTitle('');
     setTrailId(defaultTrailId || trails.find((t) => !t.archived)?.id || 0);
@@ -75,6 +99,7 @@ export function FolderImportModal({
     if (existingCourseId && defaultModuleId) {
       setSessionMode('existing');
       setTargetModuleId(defaultModuleId);
+      setTargetTopic((defaultTopic || '').trim());
       setNewSessionTitle('');
       setNestedMode('internal');
       const found = modulesProp.find((m) => m.id === defaultModuleId);
@@ -82,18 +107,21 @@ export function FolderImportModal({
     } else if (existingCourseId && defaultCreateNewSession) {
       setSessionMode('new');
       setTargetModuleId(modulesProp[0]?.id || 0);
+      setTargetTopic('');
       setNewSessionTitle('');
       setNestedMode('internal');
       setSessionTitle('Aulas');
     } else if (existingCourseId) {
-      setSessionMode('new');
+      setSessionMode('existing');
       setTargetModuleId(modulesProp[0]?.id || 0);
+      setTargetTopic((defaultTopic || '').trim());
       setNewSessionTitle('');
       setNestedMode('internal');
       setSessionTitle(modulesProp[0]?.title || 'Aulas');
     } else {
       setSessionMode('auto');
       setTargetModuleId(0);
+      setTargetTopic('');
       setNewSessionTitle('');
       setNestedMode('internal');
       setSessionTitle('Aulas');
@@ -103,7 +131,7 @@ export function FolderImportModal({
     setScanTree(null);
     setItems([]);
     setError('');
-  }, [open, defaultTrailId, trails, existingCourseId, defaultModuleId, defaultCreateNewSession, modulesProp]);
+  }, [open, defaultTrailId, trails, existingCourseId, defaultModuleId, defaultTopic, defaultCreateNewSession, modulesProp]);
 
   useEffect(() => {
     if (!open || !existingCourseId) return;
@@ -111,9 +139,10 @@ export function FolderImportModal({
     apiFetch<CourseDetailResponse>(`/api/admin/courses/${existingCourseId}`)
       .then((res) => {
         if (cancelled) return;
-        setModules(res.modules || []);
-        if (!defaultModuleId && res.modules.length > 0) {
-          setTargetModuleId((prev) => prev || res.modules[0].id);
+        const loaded = res.modules || [];
+        setModules(loaded);
+        if (!defaultModuleId && loaded.length > 0) {
+          setTargetModuleId((prev) => prev || loaded[0].id);
         }
       })
       .catch(() => {
@@ -127,13 +156,16 @@ export function FolderImportModal({
   if (!open) return null;
 
   const activeTrails = trails.filter((t) => !t.archived);
+  const selectedModule = modules.find((m) => m.id === targetModuleId) || null;
+  const availableModuleTopics = selectedModule?.topics || [];
 
   const runImportPayload = async (
     targetFolder: string,
     targetItems?: SelectableScanItem[],
     fallbackTitle?: string,
   ) => {
-    const resolvedTitle = (courseTitle.trim() || fallbackTitle || '').trim();
+    const cleanFallback = cleanFolderPrefix(fallbackTitle || '');
+    const resolvedTitle = (courseTitle.trim() || cleanFallback).trim();
     const resolvedScope = existingCourseId ? 'course' : scanTree?.detected_scope || importScope;
     if (!existingCourseId && resolvedScope === 'course' && !trailId) {
       setError('Selecione uma trilha ativa antes de importar.');
@@ -141,14 +173,20 @@ export function FolderImportModal({
     }
     const resolvedNewSession =
       existingCourseId && sessionMode === 'new'
-        ? (newSessionTitle.trim() || fallbackTitle || 'Nova Sessão').trim()
+        ? (newSessionTitle.trim() || cleanFallback || 'Nova Sessão').trim()
         : '';
     const resolvedTargetModId =
       existingCourseId && sessionMode === 'existing' && targetModuleId ? targetModuleId : undefined;
     if (existingCourseId && sessionMode === 'existing' && !resolvedTargetModId) {
-      setError('Selecione a sessão de destino.');
+      if (modules.length === 0) {
+        setError('Este curso ainda não possui sessão existente. Escolha "+ Criar Nova Sessão agora".');
+      } else {
+        setError('Selecione a sessão de destino.');
+      }
       return;
     }
+    const resolvedTargetTopic =
+      existingCourseId && sessionMode === 'existing' ? targetTopic.trim() : '';
     setError('');
     setImporting(true);
     try {
@@ -171,7 +209,8 @@ export function FolderImportModal({
           course_id: existingCourseId || undefined,
           target_module_id: resolvedTargetModId,
           new_session_title: resolvedNewSession || undefined,
-          folder: targetItems?.length ? undefined : targetFolder,
+          target_topic: resolvedTargetTopic || undefined,
+          folder: targetFolder.trim() || undefined,
           scope: resolvedScope,
           title: resolvedTitle || undefined,
           trail_id: trailId || undefined,
@@ -202,12 +241,13 @@ export function FolderImportModal({
     modeOverride?: 'internal' | 'split' | 'join',
     sessionOverride?: string,
     scopeOverride?: ImportScope,
+    topicOverride?: string,
   ) => {
     setError('');
     setScanning(true);
     try {
       const folderParts = targetFolder.replace(/["']/g, '').split(/[/\\]/).filter(Boolean);
-      const fallbackName = folderParts[folderParts.length - 1] || 'Nova Sessão';
+      const fallbackName = cleanFolderPrefix(folderParts[folderParts.length - 1] || 'Nova Sessão');
       const forcedTarget = Boolean(existingCourseId && sessionMode !== 'auto');
       const effectiveMode = forcedTarget ? 'internal' : modeOverride || nestedMode;
       const effectiveScope = existingCourseId ? 'course' : scopeOverride || importScope;
@@ -218,6 +258,12 @@ export function FolderImportModal({
           : existingCourseId && sessionMode === 'new'
             ? newSessionTitle.trim() || fallbackName
             : sessionTitle);
+      const effectiveTopic =
+        topicOverride !== undefined
+          ? topicOverride
+          : existingCourseId && sessionMode === 'existing'
+            ? targetTopic.trim()
+            : '';
       const res = await apiFetch<FolderScanTreeResponse>(
         '/api/admin/courses/scan-folder',
         {
@@ -227,6 +273,7 @@ export function FolderImportModal({
             scope: effectiveScope,
             nested_mode: effectiveMode,
             session_title: effectiveSession.trim() || 'Aulas',
+            target_topic: effectiveTopic || undefined,
           }),
         },
       );
@@ -236,11 +283,11 @@ export function FolderImportModal({
       if (!existingCourseId && !courseTitle.trim()) {
         const firstTitle = res.formations?.[0]?.courses?.[0]?.title;
         const parts = res.root.split(/[/\\]/).filter(Boolean);
-        setCourseTitle(firstTitle || parts[parts.length - 1] || 'Novo Curso');
+        setCourseTitle(firstTitle || cleanFolderPrefix(parts[parts.length - 1] || '') || 'Novo Curso');
       }
       if (existingCourseId && sessionMode === 'new' && !newSessionTitle.trim()) {
         const parts = res.root.split(/[/\\]/).filter(Boolean);
-        setNewSessionTitle(parts[parts.length - 1] || 'Nova Sessão');
+        setNewSessionTitle(cleanFolderPrefix(parts[parts.length - 1] || '') || 'Nova Sessão');
       }
     } catch (err) {
       setScanTree(null);
@@ -270,7 +317,7 @@ export function FolderImportModal({
       if (picked.cancelled || !picked.path) return;
       setFolder(picked.path);
       const parts = picked.path.split(/[/\\]/).filter(Boolean);
-      const inferredName = parts[parts.length - 1] || 'Novo Curso';
+      const inferredName = cleanFolderPrefix(parts[parts.length - 1] || '') || 'Novo Curso';
       if (!existingCourseId && !courseTitle.trim()) {
         setCourseTitle(inferredName);
       }
@@ -354,10 +401,11 @@ export function FolderImportModal({
                   type="button"
                   onClick={() => {
                     setSessionMode('existing');
+                    const nextModId = targetModuleId || modules[0]?.id || 0;
                     if (!targetModuleId && modules[0]) setTargetModuleId(modules[0].id);
                     if (folder.trim() && items.length > 0) {
-                      const mod = modules.find((m) => m.id === (targetModuleId || modules[0]?.id));
-                      void scanPath(folder, 'internal', mod?.title || 'Sessão');
+                      const mod = modules.find((m) => m.id === nextModId);
+                      void scanPath(folder, 'internal', mod?.title || 'Sessão', undefined, targetTopic);
                     }
                   }}
                   className={`rounded-xl border p-2.5 text-left text-xs transition ${
@@ -376,7 +424,7 @@ export function FolderImportModal({
                   onClick={() => {
                     setSessionMode('new');
                     if (folder.trim() && items.length > 0) {
-                      void scanPath(folder, 'internal', newSessionTitle.trim() || 'Nova Sessão');
+                      void scanPath(folder, 'internal', newSessionTitle.trim() || 'Nova Sessão', undefined, '');
                     }
                   }}
                   className={`rounded-xl border p-2.5 text-left text-xs transition ${
@@ -392,7 +440,14 @@ export function FolderImportModal({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSessionMode('auto')}
+                  onClick={() => {
+                    setSessionMode('auto');
+                    const nextNested = nestedMode === 'internal' ? 'split' : nestedMode;
+                    setNestedMode(nextNested);
+                    if (folder.trim() && items.length > 0) {
+                      void scanPath(folder, nextNested, undefined, undefined, '');
+                    }
+                  }}
                   className={`rounded-xl border p-2.5 text-left text-xs transition ${
                     sessionMode === 'auto'
                       ? 'border-[var(--accent)] bg-[var(--surface)] font-bold text-[var(--ink)] ring-1 ring-[var(--accent)]/40'
@@ -407,30 +462,80 @@ export function FolderImportModal({
               </div>
 
               {sessionMode === 'existing' && (
-                <label className="block space-y-1">
-                  <span className="text-xs font-semibold text-[var(--ink)]">
-                    Qual sessão receberá esta pasta? (subpastas viram Módulos Internos)
-                  </span>
-                  <select
-                    value={targetModuleId}
-                    onChange={(e) => {
-                      const nextId = Number(e.target.value);
-                      setTargetModuleId(nextId);
-                      const mod = modules.find((m) => m.id === nextId);
-                      if (mod) setSessionTitle(mod.title);
-                      if (folder.trim() && items.length > 0 && mod) {
-                        void scanPath(folder, 'internal', mod.title);
-                      }
-                    }}
-                    className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--ink)]"
-                  >
-                    {modules.map((m, idx) => (
-                      <option key={m.id} value={m.id}>
-                        Sessão {idx + 1}: {m.title}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-[var(--ink)]">
+                      Sessão / Módulo externo de destino *
+                    </span>
+                    <select
+                      value={targetModuleId}
+                      onChange={(e) => {
+                        const nextId = Number(e.target.value);
+                        setTargetModuleId(nextId);
+                        const mod = modules.find((m) => m.id === nextId);
+                        if (mod) setSessionTitle(mod.title);
+                        const validNextTopic = mod?.topics?.includes(targetTopic) ? targetTopic : '';
+                        setTargetTopic(validNextTopic);
+                        if (folder.trim() && items.length > 0 && mod) {
+                          void scanPath(folder, 'internal', mod.title, undefined, validNextTopic);
+                        }
+                      }}
+                      className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--ink)]"
+                    >
+                      {modules.length === 0 ? (
+                        <option value={0}>Nenhuma sessão encontrada — use "+ Criar Nova Sessão agora"</option>
+                      ) : (
+                        modules.map((m, idx) => (
+                          <option key={m.id} value={m.id}>
+                            Sessão {idx + 1}: {m.title}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-semibold text-[var(--ink)]">
+                      Sessão interna / Subpasta de destino (opcional)
+                    </span>
+                    <div className="flex flex-col gap-1.5">
+                      {availableModuleTopics.length > 0 && (
+                        <select
+                          value={availableModuleTopics.includes(targetTopic) ? targetTopic : '__custom__'}
+                          onChange={(e) => {
+                            const val = e.target.value === '__custom__' ? '' : e.target.value;
+                            setTargetTopic(val);
+                            const mod = modules.find((m) => m.id === targetModuleId);
+                            if (folder.trim() && items.length > 0 && mod) {
+                              void scanPath(folder, 'internal', mod.title, undefined, val);
+                            }
+                          }}
+                          className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--ink)]"
+                        >
+                          <option value="__custom__">Automático (usar subpastas da pasta / raiz)</option>
+                          {availableModuleTopics.map((t, idx) => (
+                            <option key={t} value={t}>
+                              {String(idx + 1).padStart(2, '0')} - {t}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <input
+                        type="text"
+                        value={targetTopic}
+                        onChange={(e) => setTargetTopic(e.target.value)}
+                        onBlur={() => {
+                          const mod = modules.find((m) => m.id === targetModuleId);
+                          if (folder.trim() && items.length > 0 && mod) {
+                            void scanPath(folder, 'internal', mod.title, undefined, targetTopic);
+                          }
+                        }}
+                        placeholder="Ex: Comece por aqui (vazio = detecta subpastas)"
+                        className="w-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--ink)]"
+                      />
+                    </div>
+                  </label>
+                </div>
               )}
 
               {sessionMode === 'new' && (

@@ -3649,7 +3649,8 @@ def _upsert_course_from_disk(
                     break
         if not l_existing:
             l_existing = connection.execute(
-                "SELECT * FROM lessons WHERE module_id=? AND title=?", (mod_id, item["title"])
+                "SELECT * FROM lessons WHERE module_id=? AND LOWER(TRIM(COALESCE(topic,'')))=LOWER(TRIM(?)) AND title=?",
+                (mod_id, topic_name, item["title"]),
             ).fetchone()
 
         if l_existing:

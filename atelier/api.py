@@ -123,6 +123,7 @@ from uploads import (
     clean_title_from_filename,
     find_matching_attachments,
     find_matching_transcript,
+    fs_is_dir,
     fs_is_file,
     fs_stat_size,
     local_file,
@@ -134,6 +135,7 @@ from uploads import (
     staged_uploads,
     store_upload,
     strip_numeric_prefix,
+    strip_win_long_prefix,
     track_upload,
     win_long_path,
 )
@@ -1764,10 +1766,27 @@ def api_delete_course(course_id):
     return jsonify(ok=True)
 
 
+def _canon_abs_str(path_val: Path | str) -> str:
+    return str(Path(os.path.abspath(strip_win_long_prefix(str(path_val)))))
+
+
+def _combine_topic_name(base_topic: str, sub_topic: str) -> str:
+    base_clean = " / ".join(p.strip() for p in str(base_topic or "").split("/") if p.strip())
+    sub_clean = " / ".join(p.strip() for p in str(sub_topic or "").split("/") if p.strip())
+    if not base_clean:
+        return sub_clean[:160]
+    if not sub_clean:
+        return base_clean[:160]
+    if sub_clean.casefold() == base_clean.casefold() or sub_clean.casefold().startswith(f"{base_clean.casefold()} / "):
+        return sub_clean[:160]
+    return f"{base_clean} / {sub_clean}"[:160]
+
+
 def _build_scanned_folder_items(
     folder: str,
     nested_mode: str = "split",
     session_title: str = "Aulas",
+    target_topic: str = "",
 ):
     root, videos = scan(folder)
     mode = nested_mode if nested_mode in {"internal", "split", "join"} else "split"
@@ -1787,6 +1806,7 @@ def _build_scanned_folder_items(
         else:
             module_name = parts[0]
             topic_name = " / ".join(parts[1:])
+        topic_name = _combine_topic_name(target_topic, topic_name)
         try:
             duration = inspect_video(path)
         except ValueError:
@@ -1796,13 +1816,13 @@ def _build_scanned_folder_items(
         items.append(
             {
                 "relative_path": str(path.relative_to(root)),
-                "video_path": str(path.resolve()),
+                "video_path": _canon_abs_str(path),
                 "title": strip_numeric_prefix(path.stem),
                 "module": module_name,
                 "topic": topic_name,
                 "duration": float(duration),
                 "has_transcript_file": bool(transcript_file),
-                "transcript_path": str(transcript_file.resolve()) if transcript_file else None,
+                "transcript_path": _canon_abs_str(transcript_file) if transcript_file else None,
                 "transcript_name": transcript_file.name if transcript_file else "",
                 "attachments": attachments,
             }
@@ -1851,13 +1871,24 @@ def api_scan_folder():
     scope = _field(data, "scope") or "auto"
     nested_mode = _field(data, "nested_mode") or "split"
     session_title = _field(data, "session_title") or "Aulas"
+    target_topic = _field(data, "target_topic")[:160]
     try:
         tree = scan_folder_tree(folder, scope=scope, nested_mode=nested_mode, session_title=session_title)
         if tree["detected_scope"] == "course":
-            root, items = _build_scanned_folder_items(
-                folder, nested_mode=nested_mode, session_title=session_title
-            )
-            tree["root"] = str(root)
+            try:
+                root, items = _build_scanned_folder_items(
+                    folder,
+                    nested_mode=nested_mode,
+                    session_title=session_title,
+                    target_topic=target_topic,
+                )
+            except ValueError:
+                c0 = tree["formations"][0]["courses"][0] if tree.get("formations") and tree["formations"][0].get("courses") else None
+                if not (c0 and c0.get("has_manifest")):
+                    raise
+                root = Path(folder.strip().strip('"').strip("'")).expanduser()
+                items = c0.get("items") or []
+            tree["root"] = _canon_abs_str(root)
             tree["items"] = items
             return jsonify(tree)
         return jsonify(tree)
@@ -1872,7 +1903,8 @@ def api_import_folder():
     course_id = _int_or_none(data.get("course_id"))
     target_module_id = _int_or_none(data.get("target_module_id"))
     new_session_title = _field(data, "new_session_title")[:255]
-    folder_input = _field(data, "folder")
+    target_topic = _field(data, "target_topic")[:160]
+    folder_input = _field(data, "folder").strip().strip('"').strip("'")
     scope = _field(data, "scope") or "auto"
     nested_mode = _field(data, "nested_mode") or "split"
     session_title = _field(data, "session_title") or "Aulas"
@@ -1908,13 +1940,16 @@ def api_import_folder():
                     formation_id=(res["formation_ids"][0] if res["formation_ids"] else None),
                 ), 201
 
-        root_hint = Path(folder_input).expanduser() if folder_input else None
+        root_hint = Path(strip_win_long_prefix(folder_input)).expanduser() if folder_input else None
         effective_mode = "internal" if (target_module_id or new_session_title) else nested_mode
         if new_session_title and not session_title:
             session_title = new_session_title
         if not items and folder_input:
             root_hint, items = _build_scanned_folder_items(
-                folder_input, nested_mode=effective_mode, session_title=session_title
+                folder_input,
+                nested_mode=effective_mode,
+                session_title=session_title,
+                target_topic=target_topic,
             )
         if not items:
             return jsonify(error="Nenhum vídeo selecionado para importar."), 400
@@ -1945,7 +1980,11 @@ def api_import_folder():
                 if not _trail_has_active_formation(trail_row):
                     return jsonify(error="Escolha uma trilha de uma formação ativa."), 400
                 section_id = _int_or_none(data.get("trail_section_id"))
-                source_folder_val = str(root_hint.resolve()) if (root_hint and not copy_files and root_hint.is_dir()) else ""
+                source_folder_val = (
+                    _canon_abs_str(root_hint)
+                    if (root_hint and not copy_files and fs_is_dir(root_hint))
+                    else ""
+                )
                 existing_course = None
                 if source_folder_val:
                     sf_key = norm_path_key(source_folder_val)
@@ -1991,13 +2030,17 @@ def api_import_folder():
 
             imported = 0
             touched_modules = set()
-            existing_course_lessons = connection.execute(
-                "SELECT id, module_id, title, video, transcript FROM lessons WHERE course=?",
-                (course_id,),
-            ).fetchall()
+            existing_course_lessons = [
+                dict(r)
+                for r in connection.execute(
+                    "SELECT id, module_id, topic, title, video, transcript FROM lessons WHERE course=?",
+                    (course_id,),
+                ).fetchall()
+            ]
             for item in items:
-                video_path = Path(str(item.get("video_path") or "")).expanduser()
-                if not video_path.is_absolute() or not fs_is_file(video_path):
+                raw_vpath = strip_win_long_prefix(str(item.get("video_path") or "").strip())
+                video_path = Path(raw_vpath).expanduser() if raw_vpath else None
+                if not video_path or not video_path.is_absolute() or not fs_is_file(video_path):
                     continue
                 lesson_title = str(item.get("title") or strip_numeric_prefix(video_path.stem)).strip()[:300]
                 if fixed_module_id:
@@ -2010,7 +2053,8 @@ def api_import_folder():
                     "UPDATE modules SET uid=? WHERE id=? AND (uid='' OR uid IS NULL)",
                     (uuid4().hex, module_id),
                 )
-                topic_name = str(item.get("topic") or "").strip()[:160]
+                raw_item_topic = str(item.get("topic") or "").strip()
+                topic_name = _combine_topic_name(target_topic, raw_item_topic) if (target_topic and fixed_module_id) else raw_item_topic[:160]
                 touched_modules.add(module_id)
                 if topic_name:
                     _ensure_module_topic(connection, module_id, topic_name)
@@ -2025,7 +2069,7 @@ def api_import_folder():
                         duration = 0
 
                 transcript = ""
-                explicit_transcript = str(item.get("transcript_path") or "").strip()
+                explicit_transcript = strip_win_long_prefix(str(item.get("transcript_path") or "").strip())
                 transcript_candidate = Path(explicit_transcript) if explicit_transcript else None
                 if not (transcript_candidate and fs_is_file(transcript_candidate)):
                     transcript_candidate = find_matching_transcript(video_path, root=root_hint)
@@ -2033,25 +2077,34 @@ def api_import_folder():
                     with open(win_long_path(transcript_candidate), "rb") as stream:
                         transcript = read_transcript(stream)
 
-                stored_video = str(video_path.resolve())
+                stored_video = _canon_abs_str(video_path)
                 if copy_files:
                     safe_stem = re.sub(r"[^\w. -]", "_", video_path.stem)[:120].strip(". ") or "video"
                     dest_video = MEDIA / f"{uuid4().hex}-{safe_stem}{video_path.suffix.lower()}"
-                    shutil.copy2(video_path, dest_video)
-                    stored_video = str(track_upload(dest_video).resolve())
+                    shutil.copy2(win_long_path(video_path), win_long_path(dest_video))
+                    stored_video = _canon_abs_str(track_upload(dest_video))
 
                 vkey = norm_path_key(stored_video)
                 matched_lesson = next(
                     (
                         lr for lr in existing_course_lessons
                         if lr["module_id"] == module_id
-                        and (
-                            (not copy_files and lr["video"] and norm_path_key(lr["video"]) == vkey)
-                            or ((lr["title"] or "").strip().casefold() == lesson_title.casefold())
-                        )
+                        and not copy_files
+                        and lr["video"]
+                        and norm_path_key(lr["video"]) == vkey
                     ),
                     None,
                 )
+                if not matched_lesson:
+                    matched_lesson = next(
+                        (
+                            lr for lr in existing_course_lessons
+                            if lr["module_id"] == module_id
+                            and (lr.get("topic") or "").strip().casefold() == topic_name.casefold()
+                            and (lr["title"] or "").strip().casefold() == lesson_title.casefold()
+                        ),
+                        None,
+                    )
                 if matched_lesson:
                     lesson_id = matched_lesson["id"]
                     connection.execute(
@@ -2061,6 +2114,9 @@ def api_import_folder():
                            WHERE id=?""",
                         (module_name, topic_name, lesson_title, stored_video, transcript, transcript, duration, duration, lesson_id),
                     )
+                    matched_lesson["topic"] = topic_name
+                    matched_lesson["title"] = lesson_title
+                    matched_lesson["video"] = stored_video
                 else:
                     lesson_id = connection.execute(
                         """INSERT INTO lessons(course, section, title, video, transcript, prompt, tasks,
@@ -2080,17 +2136,27 @@ def api_import_folder():
                             module_id,
                         ),
                     ).lastrowid
+                    existing_course_lessons.append(
+                        {
+                            "id": lesson_id,
+                            "module_id": module_id,
+                            "topic": topic_name,
+                            "title": lesson_title,
+                            "video": stored_video,
+                            "transcript": transcript,
+                        }
+                    )
                 existing_att_keys = {
                     norm_path_key(r["path"])
                     for r in connection.execute("SELECT path FROM resources WHERE lesson=?", (lesson_id,)).fetchall()
                     if r["path"]
                 }
                 for asset in find_matching_attachments(video_path, matched_transcript=transcript_candidate):
-                    asset_dest = str(asset.resolve())
+                    asset_dest = _canon_abs_str(asset)
                     if copy_files:
                         copied_asset = MEDIA / uuid4().hex
-                        shutil.copy2(asset, copied_asset)
-                        asset_dest = str(track_upload(copied_asset).resolve())
+                        shutil.copy2(win_long_path(asset), win_long_path(copied_asset))
+                        asset_dest = _canon_abs_str(track_upload(copied_asset))
                     if norm_path_key(asset_dest) not in existing_att_keys:
                         connection.execute(
                             "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",

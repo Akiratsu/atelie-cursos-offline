@@ -431,6 +431,7 @@ export function AdminPage() {
   const [folderImportOpen, setFolderImportOpen] = useState(false);
   const [folderImportCourseId, setFolderImportCourseId] = useState<number | null>(null);
   const [folderImportDefaultModuleId, setFolderImportDefaultModuleId] = useState<number | null>(null);
+  const [folderImportDefaultTopic, setFolderImportDefaultTopic] = useState<string | null>(null);
   const [folderImportCreateNewSession, setFolderImportCreateNewSession] = useState(false);
 
   // Categories, Editing Focus Area (Individual / Multi), & Guided Trail creation/editing
@@ -1343,6 +1344,7 @@ export function AdminPage() {
                   onOpenFolderImport={(cid, opts) => {
                     setFolderImportCourseId(cid);
                     setFolderImportDefaultModuleId(opts?.moduleId || null);
+                    setFolderImportDefaultTopic(opts?.topic || null);
                     setFolderImportCreateNewSession(Boolean(opts?.createNewSession));
                     setFolderImportOpen(true);
                   }}
@@ -2134,6 +2136,7 @@ export function AdminPage() {
                         onClick={() => {
                           setFolderImportCourseId(null);
                           setFolderImportDefaultModuleId(null);
+                          setFolderImportDefaultTopic(null);
                           setFolderImportCreateNewSession(false);
                           setFolderImportOpen(true);
                         }}
@@ -2376,6 +2379,7 @@ export function AdminPage() {
                 onOpenFolderImport={(opts) => {
                   setFolderImportCourseId(activeCourse.id);
                   setFolderImportDefaultModuleId(opts?.moduleId || null);
+                  setFolderImportDefaultTopic(opts?.topic || null);
                   setFolderImportCreateNewSession(Boolean(opts?.createNewSession));
                   setFolderImportOpen(true);
                 }}
@@ -2702,6 +2706,7 @@ export function AdminPage() {
         open={folderImportOpen}
         existingCourseId={folderImportCourseId}
         defaultModuleId={folderImportDefaultModuleId}
+        defaultTopic={folderImportDefaultTopic}
         defaultCreateNewSession={folderImportCreateNewSession}
         defaultTrailId={activeTrail?.id || null}
         trails={catalog.trails}

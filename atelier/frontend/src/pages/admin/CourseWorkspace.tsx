@@ -280,7 +280,7 @@ interface SortableModuleCardProps {
   totalModules: number;
   lessons: LessonDetail[];
   onAddLesson: (moduleId: number, defaultTopic?: string) => void;
-  onImportFolder: (moduleId: number) => void;
+  onImportFolder: (moduleId: number, topicName?: string) => void;
   onEditLesson: (lesson: LessonDetail) => void;
   onDeleteLesson: (lesson: LessonDetail) => void;
   onWhisperLesson: (lesson: LessonDetail) => void;
@@ -998,8 +998,16 @@ function SortableModuleCard({
                       </button>
                       <button
                         type="button"
+                        onClick={() => onImportFolder(module.id, topicName)}
+                        className="ml-1 inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                        title="Importar pasta do PC direto para este módulo interno"
+                      >
+                        <FolderUp className="h-3 w-3 text-[var(--accent)]" /> Pasta
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => onAddLesson(module.id, topicName)}
-                        className="ml-1 inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-[11px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-[11px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
                       >
                         <Plus className="h-3 w-3" /> Aula aqui
                       </button>
@@ -1132,7 +1140,7 @@ function SortableModuleCard({
 interface CourseWorkspaceProps {
   courseId: number;
   onEditCourse: () => void;
-  onOpenFolderImport: (opts?: { moduleId?: number; createNewSession?: boolean }) => void;
+  onOpenFolderImport: (opts?: { moduleId?: number; topic?: string; createNewSession?: boolean }) => void;
   onDeleteCourse: () => void;
   onCatalogChanged: () => void;
 }
@@ -1634,7 +1642,9 @@ export function CourseWorkspace({
                   setDefaultTopic(topicName || '');
                   setLessonModalOpen(true);
                 }}
-                onImportFolder={(modId) => onOpenFolderImport({ moduleId: modId })}
+                onImportFolder={(modId, topicName) =>
+                  onOpenFolderImport({ moduleId: modId, topic: topicName })
+                }
                 onEditLesson={(lesson) => {
                   setEditingLesson(lesson);
                   setDefaultModuleId(lesson.module_id);

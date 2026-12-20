@@ -2797,6 +2797,133 @@ class ExplorerHierarchyFlow(unittest.TestCase):
             self.assertIn("uXjVKl9M9_Q=/", st2["lesson"]["description"])
             self.assertEqual(len(st2["lesson"]["tasks_items"][0]["options"]), 2)
 
+    def test_folder_import_internal_sessions_target_topic_and_long_paths(self):
+        from uploads import win_long_path
+
+        helper = FilesystemTruthFlow()
+        tmp_dir = Path(tempfile.mkdtemp())
+        try:
+            root = tmp_dir
+            data = root / "data"
+            data.mkdir()
+            _app, client, headers = helper._boot_client(data)
+
+            fid = client.post(
+                "/api/admin/formations",
+                json={"title": "Formação Teste", "category": "formacao"},
+                headers=headers,
+            ).get_json()["id"]
+            tid = client.post(
+                "/api/admin/trails",
+                json={"formation_id": fid, "title": "Geral"},
+                headers=headers,
+            ).get_json()["id"]
+            vid_bytes = self._make_sample_video_bytes(root)
+
+            # 1. Course folder with duplicate filenames ("01 - Intro.mp4") across two internal sessions
+            course_src = root / "Curso Sessoes Internas"
+            (course_src / "01 - Comece por aqui").mkdir(parents=True)
+            (course_src / "02 - Fundamentos").mkdir(parents=True)
+            (course_src / "01 - Comece por aqui" / "01 - Intro.mp4").write_bytes(vid_bytes)
+            (course_src / "02 - Fundamentos" / "01 - Intro.mp4").write_bytes(vid_bytes)
+
+            scan_res = client.post(
+                "/api/admin/courses/scan-folder",
+                json={"folder": str(course_src), "nested_mode": "internal", "session_title": "Aulas"},
+                headers=headers,
+            )
+            self.assertEqual(scan_res.status_code, 200)
+            scanned_items = scan_res.get_json()["items"]
+            self.assertEqual(len(scanned_items), 2)
+            self.assertEqual([it["topic"] for it in scanned_items], ["Comece por aqui", "Fundamentos"])
+
+            # Import passing both `items` and `folder` -> keeps source_folder + preserves both Intro lessons
+            imp_res = client.post(
+                "/api/admin/courses/import-folder",
+                json={
+                    "folder": str(course_src),
+                    "title": "Curso Sessoes Internas",
+                    "trail_id": tid,
+                    "nested_mode": "internal",
+                    "session_title": "Aulas",
+                    "items": scanned_items,
+                },
+                headers=headers,
+            )
+            self.assertEqual(imp_res.status_code, 201)
+            cid = imp_res.get_json()["course_id"]
+
+            # Re-import same folder -> idempotent (still 2 lessons, does NOT collide across internal topics!)
+            reimp_res = client.post(
+                "/api/admin/courses/import-folder",
+                json={
+                    "folder": str(course_src),
+                    "title": "Curso Sessoes Internas",
+                    "trail_id": tid,
+                    "nested_mode": "internal",
+                    "session_title": "Aulas",
+                },
+                headers=headers,
+            )
+            self.assertEqual(reimp_res.status_code, 201)
+            det = client.get(f"/api/admin/courses/{cid}", headers=headers).get_json()
+            self.assertEqual(len(det["lessons"]), 2)
+            self.assertTrue(bool(det["course"]["source_folder"]))
+            mod_id = det["modules"][0]["id"]
+
+            # 2. Import folder into an existing module + explicit target_topic (nested >260 chars long path!)
+            long_base = root / ("SegmentoMuitoLongoParaTestarCaminhoWindows_" * 3) / ("SubNivelExtraLongo_" * 3)
+            flat_folder = long_base / "03 - Extras"
+            (flat_folder / "Subparte").mkdir(parents=True, exist_ok=True)
+            v1 = flat_folder / "01 - Guia Extra.mp4"
+            v2 = flat_folder / "Subparte" / "02 - Aprofundamento.mp4"
+            with open(win_long_path(v1), "wb") as f:
+                f.write(vid_bytes)
+            with open(win_long_path(v2), "wb") as f:
+                f.write(vid_bytes)
+
+            self.assertGreater(len(str(v2)), 260)
+
+            scan_target = client.post(
+                "/api/admin/courses/scan-folder",
+                json={
+                    "folder": str(flat_folder),
+                    "nested_mode": "internal",
+                    "session_title": "Aulas",
+                    "target_topic": "Comece por aqui",
+                },
+                headers=headers,
+            )
+            self.assertEqual(scan_target.status_code, 200)
+            target_items = scan_target.get_json()["items"]
+            self.assertEqual(
+                [it["topic"] for it in target_items],
+                ["Comece por aqui", "Comece por aqui / Subparte"],
+            )
+
+            imp_topic = client.post(
+                "/api/admin/courses/import-folder",
+                json={
+                    "course_id": cid,
+                    "target_module_id": mod_id,
+                    "target_topic": "Comece por aqui",
+                    "folder": str(flat_folder),
+                },
+                headers=headers,
+            )
+            self.assertEqual(imp_topic.status_code, 201)
+            self.assertEqual(imp_topic.get_json()["imported"], 2)
+
+            det_after = client.get(f"/api/admin/courses/{cid}", headers=headers).get_json()
+            self.assertEqual(len(det_after["lessons"]), 4)
+            topics_after = [l["topic"] for l in det_after["lessons"]]
+            self.assertIn("Comece por aqui", topics_after)
+            self.assertIn("Comece por aqui / Subparte", topics_after)
+            self.assertTrue(all(l["video_exists"] for l in det_after["lessons"]))
+        finally:
+            shutil.rmtree(win_long_path(tmp_dir), ignore_errors=True)
+
+
 
 
 

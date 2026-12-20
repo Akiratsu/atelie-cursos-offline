@@ -21,7 +21,7 @@ interface WorkbenchPanelProps {
   onEditCourseModal: (course: CourseSummary) => void;
   onOpenFolderImport: (
     courseId: number,
-    opts?: { moduleId?: number; createNewSession?: boolean },
+    opts?: { moduleId?: number; topic?: string; createNewSession?: boolean },
   ) => void;
   onDeleteCourse: (course: CourseSummary) => void;
   onCatalogChanged: () => void;
