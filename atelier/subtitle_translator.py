@@ -627,6 +627,240 @@ def delete_subtitles_bulk(
     }
 
 
+def _strip_existing_lang_suffix(file_stem: str, video_stem: str) -> str:
+    """Return the clean base stem without a trailing language tag (e.g. '01 - Aula.en' -> '01 - Aula')."""
+    if video_stem and file_stem.casefold() == video_stem.casefold():
+        return video_stem
+    if video_stem:
+        v_cf = video_stem.casefold()
+        f_cf = file_stem.casefold()
+        for sep in (".", "_", "-"):
+            pref = f"{v_cf}{sep}"
+            if f_cf.startswith(pref):
+                tail = file_stem[len(pref) :].strip("._- []()")
+                if tail and len(tail) <= 15 and " " not in tail:
+                    return video_stem
+    cleaned = re.sub(
+        r"[\.\s_\-\[\(](?:pt[-_]?br|en[-_]?us|en[-_]?gb|es[-_]?es|es[-_]?la|pt|en|es|fr|de|it|ja|jp|ko|kr|zh|ru|por|eng|spa|fre|fra|ger|deu|ita|jpn|kor|zho|rus)[\]\)]?\s*$",
+        "",
+        file_stem,
+        flags=re.IGNORECASE,
+    ).strip("._- ")
+    return cleaned or file_stem
+
+
+def _resolve_retag_target_path(fpath: Path, video_stem: str, new_lang: str) -> Path:
+    """Build the renamed subtitle path in the exact same directory (preserves external source folder or Acervo)."""
+    clean_lang = _normalize_lang_code(new_lang)
+    if not clean_lang or clean_lang == "auto":
+        raise ValueError("Informe um código de idioma válido (ex: pt, en, es).")
+    clean_lang = re.sub(r"[^a-z0-9_-]", "", clean_lang.lower())[:8]
+    base_stem = _strip_existing_lang_suffix(fpath.stem, video_stem)
+    return fpath.with_name(f"{base_stem}.{clean_lang}{fpath.suffix.lower()}")
+
+
+def retag_lesson_subtitle_track(
+    connection,
+    lesson_id: int,
+    *,
+    track_path: str = "",
+    track_name: str = "",
+    new_lang: str = "pt",
+    overwrite: bool = False,
+    media_dir: Path | None = None,
+) -> dict:
+    """Rename a single subtitle file on disk (in Acervo or original source folder) to update its language tag."""
+    from fs_sync import infer_course_source_folder, write_course_manifest
+
+    lrow = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if not lrow:
+        raise ValueError("Aula não encontrada.")
+    vpath_str = (lrow["video"] or "").strip()
+    vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str))) if vpath_str else None
+    course_dir = infer_course_source_folder(connection, lrow["course"], media_dir) if media_dir else None
+    tracks = detect_lesson_subtitle_tracks(lrow, course_dir=course_dir)
+
+    req_key = norm_path_key(track_path) if track_path else ""
+    matched = None
+    for tr in tracks:
+        if req_key and norm_path_key(tr["path"]) == req_key:
+            matched = tr
+            break
+        if track_name and tr["name"].casefold() == track_name.strip().casefold():
+            matched = tr
+            break
+    if not matched:
+        raise ValueError("Arquivo de legenda não encontrado para esta aula.")
+
+    fpath = Path(matched["path"])
+    if not os.path.isfile(win_long_path(fpath)):
+        raise ValueError("Arquivo de legenda não existe mais no disco.")
+
+    resolved_lang = _normalize_lang_code(new_lang)
+    if resolved_lang == "auto" or not resolved_lang:
+        resolved_lang = _detect_lang_from_subtitle_file(fpath)
+        if not resolved_lang:
+            raise ValueError("Não foi possível detectar o idioma automaticamente pelo texto desta legenda.")
+
+    dest = _resolve_retag_target_path(fpath, vp.stem if vp else "", resolved_lang)
+    old_name = fpath.name
+    if norm_path_key(fpath) == norm_path_key(dest):
+        return {
+            "renamed": False,
+            "old_name": old_name,
+            "new_name": dest.name,
+            "new_lang": resolved_lang,
+            "tracks": detect_lesson_subtitle_tracks(lrow, course_dir=course_dir),
+        }
+
+    # Handle case-only or existing target conflict safely
+    same_ci = str(fpath).casefold() == str(dest).casefold()
+    if os.path.exists(win_long_path(dest)) and not same_ci:
+        if not overwrite:
+            raise ValueError(
+                f"Já existe uma legenda com o nome '{dest.name}'. Ative 'Sobrescrever se já existir' ou exclua o arquivo duplicado antes."
+            )
+        os.unlink(win_long_path(dest))
+
+    os.replace(win_long_path(fpath), win_long_path(dest))
+
+    # Resync DB transcript with best matching track after retag
+    if vp and os.path.isfile(win_long_path(vp)):
+        best = find_matching_transcript(vp, root=course_dir)
+        if best and os.path.isfile(win_long_path(best)):
+            try:
+                with open(win_long_path(best), "rb") as stream:
+                    connection.execute("UPDATE lessons SET transcript=? WHERE id=?", (read_transcript(stream), lesson_id))
+            except (OSError, ValueError):
+                pass
+
+    if media_dir:
+        write_course_manifest(connection, lrow["course"], media_dir=media_dir)
+
+    l_fresh = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    return {
+        "renamed": True,
+        "old_name": old_name,
+        "new_name": dest.name,
+        "new_path": str(dest),
+        "new_lang": resolved_lang,
+        "tracks": detect_lesson_subtitle_tracks(l_fresh, course_dir=course_dir),
+    }
+
+
+def retag_subtitles_bulk(
+    connection,
+    *,
+    lesson_ids: list[int] | None = None,
+    course_id: int | None = None,
+    from_lang: str = "all",
+    to_lang: str = "auto",
+    overwrite: bool = False,
+    media_dir: Path | None = None,
+) -> dict:
+    """Bulk-rename subtitle language tags in place (Acervo or external source folders)."""
+    from fs_sync import infer_course_source_folder, write_course_manifest
+
+    if lesson_ids:
+        placeholders = ",".join("?" for _ in lesson_ids)
+        rows = connection.execute(
+            f"SELECT * FROM lessons WHERE id IN ({placeholders})",
+            tuple(int(i) for i in lesson_ids),
+        ).fetchall()
+    elif course_id is not None:
+        rows = connection.execute(
+            "SELECT * FROM lessons WHERE course=?",
+            (int(course_id),),
+        ).fetchall()
+    else:
+        raise ValueError("Informe aulas ou curso para alterar a sigla das legendas.")
+
+    norm_from = _normalize_lang_code(from_lang) if from_lang else "all"
+    norm_to = _normalize_lang_code(to_lang) if to_lang else "auto"
+    if norm_to == "all":
+        norm_to = "auto"
+
+    course_dirs: dict[int, Path | None] = {}
+    affected_courses: set[int] = set()
+    renamed: list[dict] = []
+    conflicts: list[str] = []
+    skipped = 0
+
+    for lrow in rows:
+        cid = int(lrow["course"])
+        if cid not in course_dirs:
+            course_dirs[cid] = infer_course_source_folder(connection, cid, media_dir) if media_dir else None
+        cdir = course_dirs[cid]
+        vpath_str = (lrow["video"] or "").strip()
+        vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str))) if vpath_str else None
+        tracks = [t for t in detect_lesson_subtitle_tracks(lrow, course_dir=cdir) if t["ext"] in {".srt", ".vtt"}]
+        lesson_changed = False
+
+        for tr in tracks:
+            tr_lang = _normalize_lang_code(tr.get("lang") or "")
+            if tr_lang == "auto":
+                tr_lang = ""
+            if norm_from not in {"", "all", "auto"} and tr_lang != norm_from:
+                skipped += 1
+                continue
+            fpath = Path(tr["path"])
+            if not os.path.isfile(win_long_path(fpath)):
+                skipped += 1
+                continue
+
+            # For explicit 'to_lang', use it; for 'auto', inspect file content directly!
+            if norm_to == "auto":
+                target_lg = _detect_lang_from_subtitle_file(fpath)
+                if not target_lg:
+                    skipped += 1
+                    continue
+            else:
+                target_lg = norm_to
+
+            dest = _resolve_retag_target_path(fpath, vp.stem if vp else "", target_lg)
+            if norm_path_key(fpath) == norm_path_key(dest):
+                skipped += 1
+                continue
+
+            same_ci = str(fpath).casefold() == str(dest).casefold()
+            if os.path.exists(win_long_path(dest)) and not same_ci:
+                if not overwrite:
+                    conflicts.append(f"{fpath.name} -> {dest.name} (já existe)")
+                    skipped += 1
+                    continue
+                os.unlink(win_long_path(dest))
+
+            os.replace(win_long_path(fpath), win_long_path(dest))
+            renamed.append({"lesson_id": lrow["id"], "old_name": fpath.name, "new_name": dest.name, "new_lang": target_lg})
+            lesson_changed = True
+
+        if lesson_changed:
+            if vp and os.path.isfile(win_long_path(vp)):
+                best = find_matching_transcript(vp, root=cdir)
+                if best and os.path.isfile(win_long_path(best)):
+                    try:
+                        with open(win_long_path(best), "rb") as stream:
+                            connection.execute(
+                                "UPDATE lessons SET transcript=? WHERE id=?",
+                                (read_transcript(stream), lrow["id"]),
+                            )
+                    except (OSError, ValueError):
+                        pass
+            affected_courses.add(cid)
+
+    if media_dir:
+        for cid in affected_courses:
+            write_course_manifest(connection, cid, media_dir=media_dir)
+
+    return {
+        "renamed_count": len(renamed),
+        "renamed": renamed[:50],
+        "skipped_count": skipped,
+        "conflicts": conflicts[:20],
+        "affected_lessons": len({r["lesson_id"] for r in renamed}),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Providers
 # ---------------------------------------------------------------------------

@@ -101,6 +101,11 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
   const [enqueuing, setEnqueuing] = useState(false);
   const [deletingBulk, setDeletingBulk] = useState(false);
   const [deleteLangFilter, setDeleteLangFilter] = useState<string>('all');
+  const [retagging, setRetagging] = useState(false);
+  const [retagFromLang, setRetagFromLang] = useState<string>('all');
+  const [retagToLang, setRetagToLang] = useState<string>('pt');
+  const [retagOverwrite, setRetagOverwrite] = useState(false);
+  const [editingTrackKey, setEditingTrackKey] = useState<string | null>(null);
   const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState<{
     scope: 'selected' | 'course';
     lang: string;
@@ -302,6 +307,89 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
       notify(err instanceof ApiError ? err.message : 'Erro ao excluir legendas em massa.', 'error');
     } finally {
       setDeletingBulk(false);
+    }
+  };
+
+  const handleRetagTrack = async (
+    lessonId: number,
+    trackPath: string,
+    trackName: string,
+    newLang: string,
+  ) => {
+    setRetagging(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        renamed: boolean;
+        old_name: string;
+        new_name: string;
+        new_lang: string;
+      }>(`/api/admin/subtitles/lesson/${lessonId}/retag`, {
+        method: 'POST',
+        body: JSON.stringify({
+          track_path: trackPath,
+          track_name: trackName,
+          new_lang: newLang,
+          overwrite: retagOverwrite,
+        }),
+      });
+      setEditingTrackKey(null);
+      if (res.renamed) {
+        notify(`Sigla alterada: ${res.old_name} → ${res.new_name}`, 'success');
+      } else {
+        notify(`Legenda já está marcada como ${res.new_lang.toUpperCase()}.`, 'info');
+      }
+      if (selectedCourseId) await loadCourseTree(selectedCourseId);
+      onCatalogChanged();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao alterar sigla da legenda.', 'error');
+    } finally {
+      setRetagging(false);
+    }
+  };
+
+  const handleRetagBulk = async (scope: 'selected' | 'course') => {
+    setRetagging(true);
+    try {
+      const body: Record<string, unknown> = {
+        from_lang: retagFromLang,
+        to_lang: retagToLang,
+        overwrite: retagOverwrite,
+      };
+      if (scope === 'selected') body.lesson_ids = Array.from(selectedLessonIds);
+      else body.course_id = selectedCourseId;
+      const res = await apiFetch<{
+        ok: boolean;
+        renamed_count: number;
+        skipped_count: number;
+        conflicts: string[];
+        affected_lessons: number;
+      }>('/api/admin/subtitles/retag-bulk', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      if (res.renamed_count > 0) {
+        const conflictMsg = res.conflicts?.length
+          ? ` (${res.conflicts.length} conflito(s) ignorado(s))`
+          : '';
+        notify(
+          `${res.renamed_count} legenda(s) renomeada(s) em ${res.affected_lessons} aula(s)${conflictMsg}.`,
+          'success',
+        );
+      } else if (res.conflicts?.length) {
+        notify(
+          `Nenhuma alterada — ${res.conflicts.length} conflito(s) já existem (${res.conflicts[0]}).`,
+          'info',
+        );
+      } else {
+        notify('Nenhuma legenda elegível para alterar sigla.', 'info');
+      }
+      if (selectedCourseId) await loadCourseTree(selectedCourseId);
+      onCatalogChanged();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao alterar siglas em massa.', 'error');
+    } finally {
+      setRetagging(false);
     }
   };
 
@@ -1352,6 +1440,75 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
           </div>
         </div>
 
+        {/* Bulk / Selective Subtitle Language Retag Bar (fix EN -> PT etc. directly in Acervo or source folder) */}
+        {selectedCourseId > 0 && (presentCourseLangs.length > 0 || courseStats.original > 0 || courseStats.translated > 0) && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <Languages className="h-3.5 w-3.5 text-amber-400" />
+              <span className="font-semibold text-[var(--ink)]">Corrigir sigla:</span>
+              <select
+                value={retagFromLang}
+                onChange={(e) => setRetagFromLang(e.target.value)}
+                aria-label="Idioma atual da sigla"
+                className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-[11px] font-semibold text-[var(--ink)]"
+              >
+                <option value="all">Qualquer sigla</option>
+                {presentCourseLangs.map((lg) => (
+                  <option key={lg} value={lg}>
+                    De {lg.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[var(--muted)]">→</span>
+              <select
+                value={retagToLang}
+                onChange={(e) => setRetagToLang(e.target.value)}
+                aria-label="Nova sigla do idioma"
+                className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2 py-1 text-[11px] font-semibold text-[var(--ink)]"
+              >
+                <option value="auto">Auto-detectar conteúdo</option>
+                {languages.map((lg) => (
+                  <option key={lg.code} value={lg.code}>
+                    Para {lg.code.toUpperCase()} ({lg.label.split(' ')[0]})
+                  </option>
+                ))}
+              </select>
+              <label className="ml-1 inline-flex cursor-pointer items-center gap-1 text-[10px] text-[var(--muted)]">
+                <input
+                  type="checkbox"
+                  checked={retagOverwrite}
+                  onChange={(e) => setRetagOverwrite(e.target.checked)}
+                  className="h-3 w-3 accent-amber-500"
+                />
+                Sobrescrever conflitos
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedIdsArray.length > 0 && (
+                <button
+                  type="button"
+                  disabled={retagging}
+                  onClick={() => void handleRetagBulk('selected')}
+                  className="inline-flex items-center gap-1 rounded-lg border border-amber-500/45 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-300 hover:bg-amber-500/25 disabled:opacity-50"
+                >
+                  <Languages className="h-3 w-3" />
+                  Corrigir selecionadas ({selectedIdsArray.length})
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={retagging}
+                onClick={() => void handleRetagBulk('course')}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-[var(--surface)] px-2.5 py-1 text-[11px] font-semibold text-amber-400 hover:bg-amber-500/15 disabled:opacity-50"
+                title="Renomeia os arquivos .srt/.vtt diretamente na pasta onde o vídeo está (Acervo ou pasta origem externa)"
+              >
+                <Languages className="h-3 w-3" />
+                {retagging ? 'Renomeando...' : 'Corrigir no curso'}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Bulk / Selective Subtitle Deletion Bar */}
         {selectedCourseId > 0 && (presentCourseLangs.length > 0 || courseStats.original > 0 || courseStats.translated > 0) && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/25 bg-red-500/5 px-3.5 py-2.5 text-xs">
@@ -1652,25 +1809,59 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                                     ? 'Legenda original'
                                     : 'Traduzido'}
                               </span>
-                              {lesson.tracks.map((tr) => (
-                                <span
-                                  key={tr.path}
-                                  className="inline-flex items-center gap-1 rounded bg-[var(--bg)] pl-1.5 pr-1 py-0.5 font-mono text-[10px] text-[var(--ink)]"
-                                >
-                                  <span>
-                                    {tr.lang ? `${tr.lang.toUpperCase()} (${tr.ext})` : tr.name}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    title={`Excluir legenda ${tr.name}`}
-                                    aria-label={`Excluir legenda ${tr.name}`}
-                                    onClick={() => void handleDeleteTrack(lesson.id, tr.path, tr.name)}
-                                    className="rounded p-0.5 text-[var(--muted)] hover:bg-red-500/20 hover:text-[var(--danger)]"
+                              {lesson.tracks.map((tr) => {
+                                const isEditingThis = editingTrackKey === tr.path;
+                                return (
+                                  <span
+                                    key={tr.path}
+                                    className="inline-flex items-center gap-1 rounded bg-[var(--bg)] pl-1.5 pr-1 py-0.5 font-mono text-[10px] text-[var(--ink)]"
                                   >
-                                    <Trash2 className="h-2.5 w-2.5" />
-                                  </button>
-                                </span>
-                              ))}
+                                    {isEditingThis ? (
+                                      <select
+                                        autoFocus
+                                        disabled={retagging}
+                                        defaultValue={tr.lang || 'pt'}
+                                        onBlur={() => setEditingTrackKey(null)}
+                                        onChange={(e) => {
+                                          void handleRetagTrack(
+                                            lesson.id,
+                                            tr.path,
+                                            tr.name,
+                                            e.target.value,
+                                          );
+                                        }}
+                                        aria-label={`Alterar idioma de ${tr.name}`}
+                                        className="rounded border border-[var(--accent)] bg-[var(--surface)] px-1 py-0 text-[10px] font-bold text-[var(--ink)] outline-none"
+                                      >
+                                        <option value="auto">AUTO</option>
+                                        {languages.map((lg) => (
+                                          <option key={lg.code} value={lg.code}>
+                                            {lg.code.toUpperCase()}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        title={`Clique para alterar a sigla do idioma (${tr.name})`}
+                                        onClick={() => setEditingTrackKey(tr.path)}
+                                        className="rounded px-0.5 font-mono font-semibold text-[var(--ink)] transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                                      >
+                                        {tr.lang ? `${tr.lang.toUpperCase()} (${tr.ext})` : tr.name}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      title={`Excluir legenda ${tr.name}`}
+                                      aria-label={`Excluir legenda ${tr.name}`}
+                                      onClick={() => void handleDeleteTrack(lesson.id, tr.path, tr.name)}
+                                      className="rounded p-0.5 text-[var(--muted)] hover:bg-red-500/20 hover:text-[var(--danger)]"
+                                    >
+                                      <Trash2 className="h-2.5 w-2.5" />
+                                    </button>
+                                  </span>
+                                );
+                              })}
                               {lesson.tracks.length === 0 && lesson.has_timed_transcript && (
                                 <span className="inline-flex items-center gap-1 rounded bg-[var(--bg)] pl-1.5 pr-1 py-0.5 text-[10px] text-[var(--ink)]">
                                   <span>Legenda salva no banco</span>

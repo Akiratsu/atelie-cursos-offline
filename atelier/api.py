@@ -116,6 +116,8 @@ from subtitle_translator import (
     install_argos_package,
     list_argos_available_packages,
     list_argos_installed_packages,
+    retag_lesson_subtitle_track,
+    retag_subtitles_bulk,
     save_lesson_subtitle_track_file,
     test_translation_provider,
 )
@@ -2167,7 +2169,31 @@ def api_import_folder():
                         )
                         existing_att_keys.add(norm_path_key(asset_dest))
                 if copy_files:
+                    # Copy ALL matching .srt/.vtt tracks alongside the materialized video (preserving multi-language tags)
+                    from uploads import find_all_matching_transcripts
                     materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
+                    l_fresh_row = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+                    c_fresh_row = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
+                    copied_tagged = 0
+                    for sub_src in find_all_matching_transcripts(video_path, root=root_hint):
+                        if sub_src.suffix.lower() in {".srt", ".vtt"} and fs_is_file(sub_src):
+                            try:
+                                with open(win_long_path(sub_src), "rb") as s_fh:
+                                    dest_sub = save_lesson_subtitle_track_file(
+                                        l_fresh_row, c_fresh_row, MEDIA, s_fh.read(), sub_src.name
+                                    )
+                                    if dest_sub and dest_sub.stem.casefold() != Path(l_fresh_row["video"]).stem.casefold():
+                                        copied_tagged += 1
+                            except OSError:
+                                pass
+                    if copied_tagged > 0 and (l_fresh_row["video"] or "").strip():
+                        vp_mat = Path(strip_win_long_prefix(l_fresh_row["video"]))
+                        untagged_srt = vp_mat.with_suffix(".srt")
+                        if os.path.isfile(win_long_path(untagged_srt)):
+                            try:
+                                os.unlink(win_long_path(untagged_srt))
+                            except OSError:
+                                pass
                 imported += 1
 
             write_course_manifest(connection, course_id, media_dir=MEDIA)
@@ -4747,6 +4773,65 @@ def api_subtitle_delete_bulk():
                 lang_filter=lang_filter,
                 langs=langs,
                 clear_db=clear_db,
+                media_dir=MEDIA,
+            )
+        return jsonify(ok=True, **res)
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/subtitles/lesson/<int:lesson_id>/retag")
+@api_root_only
+def api_subtitle_retag_lesson_track(lesson_id):
+    get("lessons", lesson_id)
+    data = _payload()
+    track_path = _field(data, "track_path")
+    track_name = _field(data, "track_name")
+    new_lang = _field(data, "new_lang") or "auto"
+    overwrite = bool(data.get("overwrite", False))
+    try:
+        with db() as connection:
+            res = retag_lesson_subtitle_track(
+                connection,
+                lesson_id,
+                track_path=track_path,
+                track_name=track_name,
+                new_lang=new_lang,
+                overwrite=overwrite,
+                media_dir=MEDIA,
+            )
+        return jsonify(ok=True, **res)
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/subtitles/retag-bulk")
+@api_root_only
+def api_subtitle_retag_bulk():
+    data = _payload()
+    course_id = _int_or_none(data.get("course_id"))
+    raw_lesson_ids = data.get("lesson_ids")
+    lesson_ids = [
+        int(x) for x in raw_lesson_ids
+        if isinstance(raw_lesson_ids, list) and str(x).isdigit()
+    ] if isinstance(raw_lesson_ids, list) else []
+    from_lang = _field(data, "from_lang") or "all"
+    to_lang = _field(data, "to_lang") or "auto"
+    overwrite = bool(data.get("overwrite", False))
+
+    if not lesson_ids and not course_id:
+        return jsonify(error="Selecione pelo menos uma aula ou um curso para corrigir siglas."), 400
+    if course_id and not lesson_ids:
+        get("courses", course_id)
+    try:
+        with db() as connection:
+            res = retag_subtitles_bulk(
+                connection,
+                lesson_ids=lesson_ids or None,
+                course_id=course_id if not lesson_ids else None,
+                from_lang=from_lang,
+                to_lang=to_lang,
+                overwrite=overwrite,
                 media_dir=MEDIA,
             )
         return jsonify(ok=True, **res)
