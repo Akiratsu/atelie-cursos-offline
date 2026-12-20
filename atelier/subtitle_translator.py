@@ -1,7 +1,8 @@
-"""Hybrid SRT subtitle translator: Argos Translate (offline), deep-translator (Google free), and Google Cloud API."""
+"""Hybrid SRT subtitle translator: Google Translate GTX API, Google Cloud API v2, Argos Translate (offline), and MyMemory fallback."""
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from fs_sync import norm_path_key, strip_win_long_prefix, win_long_path
@@ -33,7 +34,8 @@ SUPPORTED_LANGUAGES = [
 _TIMING_RE = re.compile(
     r"^\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{1,3})(.*)$"
 )
-_DELIM_MARKER = "[[[ATELIE_SPLIT_9821]]]"
+_DELIM_MARKER = "<<<9821>>>"
+_DELIM_SPLIT_RE = re.compile(r"<\s*<\s*<\s*9\s*8\s*2\s*1\s*>\s*>\s*>")
 
 
 def _norm_srt_stamp(h: str | None, m: str, s: str, ms: str) -> str:
@@ -522,23 +524,155 @@ def delete_lesson_subtitle_track(
     }
 
 
+def delete_subtitles_bulk(
+    connection,
+    *,
+    lesson_ids: list[int] | None = None,
+    course_id: int | None = None,
+    lang_filter: str = "",
+    langs: list[str] | None = None,
+    clear_db: bool = True,
+    media_dir: Path | None = None,
+) -> dict:
+    """Safely delete subtitle files in bulk or selectively by language, resyncing DB transcripts and manifests."""
+    from fs_sync import infer_course_source_folder, write_course_manifest
+
+    if lesson_ids:
+        placeholders = ",".join("?" for _ in lesson_ids)
+        rows = connection.execute(
+            f"SELECT * FROM lessons WHERE id IN ({placeholders})",
+            tuple(int(i) for i in lesson_ids),
+        ).fetchall()
+    elif course_id is not None:
+        rows = connection.execute(
+            "SELECT * FROM lessons WHERE course=?",
+            (int(course_id),),
+        ).fetchall()
+    else:
+        raise ValueError("Informe aulas ou curso para excluir legendas.")
+
+    target_langs: set[str] = set()
+    if langs:
+        for lg in langs:
+            norm = _normalize_lang_code(lg)
+            if norm and norm not in {"auto", "all"}:
+                target_langs.add(norm)
+    elif lang_filter:
+        norm = _normalize_lang_code(lang_filter)
+        if norm and norm not in {"auto", "all"}:
+            target_langs.add(norm)
+
+    delete_all = len(target_langs) == 0
+    course_dirs: dict[int, Path | None] = {}
+    affected_courses: set[int] = set()
+    deleted_files: list[str] = []
+    affected_lessons = 0
+
+    for lrow in rows:
+        cid = int(lrow["course"])
+        if cid not in course_dirs:
+            course_dirs[cid] = infer_course_source_folder(connection, cid, media_dir) if media_dir else None
+        cdir = course_dirs[cid]
+        tracks = detect_lesson_subtitle_tracks(lrow, course_dir=cdir)
+        lesson_deleted = False
+
+        for tr in tracks:
+            tr_lang = _normalize_lang_code(tr.get("lang") or "")
+            if tr_lang == "auto":
+                tr_lang = ""
+            if delete_all or (tr_lang in target_langs):
+                fpath = Path(tr["path"])
+                if os.path.isfile(win_long_path(fpath)):
+                    os.unlink(win_long_path(fpath))
+                    deleted_files.append(tr["name"])
+                    lesson_deleted = True
+
+        # Resync or clear DB transcript if any file changed or if clearing DB for all-language delete
+        has_db_transcript = bool((lrow["transcript"] or "").strip())
+        should_clear_db_only = False
+        if not tracks and has_db_transcript and clear_db:
+            if delete_all:
+                should_clear_db_only = True
+            else:
+                db_lang = _normalize_lang_code(detect_text_language(lrow["transcript"] or ""))
+                if db_lang in target_langs:
+                    should_clear_db_only = True
+
+        if lesson_deleted or should_clear_db_only:
+            remaining_tracks = detect_lesson_subtitle_tracks(lrow, course_dir=cdir)
+            new_transcript = ""
+            vpath_str = (lrow["video"] or "").strip()
+            if remaining_tracks and vpath_str:
+                vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
+                best = find_matching_transcript(vp, root=cdir)
+                if best and os.path.isfile(win_long_path(best)):
+                    try:
+                        with open(win_long_path(best), "rb") as stream:
+                            new_transcript = read_transcript(stream)
+                    except (OSError, ValueError):
+                        new_transcript = ""
+            connection.execute("UPDATE lessons SET transcript=? WHERE id=?", (new_transcript, lrow["id"]))
+            affected_lessons += 1
+            affected_courses.add(cid)
+
+    if media_dir:
+        for cid in affected_courses:
+            write_course_manifest(connection, cid, media_dir=media_dir)
+
+    return {
+        "deleted_count": len(deleted_files),
+        "deleted_files": deleted_files[:50],
+        "affected_lessons": affected_lessons,
+        "languages_filtered": sorted(target_langs) if target_langs else ["all"],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Providers
 # ---------------------------------------------------------------------------
 
 
+def _format_google_cloud_error(status_code: int, err_body: str) -> str:
+    msg = err_body[:300]
+    try:
+        parsed = json.loads(err_body)
+        err_obj = parsed.get("error") or {}
+        if isinstance(err_obj, dict) and err_obj.get("message"):
+            msg = str(err_obj["message"])
+    except (ValueError, TypeError):
+        pass
+    if status_code == 400 and "api key" in msg.lower():
+        return f"Chave da Google Cloud Translation API inválida (HTTP 400): {msg}"
+    if status_code == 403:
+        return f"Google Cloud Translation recusou a requisição (HTTP 403 — verifique se a API e o faturamento estão ativos): {msg}"
+    if status_code == 429:
+        return f"Limite de cota da Google Cloud Translation API atingido (HTTP 429): {msg}"
+    return f"Google Cloud Translation HTTP {status_code}: {msg}"
+
+
 def _translate_batch_google_official(
     texts: list[str], source_lang: str, target_lang: str, api_key: str
 ) -> list[str]:
-    if not api_key.strip():
+    clean_key = (api_key or "").strip()
+    if not clean_key:
         raise ValueError("Configure a chave GOOGLE_TRANSLATE_API_KEY antes de usar a API Oficial.")
     tgt = _normalize_lang_code(target_lang, for_google=True)
     src = _normalize_lang_code(source_lang, for_google=True)
     out: list[str] = []
-    url = f"https://translation.googleapis.com/language/translate/v2?key={api_key.strip()}"
+    url = f"https://translation.googleapis.com/language/translate/v2?key={quote(clean_key, safe='')}"
 
-    for start in range(0, len(texts), 50):
-        chunk = texts[start : start + 50]
+    idx = 0
+    while idx < len(texts):
+        chunk: list[str] = []
+        char_acc = 0
+        while idx < len(texts) and len(chunk) < 50:
+            tlen = len(texts[idx])
+            if chunk and char_acc + tlen > 12000:
+                break
+            chunk.append(texts[idx])
+            char_acc += tlen
+            idx += 1
+
         payload: dict = {"q": chunk, "target": tgt, "format": "text"}
         if src and src != "auto":
             payload["source"] = src
@@ -548,20 +682,129 @@ def _translate_batch_google_official(
             headers={"Content-Type": "application/json; charset=utf-8"},
             method="POST",
         )
-        try:
-            with urlopen(req, timeout=45) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-        except HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Google Cloud Translation HTTP {exc.code}: {err_body[:300]}") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise RuntimeError(f"Falha de rede no Google Cloud Translation: {exc}") from exc
+        last_exc: Exception | None = None
+        body = None
+        for attempt in range(3):
+            try:
+                with urlopen(req, timeout=45) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                break
+            except HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                if exc.code in {429, 500, 502, 503, 504} and attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    last_exc = RuntimeError(_format_google_cloud_error(exc.code, err_body))
+                    continue
+                raise RuntimeError(_format_google_cloud_error(exc.code, err_body)) from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                last_exc = RuntimeError(f"Falha de rede no Google Cloud Translation: {exc}")
+                if attempt < 2:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                raise last_exc from exc
+        if body is None:
+            raise last_exc or RuntimeError("Falha desconhecida no Google Cloud Translation.")
 
         translations = (body.get("data") or {}).get("translations") or []
         if len(translations) != len(chunk):
             raise RuntimeError("Resposta incompleta da API do Google Cloud Translation.")
-        out.extend(str(item.get("translatedText") or "") for item in translations)
+        out.extend(html.unescape(str(item.get("translatedText") or "")) for item in translations)
     return out
+
+
+def _google_translate_single_endpoint(
+    payload_text: str,
+    src: str,
+    tgt: str,
+    *,
+    client: str = "gtx",
+    timeout: int = 25,
+) -> str:
+    """Call Google Translate translate_a/single POST endpoint (same reliable API used by py-googletrans / browser extensions)."""
+    query = urlencode({"client": client, "sl": src or "auto", "tl": tgt, "dt": "t"})
+    url = f"https://translate.googleapis.com/translate_a/single?{query}"
+    body_bytes = urlencode({"q": payload_text}).encode("utf-8")
+    req = Request(
+        url,
+        data=body_bytes,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+            "Accept": "application/json, text/plain, */*",
+        },
+        method="POST",
+    )
+    with urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list) or not parsed or not isinstance(parsed[0], list):
+        raise RuntimeError("Resposta inesperada do Google Translate.")
+    segments = [str(seg[0]) for seg in parsed[0] if isinstance(seg, list) and seg and seg[0] is not None]
+    return html.unescape("".join(segments))
+
+
+def _translate_text_free_multi_engine(
+    payload_text: str,
+    src: str,
+    tgt: str,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
+    """Resilient free translation waterfall: Google GTX -> Google dict-chrome-ex -> deep-translator Google -> MyMemory."""
+    errors: list[str] = []
+
+    # 1 & 2. Official web-extension Google Translate JSON endpoints (fast, reliable, no HTML scraping)
+    for client in ("gtx", "dict-chrome-ex"):
+        for attempt in range(3):
+            if cancel_check and cancel_check():
+                raise InterruptedError("Tradução cancelada pelo administrador.")
+            try:
+                res = _google_translate_single_endpoint(payload_text, src, tgt, client=client)
+                if res.strip():
+                    return res
+            except InterruptedError:
+                raise
+            except HTTPError as exc:
+                errors.append(f"{client}: HTTP {exc.code}")
+                if exc.code in {429, 500, 502, 503, 504} and attempt < 2:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                break
+            except Exception as exc:
+                errors.append(f"{client}: {exc}")
+                if attempt < 2:
+                    time.sleep(0.8 * (attempt + 1))
+                    continue
+                break
+
+    # 3. Fallback: deep-translator GoogleTranslator
+    if cancel_check and cancel_check():
+        raise InterruptedError("Tradução cancelada pelo administrador.")
+    try:
+        from deep_translator import GoogleTranslator
+        gt_out = GoogleTranslator(source=src or "auto", target=tgt).translate(payload_text)
+        if gt_out and str(gt_out).strip():
+            return html.unescape(str(gt_out))
+    except Exception as exc:
+        errors.append(f"deep-translator: {exc}")
+
+    # 4. Fallback: MyMemory (free API when Google blocks IP)
+    if cancel_check and cancel_check():
+        raise InterruptedError("Tradução cancelada pelo administrador.")
+    if src and src != "auto" and len(payload_text) <= 450:
+        try:
+            from deep_translator import MyMemoryTranslator
+            mm_out = MyMemoryTranslator(source=src, target=tgt).translate(payload_text)
+            if mm_out and str(mm_out).strip():
+                return html.unescape(str(mm_out))
+        except Exception as exc:
+            errors.append(f"MyMemory: {exc}")
+
+    raise RuntimeError(
+        f"Google Tradutor falhou em todos os motores gratuitos ({'; '.join(errors[-3:])})."
+    )
 
 
 def _translate_batch_google_free(
@@ -571,39 +814,15 @@ def _translate_batch_google_free(
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> list[str]:
-    try:
-        from deep_translator import GoogleTranslator
-    except ImportError as exc:
-        raise RuntimeError(
-            "Biblioteca 'deep-translator' não instalada. Execute pip install -r requirements.txt."
-        ) from exc
-
     src = _normalize_lang_code(source_lang, for_google=True)
     if not src or src == "auto":
         detected = detect_text_language(texts)
         if detected:
             src = _normalize_lang_code(detected, for_google=True)
     tgt = _normalize_lang_code(target_lang, for_google=True)
-    translator = GoogleTranslator(source=src or "auto", target=tgt)
-
-    def _call_gt(payload_text: str) -> str:
-        last_exc: Exception | None = None
-        for attempt in range(4):
-            if cancel_check and cancel_check():
-                raise InterruptedError("Tradução cancelada pelo administrador.")
-            try:
-                out = translator.translate(payload_text)
-                if out is not None:
-                    return str(out)
-                return ""
-            except Exception as exc:
-                last_exc = exc
-                if attempt < 3:
-                    time.sleep(1.5 * (attempt + 1))
-        raise RuntimeError(f"Google Tradutor falhou ou atingiu limite de requisições: {last_exc}")
 
     results = [""] * len(texts)
-    # Chunk up to ~2800 chars or 20 cues per request with safe rate-limit delay
+    # Chunk up to ~3800 chars or 25 cues per POST request (much faster and avoids rate limits)
     idx = 0
     total = max(1, len(texts))
     while idx < len(texts):
@@ -611,9 +830,9 @@ def _translate_batch_google_free(
             raise InterruptedError("Tradução cancelada pelo administrador.")
         batch_indices: list[int] = []
         char_acc = 0
-        while idx < len(texts) and len(batch_indices) < 20:
-            tlen = len(texts[idx]) + len(_DELIM_MARKER) + 4
-            if batch_indices and char_acc + tlen > 2800:
+        while idx < len(texts) and len(batch_indices) < 25:
+            tlen = len(texts[idx]) + len(_DELIM_MARKER) + 2
+            if batch_indices and char_acc + tlen > 3800:
                 break
             batch_indices.append(idx)
             char_acc += tlen
@@ -623,11 +842,10 @@ def _translate_batch_google_free(
         joined = f"\n{_DELIM_MARKER}\n".join(chunk_texts)
         translated_parts: list[str] | None = None
         try:
-            raw_joined = _call_gt(joined)
-            parts = [
-                p.strip()
-                for p in re.split(r"\[\s*\[\s*\[\s*ATELIE[_\s]*SPLIT[_\s]*9821\s*\]\s*\]\s*\]", raw_joined, flags=re.IGNORECASE)
-            ]
+            raw_joined = _translate_text_free_multi_engine(
+                joined, src or "auto", tgt, cancel_check=cancel_check
+            )
+            parts = [p.strip() for p in _DELIM_SPLIT_RE.split(raw_joined)]
             if len(parts) == len(chunk_texts):
                 translated_parts = parts
         except InterruptedError:
@@ -639,8 +857,13 @@ def _translate_batch_google_free(
             # Fallback to single-cue translation for this small batch
             translated_parts = []
             for single in chunk_texts:
-                translated_parts.append(_call_gt(single) or single)
-                time.sleep(0.35)
+                translated_parts.append(
+                    _translate_text_free_multi_engine(
+                        single, src or "auto", tgt, cancel_check=cancel_check
+                    )
+                    or single
+                )
+                time.sleep(0.2)
 
         for pos, orig_idx in enumerate(batch_indices):
             results[orig_idx] = translated_parts[pos] or texts[orig_idx]
@@ -648,9 +871,50 @@ def _translate_batch_google_free(
         if progress_cb:
             progress_cb(min(95.0, (idx / total) * 90.0))
         if idx < len(texts):
-            time.sleep(0.4)
+            time.sleep(0.25)
 
     return results
+
+
+def test_translation_provider(
+    provider: str,
+    *,
+    source_lang: str = "en",
+    target_lang: str = "pt",
+    google_api_key: str = "",
+) -> dict:
+    """Run a quick live translation smoke test for the selected provider."""
+    sample = "Hello world, welcome to this lesson!"
+    if source_lang == "pt" and target_lang != "pt":
+        sample = "Olá mundo, bem-vindo a esta aula!"
+    try:
+        if provider == "google_official":
+            out = _translate_batch_google_official([sample], source_lang, target_lang, google_api_key)[0]
+        elif provider == "google_free":
+            out = _translate_batch_google_free([sample], source_lang, target_lang)[0]
+        elif provider == "argos_offline":
+            out = _translate_batch_argos_offline([sample], source_lang, target_lang)[0]
+        else:
+            return {"ok": False, "provider": provider, "error": f"Provedor inválido: {provider}"}
+        return {
+            "ok": True,
+            "provider": provider,
+            "source_lang": source_lang,
+            "target_lang": target_lang,
+            "sample_in": sample,
+            "sample_out": out,
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "provider": provider,
+            "source_lang": source_lang,
+            "target_lang": target_lang,
+            "sample_in": sample,
+            "sample_out": "",
+            "error": str(exc),
+        }
 
 
 def _ensure_argos_loaded():

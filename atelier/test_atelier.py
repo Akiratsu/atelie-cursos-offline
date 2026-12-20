@@ -1999,7 +1999,10 @@ class SubtitleStudioFlow(unittest.TestCase):
             def translate(self, txt: str) -> str:
                 return txt
 
-        with patch("deep_translator.GoogleTranslator", EchoGT):
+        with (
+            patch.object(st, "_google_translate_single_endpoint", lambda txt, src, tgt, **kw: txt),
+            patch("deep_translator.GoogleTranslator", EchoGT),
+        ):
             with self.assertRaises(RuntimeError):
                 st.translate_srt_content(pt_srt, source_lang="auto", target_lang="en", provider="google_free")
 
@@ -2108,15 +2111,9 @@ class SubtitleStudioFlow(unittest.TestCase):
             tree1 = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
             self.assertEqual([l["status_badge"] for l in tree1["lessons"]], ["original", "original"])
 
-            # Batch translate formation to PT via google_free (mocked)
-            class FakeGT:
-                def __init__(self, source="auto", target="pt"):
-                    pass
-
-                def translate(self, txt: str) -> str:
-                    return f"PT: {txt}"
-
-            with patch("deep_translator.GoogleTranslator", FakeGT):
+            # Batch translate formation to PT via google_free (mocked GTX endpoint)
+            import subtitle_translator as st_mod
+            with patch.object(st_mod, "_google_translate_single_endpoint", lambda txt, src, tgt, **kw: f"PT: {txt}"):
                 tr_res = client.post(
                     "/api/admin/subtitles/enqueue",
                     json={
@@ -2137,6 +2134,16 @@ class SubtitleStudioFlow(unittest.TestCase):
             pt_text = (mod_dir / "01 - Intro.pt.srt").read_text(encoding="utf-8")
             self.assertIn("00:00:00,000 --> 00:00:02,000", pt_text)
             self.assertIn("PT: Welcome lesson one.", pt_text)
+
+            # Live smoke test endpoint (mocked)
+            with patch.object(st_mod, "_google_translate_single_endpoint", lambda txt, src, tgt, **kw: "Olá mundo"):
+                tt_res = client.post(
+                    "/api/admin/subtitles/test-translator",
+                    json={"provider": "google_free", "source_lang": "en", "target_lang": "pt"},
+                    headers=headers,
+                ).get_json()
+            self.assertTrue(tt_res["ok"])
+            self.assertEqual(tt_res["sample_out"], "Olá mundo")
 
             tree2 = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
             self.assertEqual([l["status_badge"] for l in tree2["lessons"]], ["translated", "translated"])
@@ -2194,6 +2201,28 @@ class SubtitleStudioFlow(unittest.TestCase):
                     sj._WAKE_COND.notify_all()
                 import time
                 time.sleep(0.1)
+
+            # Selective bulk delete: remove only EN across selected lesson1, leaving PT intact
+            del_en = client.post(
+                "/api/admin/subtitles/delete-bulk",
+                json={"lesson_ids": [lesson1_id], "lang": "en", "clear_db": True},
+                headers=headers,
+            ).get_json()
+            self.assertTrue(del_en["ok"])
+            self.assertEqual(del_en["deleted_count"], 1)
+            self.assertFalse((mod_dir / "01 - Intro.en.srt").is_file())
+            self.assertTrue((mod_dir / "01 - Intro.pt.srt").is_file())
+
+            # Full course bulk delete (all languages)
+            del_all = client.post(
+                "/api/admin/subtitles/delete-bulk",
+                json={"course_id": course_id, "lang": "all", "clear_db": True},
+                headers=headers,
+            ).get_json()
+            self.assertTrue(del_all["ok"])
+            self.assertGreaterEqual(del_all["deleted_count"], 2)
+            self.assertFalse((mod_dir / "01 - Intro.pt.srt").is_file())
+            self.assertFalse((mod_dir / "02 - Prática.pt.srt").is_file())
 
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])

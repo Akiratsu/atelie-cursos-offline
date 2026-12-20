@@ -111,11 +111,13 @@ from subtitle_translator import (
     SUPPORTED_LANGUAGES,
     build_student_subtitle_tracks,
     delete_lesson_subtitle_track,
+    delete_subtitles_bulk,
     detect_lesson_subtitle_tracks,
     install_argos_package,
     list_argos_available_packages,
     list_argos_installed_packages,
     save_lesson_subtitle_track_file,
+    test_translation_provider,
 )
 from uploads import (
     TRANSCRIPT_EXTENSIONS,
@@ -4556,6 +4558,26 @@ def api_subtitle_test_autosubs():
     return jsonify(test_autosubs_exe(exe_path))
 
 
+@api_bp.post("/admin/subtitles/test-translator")
+@api_root_only
+def api_subtitle_test_translator():
+    data = _payload()
+    settings = get_subtitle_settings(db(), include_secret=True)
+    provider = _field(data, "provider") or settings["subtitle_translate_provider"]
+    source_lang = _field(data, "source_lang") or "en"
+    target_lang = _field(data, "target_lang") or "pt"
+    if source_lang == "auto":
+        source_lang = "en" if target_lang != "en" else "pt"
+    api_key = _field(data, "google_translate_api_key") or settings.get("google_translate_api_key", "")
+    result = test_translation_provider(
+        provider,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        google_api_key=api_key,
+    )
+    return jsonify(**result)
+
+
 @api_bp.get("/admin/subtitles/argos/packages")
 @api_root_only
 def api_subtitle_argos_packages():
@@ -4689,6 +4711,41 @@ def api_subtitle_delete_lesson_track(lesson_id):
                 lesson_id,
                 track_path=track_path,
                 track_name=track_name,
+                clear_db=clear_db,
+                media_dir=MEDIA,
+            )
+        return jsonify(ok=True, **res)
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/subtitles/delete-bulk")
+@api_root_only
+def api_subtitle_delete_bulk():
+    data = _payload()
+    course_id = _int_or_none(data.get("course_id"))
+    raw_lesson_ids = data.get("lesson_ids")
+    lesson_ids = [
+        int(x) for x in raw_lesson_ids
+        if isinstance(raw_lesson_ids, list) and str(x).isdigit()
+    ] if isinstance(raw_lesson_ids, list) else []
+    lang_filter = _field(data, "lang")
+    raw_langs = data.get("langs")
+    langs = [str(x).strip().lower() for x in raw_langs if str(x).strip()] if isinstance(raw_langs, list) else None
+    clear_db = bool(data.get("clear_db", True))
+
+    if not lesson_ids and not course_id:
+        return jsonify(error="Selecione pelo menos uma aula ou um curso para excluir legendas."), 400
+    if course_id and not lesson_ids:
+        get("courses", course_id)
+    try:
+        with db() as connection:
+            res = delete_subtitles_bulk(
+                connection,
+                lesson_ids=lesson_ids or None,
+                course_id=course_id if not lesson_ids else None,
+                lang_filter=lang_filter,
+                langs=langs,
                 clear_db=clear_db,
                 media_dir=MEDIA,
             )
