@@ -252,11 +252,14 @@ def parse_tasks(row):
                 except (TypeError, ValueError):
                     xp_val = 20
                 c_idx_raw = entry.get("correct_index")
-                c_idx = (
-                    int(c_idx_raw)
-                    if isinstance(c_idx_raw, int) and 0 <= c_idx_raw < len(opts)
-                    else None
-                )
+                c_idx = None
+                if c_idx_raw is not None and not isinstance(c_idx_raw, bool) and str(c_idx_raw).strip() != "":
+                    try:
+                        c_int = int(c_idx_raw)
+                        if 0 <= c_int < len(opts):
+                            c_idx = c_int
+                    except (TypeError, ValueError):
+                        c_idx = None
                 items.append(
                     {
                         "id": str(entry.get("id") or str(idx)),

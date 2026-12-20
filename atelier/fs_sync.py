@@ -1861,6 +1861,7 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
                 "duration": float(l["duration"] or 0),
                 "subtitulo": (l["subtitle"] if "subtitle" in l.keys() else "") or "",
                 "descricao": l["description"] or "",
+                "descricao_inferior": (l["footer_description"] if "footer_description" in l.keys() else "") or "",
                 "legenda_rel_path": legenda_rel,
                 "legendas_rel_paths": legendas_rels,
                 "transcricao": l["transcript"] or "",
@@ -3635,6 +3636,7 @@ def _upsert_course_from_disk(
         )
         subtitle_str = str((a_meta.get("subtitulo") if a_meta else "") or "")
         desc_str = str((a_meta.get("descricao") if a_meta else "") or "")
+        footer_desc_str = str((a_meta.get("descricao_inferior") if a_meta else "") or "")
         vis_text = str((a_meta.get("visual_text") if a_meta else "") or "")
         pos_val = int((a_meta.get("ordem") if a_meta else 0) or item_idx)
 
@@ -3657,7 +3659,7 @@ def _upsert_course_from_disk(
             lesson_id = l_existing["id"]
             connection.execute(
                 """UPDATE lessons SET section=?, topic=?, title=?, video=?, transcript=?, prompt=?, prompts_json=?,
-                   tasks=?, tasks_json=?, module_id=?, duration=?, subtitle=?, description=?, resource_links=?, visual_text=?,
+                   tasks=?, tasks_json=?, module_id=?, duration=?, subtitle=?, description=?, footer_description=?, resource_links=?, visual_text=?,
                    position=?, aula_uid=? WHERE id=?""",
                 (
                     mod_name,
@@ -3673,6 +3675,7 @@ def _upsert_course_from_disk(
                     float(item["duration"] or l_existing["duration"] or 0),
                     subtitle_str if a_meta else (l_existing["subtitle"] if "subtitle" in l_existing.keys() else ""),
                     desc_str if a_meta else l_existing["description"],
+                    footer_desc_str if (a_meta and "descricao_inferior" in a_meta) else (l_existing["footer_description"] if "footer_description" in l_existing.keys() else ""),
                     links_json if a_meta else l_existing["resource_links"],
                     vis_text or l_existing["visual_text"],
                     pos_val,
@@ -3683,9 +3686,9 @@ def _upsert_course_from_disk(
         else:
             lesson_id = connection.execute(
                 """INSERT INTO lessons(course, section, topic, title, video, transcript, prompt, prompts_json,
-                                       tasks, tasks_json, module_id, duration, subtitle, description, resource_links, visual_text,
+                                       tasks, tasks_json, module_id, duration, subtitle, description, footer_description, resource_links, visual_text,
                                        position, aula_uid)
-                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     course_id,
                     mod_name,
@@ -3701,6 +3704,7 @@ def _upsert_course_from_disk(
                     float(item["duration"] or 0),
                     subtitle_str,
                     desc_str,
+                    footer_desc_str,
                     links_json,
                     vis_text,
                     pos_val,

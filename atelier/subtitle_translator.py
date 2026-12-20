@@ -248,18 +248,39 @@ def _infer_lang_from_filename(file_path: Path, video_stem: str) -> str:
         for sep in (".", "_", "-"):
             pref = f"{vstem}{sep}"
             if fstem.startswith(pref):
-                hint = fstem[len(pref) :].strip("._- ")
+                hint = fstem[len(pref) :].strip("._- []()")
                 if hint in alias_map:
                     return alias_map[hint]
-                return hint.split("-")[0].split("_")[0][:8]
+                norm = hint.split("-")[0].split("_")[0][:8]
+                if norm in alias_map:
+                    return alias_map[norm]
+                if norm:
+                    return norm
+    # Also detect bracketed/trailing language hints like "(PT-BR)" or "[EN]"
+    tail_match = re.search(r"[\.\s_\-\[\(](pt[-_]?br|en[-_]?us|en[-_]?gb|es[-_]?es|es[-_]?la|pt|en|es|fr|de|it|ja|jp|ko|kr|zh|ru|por|eng|spa|fre|fra|ger|deu|ita|jpn|kor|zho|rus)[\]\)]?\s*$", fstem)
+    if tail_match:
+        tok = tail_match.group(1)
+        if tok in alias_map:
+            return alias_map[tok]
+        return tok.split("-")[0].split("_")[0]
     parent_cf = file_path.parent.name.casefold().strip()
     if parent_cf in alias_map:
         return alias_map[parent_cf]
     return ""
 
 
+def _detect_lang_from_subtitle_file(file_path: Path) -> str:
+    """Safely peek at a subtitle file on disk and detect its language code."""
+    try:
+        with open(win_long_path(file_path), "r", encoding="utf-8-sig", errors="replace") as fh:
+            snippet = fh.read(16000)
+        return detect_text_language(snippet)
+    except OSError:
+        return ""
+
+
 LANG_DISPLAY_NAMES = {
-    "pt": "Português",
+    "pt": "Português (PT)",
     "en": "Inglês (EN)",
     "es": "Espanhol (ES)",
     "fr": "Francês (FR)",
@@ -273,7 +294,7 @@ LANG_DISPLAY_NAMES = {
 
 
 def detect_lesson_subtitle_tracks(lesson_row, course_dir: Path | None = None) -> list[dict]:
-    """Discover all subtitle files (.srt/.vtt/.txt) on disk for a lesson."""
+    """Discover all subtitle files (.srt/.vtt/.txt) on disk for a lesson, detecting language tags accurately."""
     vpath_str = (lesson_row["video"] or "").strip() if lesson_row else ""
     if not vpath_str:
         return []
@@ -285,6 +306,11 @@ def detect_lesson_subtitle_tracks(lesson_row, course_dir: Path | None = None) ->
     for f in files:
         fabs = Path(os.path.abspath(strip_win_long_prefix(str(f))))
         lang = _infer_lang_from_filename(fabs, vp.stem)
+        if not lang and fabs.suffix.lower() in {".srt", ".vtt", ".txt"}:
+            lang = _detect_lang_from_subtitle_file(fabs)
+        lang = _normalize_lang_code(lang) if lang else ""
+        if lang == "auto":
+            lang = ""
         tracks.append(
             {
                 "name": fabs.name,
@@ -308,12 +334,13 @@ def build_student_subtitle_tracks(lesson_row, course_dir: Path | None = None) ->
     if not disk_tracks:
         raw_txt = (lesson_row["transcript"] or "").strip()
         if raw_txt and re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", raw_txt):
+            detected_lg = detect_text_language(raw_txt) or "pt"
             return [
                 {
                     "id": "default",
                     "name": "legendas.vtt",
-                    "lang": "pt",
-                    "label": "Legendas",
+                    "lang": detected_lg,
+                    "label": LANG_DISPLAY_NAMES.get(detected_lg, detected_lg.upper()),
                     "ext": ".vtt",
                     "url": f"/aula/{lesson_id}/legendas.vtt",
                     "default": True,
@@ -398,7 +425,9 @@ def save_lesson_subtitle_track_file(
     else:
         return None
 
-    clean_lang = re.sub(r"[^a-zA-Z0-9_-]", "", (lang_hint or "").strip().lower()).split("-")[0][:8]
+    clean_lang = re.sub(r"[^a-zA-Z0-9_-]", "", (lang_hint or "").strip().lower()).split("-")[0].split("_")[0][:8]
+    if clean_lang == "auto":
+        clean_lang = ""
     if not clean_lang:
         # Try inferring from uploaded filename suffix (e.g. "01 - Aula.en.srt" or "aula.pt-br.srt")
         f_stem = Path(orig_filename).stem.casefold()
@@ -409,6 +438,14 @@ def save_lesson_subtitle_track_file(
                 if inferred:
                     clean_lang = inferred
                     break
+    if not clean_lang:
+        # Detect language from subtitle text content so uploaded files always get their proper tag (.pt, .en, .es, ...)
+        try:
+            detected_txt = detect_text_language(raw_bytes[:16000].decode("utf-8-sig", errors="replace"))
+            if detected_txt:
+                clean_lang = _normalize_lang_code(detected_txt)
+        except Exception:
+            clean_lang = ""
 
     filename = f"{base_stem}.{clean_lang}{ext}" if clean_lang else f"{base_stem}{ext}"
     dest = target_dir / filename
@@ -802,7 +839,10 @@ def translate_lesson_srt(
     """Read source SRT (from disk or DB transcript), translate it, and save '<stem>.<target_lang>.srt'."""
     vpath_str = (lesson_row["video"] or "").strip() if lesson_row else ""
     vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str))) if vpath_str else None
-    clean_target = re.sub(r"[^a-zA-Z0-9_-]", "", str(target_lang or "pt").strip()) or "pt"
+    raw_target = re.sub(r"[^a-zA-Z0-9_-]", "", str(target_lang or "pt").strip().lower()) or "pt"
+    clean_target = _normalize_lang_code(raw_target)
+    if not clean_target or clean_target == "auto":
+        clean_target = "pt"
 
     chosen_src_path: Path | None = None
     raw_content = ""

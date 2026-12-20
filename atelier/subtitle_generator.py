@@ -140,8 +140,8 @@ def format_srt_timestamp(seconds: float) -> str:
 
 
 def build_output_srt_path(video_path: Path, lang: str = "") -> Path:
-    clean_lang = re.sub(r"[^a-zA-Z0-9_-]", "", str(lang or "").strip())
-    if clean_lang and clean_lang.lower() != "auto":
+    clean_lang = re.sub(r"[^a-zA-Z0-9_-]", "", str(lang or "").strip().lower()).split("-")[0].split("_")[0]
+    if clean_lang and clean_lang != "auto":
         return video_path.with_name(f"{video_path.stem}.{clean_lang}.srt")
     return video_path.with_suffix(".srt")
 
@@ -287,6 +287,9 @@ def _generate_with_faster_whisper(
             progress_cb(min(95.0, (chunk_no / total_chunks) * 90.0))
 
     final_output_srt = output_srt
+    if not detected_lang:
+        from subtitle_translator import detect_text_language
+        detected_lang = detect_text_language("\n\n".join(blocks))
     if (not clean_lang or clean_lang.lower() == "auto") and detected_lang:
         final_output_srt = build_output_srt_path(video_path, lang=detected_lang)
 
@@ -321,10 +324,25 @@ def generate_subtitle_for_video(
             if progress_cb:
                 progress_cb(15.0)
             content = _generate_with_autosubs(vp, output_srt, detected_exe, model=model, lang=lang)
+            final_srt = output_srt
+            clean_req = str(lang or "").strip().lower()
+            if not clean_req or clean_req == "auto":
+                from subtitle_translator import detect_text_language
+                detected_lang = detect_text_language(content)
+                if detected_lang:
+                    tagged_srt = build_output_srt_path(vp, lang=detected_lang)
+                    if tagged_srt != output_srt:
+                        try:
+                            if os.path.isfile(win_long_path(tagged_srt)):
+                                os.unlink(win_long_path(tagged_srt))
+                            os.replace(win_long_path(output_srt), win_long_path(tagged_srt))
+                            final_srt = tagged_srt
+                        except OSError:
+                            final_srt = output_srt
             if progress_cb:
                 progress_cb(100.0)
             return {
-                "srt_path": str(output_srt),
+                "srt_path": str(final_srt),
                 "engine_used": "autosubs",
                 "fallback_used": False,
                 "content": content,

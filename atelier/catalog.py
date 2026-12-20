@@ -100,6 +100,7 @@ def migrate_catalog(db):
             "visual_text": "TEXT NOT NULL DEFAULT ''",
             "subtitle": "TEXT NOT NULL DEFAULT ''",
             "description": "TEXT NOT NULL DEFAULT ''",
+            "footer_description": "TEXT NOT NULL DEFAULT ''",
             "prompts_json": "TEXT NOT NULL DEFAULT '[]'",
             "tasks_json": "TEXT NOT NULL DEFAULT '[]'",
             "topic": "TEXT NOT NULL DEFAULT ''",

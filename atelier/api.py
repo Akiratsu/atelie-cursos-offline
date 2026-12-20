@@ -277,6 +277,7 @@ def _serialize_lesson(row, resources=None, jobs_list=None, course_dir=None):
         "title": row["title"],
         "subtitle": (row["subtitle"] if "subtitle" in row.keys() else "") or "",
         "description": row["description"] or "",
+        "footer_description": (row["footer_description"] if "footer_description" in row.keys() else "") or "",
         "has_video": bool(video_path),
         "video_exists": bool(video_path and fs_is_file(video_path)),
         "video_name": Path(video_path).name if video_path else "",
@@ -2416,6 +2417,7 @@ def api_create_lesson(course_id):
         return jsonify(error="Informe o título da aula ou envie um vídeo."), 400
     subtitle = _field(data, "subtitle")
     description = _field(data, "description")
+    footer_description = _field(data, "footer_description")
     topic = _field(data, "topic")
     tasks_json_str, tasks = _parse_tasks_input(data)
     transcript = str(data.get("transcript") or "")
@@ -2462,8 +2464,8 @@ def api_create_lesson(course_id):
             duration = (minutes * 60) if (minutes is not None and minutes > 0) else measured
             cursor = connection.execute(
                 """INSERT INTO lessons(course, section, topic, title, video, transcript, prompt, prompts_json,
-                                       tasks, tasks_json, module_id, duration, subtitle, description, resource_links, aula_uid, position)
-                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
+                                       tasks, tasks_json, module_id, duration, subtitle, description, footer_description, resource_links, aula_uid, position)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
                    FROM lessons WHERE module_id=?""",
                 (
                     course_id,
@@ -2480,6 +2482,7 @@ def api_create_lesson(course_id):
                     duration,
                     subtitle,
                     description,
+                    footer_description,
                     json.dumps(links, ensure_ascii=False),
                     uuid4().hex,
                     module_id,
@@ -2613,6 +2616,11 @@ def api_update_lesson(lesson_id):
     title = _field(data, "title") or row["title"]
     subtitle = _field(data, "subtitle") if "subtitle" in data else ((row["subtitle"] if "subtitle" in row.keys() else "") or "")
     description = _field(data, "description") if "description" in data else row["description"]
+    footer_description = (
+        _field(data, "footer_description")
+        if "footer_description" in data
+        else ((row["footer_description"] if "footer_description" in row.keys() else "") or "")
+    )
     topic = _field(data, "topic") if "topic" in data else ((row["topic"] if "topic" in row.keys() else "") or "")
     if "tasks_items" in data or "tasks" in data:
         tasks_json_str, tasks = _parse_tasks_input(data)
@@ -2682,7 +2690,7 @@ def api_update_lesson(lesson_id):
 
             connection.execute(
                 """UPDATE lessons SET section=?, topic=?, title=?, video=?, transcript=?, prompt=?, prompts_json=?,
-                   tasks=?, tasks_json=?, module_id=?, duration=?, subtitle=?, description=?, resource_links=?, visual_text=?
+                   tasks=?, tasks_json=?, module_id=?, duration=?, subtitle=?, description=?, footer_description=?, resource_links=?, visual_text=?
                    WHERE id=?""",
                 (
                     section,
@@ -2698,6 +2706,7 @@ def api_update_lesson(lesson_id):
                     new_duration,
                     subtitle,
                     description,
+                    footer_description,
                     links_json,
                     new_visual,
                     lesson_id,
@@ -3595,6 +3604,7 @@ def api_student_lesson(lesson_id):
             "title": row["title"],
             "subtitle": (row["subtitle"] if "subtitle" in row.keys() else "") or "",
             "description": row["description"] or "",
+            "footer_description": (row["footer_description"] if "footer_description" in row.keys() else "") or "",
             "section": row["section"],
             "topic": (row["topic"] if "topic" in row.keys() else "") or "",
             "module_id": row["module_id"],
@@ -3713,6 +3723,13 @@ def api_student_study(lesson_id):
             if task_item.get("options"):
                 if opt_idx is None or not 0 <= opt_idx < len(task_item["options"]):
                     return jsonify(error="Selecione uma opção válida."), 400
+                correct_idx = task_item.get("correct_index")
+                if correct_idx is not None and opt_idx != correct_idx:
+                    return jsonify(
+                        ok=False,
+                        correct=False,
+                        error="Resposta incorreta. Tente novamente!",
+                    )
             cur_st = connection.execute(
                 "SELECT tasks, task_answers FROM study WHERE user=? AND lesson=?", (user, lesson_id)
             ).fetchone()

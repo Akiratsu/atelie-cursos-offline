@@ -863,7 +863,7 @@ export function VideoPlayer({
               <Captions className="h-4 w-4" />
             </button>
           )}
-          {effectiveTracks.length > 1 && (
+          {hasSubtitles && (effectiveTracks.length > 1 || (activeTrackDesc?.lang && activeTrackDesc.lang !== 'und')) && (
             <button
               ref={langBtnRef}
               type="button"
@@ -871,14 +871,18 @@ export function VideoPlayer({
                 setLangMenuOpen((prev) => !prev);
                 setSubMenuOpen(false);
               }}
-              title="Selecionar idioma da legenda"
+              title={`Idioma da legenda: ${activeTrackDesc?.label || 'Padrão'}`}
               aria-label="Selecionar idioma da legenda"
               className={`flex h-10 items-center gap-1 rounded-md px-2 text-[11px] font-bold text-white uppercase transition hover:bg-white/15 ${
                 langMenuOpen ? 'bg-white/20 text-[var(--accent)]' : 'text-white/90'
               }`}
             >
               <Languages className="h-3.5 w-3.5" />
-              <span>{(activeTrackDesc?.lang || 'CC').toUpperCase()}</span>
+              <span>
+                {activeTrackDesc?.lang && activeTrackDesc.lang !== 'und'
+                  ? activeTrackDesc.lang.toUpperCase()
+                  : 'CC'}
+              </span>
             </button>
           )}
           {hasSubtitles && (

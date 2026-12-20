@@ -204,12 +204,12 @@ export function TopNav() {
   return (
     <>
       <header className="sticky top-0 z-30 border-b border-[var(--line)] bg-[var(--surface)]/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
-          <div className="flex items-center gap-2.5 sm:gap-3.5">
+        <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-4">
+          <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
             <button
               type="button"
               onClick={() => setDrawerOpen(true)}
-              className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-2 text-[var(--ink)] transition hover:border-[var(--accent)]"
+              className="shrink-0 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-2 text-[var(--ink)] transition hover:border-[var(--accent)]"
               title="Abrir Menu de Navegação e Links"
               aria-label="Abrir menu lateral"
             >
@@ -218,22 +218,22 @@ export function TopNav() {
 
             <Link
               to="/"
-              className="flex items-center gap-2 text-lg font-bold tracking-tight text-[var(--ink)]"
+              className="flex shrink-0 items-center gap-2 text-lg font-bold tracking-tight text-[var(--ink)]"
               style={{ fontFamily: 'var(--font-serif)' }}
             >
               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-sm font-bold text-white">
                 ◩
               </span>
-              <span className="hidden sm:inline">Ateliê</span>
+              <span className="hidden xl:inline">Ateliê</span>
             </Link>
 
             {/* Top-left Formações / Especializações / Categorias Switcher */}
             {formations.length > 0 && (
-              <div ref={portalMenuRef} className="relative">
+              <div ref={portalMenuRef} className="relative min-w-0 shrink">
                 <button
                   type="button"
                   onClick={() => setPortalMenuOpen((v) => !v)}
-                  className="inline-flex max-w-[230px] items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/80 px-2.5 py-1.5 text-left text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] sm:max-w-[270px]"
+                  className="inline-flex max-w-[190px] items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/80 px-2 py-1.5 text-left text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] sm:max-w-[215px]"
                   title="Alternar entre Formações, Especializações e Categorias"
                 >
                   {(activeGuidedTrail?.cover_url || (!activeGuidedTrail && currentPortal?.cover_url)) ? (
@@ -329,20 +329,20 @@ export function TopNav() {
               </div>
             )}
 
-            <nav className="hidden items-center gap-1 lg:flex">
+            <nav className="hidden shrink-0 items-center gap-0.5 min-[1024px]:flex">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 return (
                   <Link
                     key={item.to}
                     to={item.to}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium whitespace-nowrap transition xl:px-2.5 xl:text-sm ${
                       item.active && !isAdmin
                         ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                         : 'text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]'
                     }`}
                   >
-                    <Icon className="h-4 w-4" />
+                    <Icon className="h-4 w-4 shrink-0" />
                     {item.label}
                   </Link>
                 );
@@ -353,11 +353,11 @@ export function TopNav() {
                   <button
                     type="button"
                     onClick={() => setLinksMenuOpen((v) => !v)}
-                    className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-sm font-medium text-[var(--muted)] transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--muted)] transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] xl:px-2.5 xl:text-sm"
                   >
-                    <Link2 className="h-4 w-4" />
+                    <Link2 className="h-4 w-4 shrink-0" />
                     Links
-                    <ChevronDown className="h-3.5 w-3.5" />
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
                   </button>
 
                   {linksMenuOpen && (
@@ -422,23 +422,23 @@ export function TopNav() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--muted)] transition hover:border-[var(--accent)] hover:text-[var(--ink)]"
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--muted)] transition hover:border-[var(--accent)] hover:text-[var(--ink)]"
               title="Buscar cursos e aulas (Ctrl+K)"
             >
-              <Search className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">Buscar</span>
-              <kbd className="hidden rounded border border-[var(--line)] bg-[var(--bg)] px-1 py-0.5 text-[10px] font-semibold lg:inline">
+              <Search className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden 2xl:inline">Buscar</span>
+              <kbd className="hidden rounded border border-[var(--line)] bg-[var(--bg)] px-1 py-0.5 text-[10px] font-semibold 2xl:inline">
                 Ctrl K
               </kbd>
             </button>
 
             <Link
               to="/progresso"
-              className="hidden items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--surface-muted)]/60 px-3 py-1 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] sm:inline-flex"
+              className="hidden h-9 items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-muted)]/60 px-2.5 text-xs font-semibold whitespace-nowrap text-[var(--ink)] hover:border-[var(--accent)] xl:inline-flex"
               title="Ver progresso e XP"
             >
               <span>Nv. {stats.level}</span>
@@ -458,43 +458,44 @@ export function TopNav() {
             {user.role === 'root' && (
               <Link
                 to={isAdmin ? '/' : '/admin'}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-sm font-semibold transition ${
+                className={`inline-flex h-9 items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold whitespace-nowrap transition xl:px-3 xl:text-sm ${
                   isAdmin
                     ? 'border border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:bg-[var(--surface-muted)]'
                     : 'bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)]'
                 }`}
+                title={isAdmin ? 'Área do Aluno' : 'Admin Studio'}
               >
-                <Settings className="h-4 w-4" />
-                {isAdmin ? 'Área do Aluno' : 'Admin Studio'}
+                <Settings className="h-4 w-4 shrink-0" />
+                <span className="hidden sm:inline">{isAdmin ? 'Aluno' : 'Admin'}</span>
               </Link>
             )}
 
             <Link
               to="/configuracoes"
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-sm font-medium transition ${
+              className={`inline-flex h-9 w-9 items-center justify-center rounded-xl border text-sm font-medium transition ${
                 location.pathname === '/configuracoes'
                   ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                   : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]'
               }`}
               title="Configurações & Temas Dark"
+              aria-label="Configurações e Temas"
             >
               <Palette className="h-4 w-4" />
-              <span className="hidden lg:inline">Temas</span>
             </Link>
 
             <Link
               to="/perfil"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-sm font-medium text-[var(--ink)] hover:bg-[var(--surface-muted)]"
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs font-medium whitespace-nowrap text-[var(--ink)] hover:bg-[var(--surface-muted)] xl:text-sm"
               title="Perfil e Conexões MCP"
             >
-              <UserIcon className="h-4 w-4 text-[var(--muted)]" />
-              <span className="hidden sm:inline">{user.name}</span>
+              <UserIcon className="h-4 w-4 shrink-0 text-[var(--muted)]" />
+              <span className="hidden 2xl:inline">{user.name}</span>
             </Link>
 
             <button
               type="button"
               onClick={toggleTheme}
-              className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-2 text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
               title={darkActive ? 'Alternar para claro' : 'Voltar ao tema escuro'}
               aria-label="Alternar tema"
             >
@@ -504,7 +505,7 @@ export function TopNav() {
             <button
               type="button"
               onClick={handleLogout}
-              className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-2 text-[var(--muted)] hover:border-[var(--danger)] hover:text-[var(--danger)]"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:border-[var(--danger)] hover:text-[var(--danger)]"
               title="Sair"
               aria-label="Sair"
             >

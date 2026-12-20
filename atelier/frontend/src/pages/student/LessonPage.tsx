@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -13,8 +14,9 @@ import {
   FileText,
   HelpCircle,
   Link2,
+  List,
+  Menu,
   MessageSquare,
-  PanelRightOpen,
   Paperclip,
   RotateCcw,
   Search,
@@ -54,6 +56,7 @@ export function LessonPage() {
   const [data, setData] = useState<StudentLessonResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [syllabusOpen, setSyllabusOpen] = useState(true);
+  const [mobileSyllabusOpen, setMobileSyllabusOpen] = useState(false);
 
   // Player UI state
   const [playing, setPlaying] = useState(false);
@@ -85,6 +88,9 @@ export function LessonPage() {
     index: number;
     task: TaskItem;
     selectedOption: number | null;
+    errorMessage?: string;
+    wrongOption?: number | null;
+    submitting?: boolean;
   } | null>(null);
 
   const loadLesson = useCallback(async () => {
@@ -97,6 +103,7 @@ export function LessonPage() {
       setStudyTab(hasTasks ? 'tasks' : 'notes');
       setActiveTaskQuiz(null);
       setCopyPopup(null);
+      setMobileSyllabusOpen(false);
       lastSavedPosRef.current = res.study.position;
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Erro ao carregar aula.', 'error');
@@ -267,6 +274,12 @@ export function LessonPage() {
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileSyllabusOpen(false);
+        setActiveTaskQuiz(null);
+        setCopyPopup(null);
+        return;
+      }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       const vid = videoRef.current;
@@ -405,22 +418,171 @@ export function LessonPage() {
     ? Math.round((completedCount * 100) / scopedSyllabus.length)
     : 0;
 
+  const renderSyllabusPanel = (onClose: () => void, closeLabel: string, closeAfterNavigate: boolean) => (
+    <>
+      <div className="shrink-0 border-b border-[var(--line)] p-4">
+        <div className="flex items-start justify-between gap-2">
+          <h2 className="line-clamp-2 text-sm font-semibold tracking-tight text-[var(--ink)]">
+            {activeModuleId ? data.lesson.section : data.course.title}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            title={closeLabel}
+            aria-label={closeLabel}
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--muted)] transition hover:bg-[var(--surface-muted)] hover:text-[var(--accent)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <p className="mt-3 mb-1 text-[11px] font-medium tracking-wider text-[var(--muted)] uppercase">
+          Progresso do módulo
+        </p>
+        <div className="mb-1 h-4 w-full overflow-hidden rounded-full border-2 border-[var(--line)] bg-[var(--surface-muted)]">
+          <div
+            className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+        <p className="mt-1 text-[11px] text-[var(--muted)] tabular-nums">
+          {completedCount} de {scopedSyllabus.length} aulas concluídas
+        </p>
+      </div>
+
+      <div className="flex-1 space-y-3 overflow-y-auto px-3 py-4">
+        {data.copilot_modal || data.copilot ? (
+          <button
+            type="button"
+            onClick={() => {
+              if (closeAfterNavigate) onClose();
+              setCopilotModalOpen(true);
+            }}
+            className="flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] p-3 text-left transition hover:border-[var(--accent)] hover:brightness-105"
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)]/20 text-[var(--accent)]">
+                <Sparkles className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="text-xs font-bold tracking-wide text-[var(--ink)] uppercase">
+                  Copiloto IA
+                </p>
+                <p className="text-[11px] text-[var(--muted)]">Copie e cole na sua IA</p>
+              </div>
+            </div>
+            <Copy className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+          </button>
+        ) : user?.role === 'root' ? (
+          <Link
+            to={`/admin?curso=${data.course.id}`}
+            onClick={() => closeAfterNavigate && onClose()}
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)]/70 p-3 text-left text-xs text-[var(--muted)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          >
+            <span className="flex items-center gap-2 font-semibold">
+              <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+              Configurar Copiloto IA deste módulo
+            </span>
+            <Settings className="h-3.5 w-3.5" />
+          </Link>
+        ) : null}
+
+        <div className="space-y-3">
+          {Array.from(topicGroups.entries()).map(([groupTitle, items]) => {
+            const groupDuration = items.reduce((sum, i) => sum + (i.duration || 0), 0);
+            const containsCurrent = items.some((i) => i.id === data.lesson.id);
+            return (
+              <details
+                key={groupTitle}
+                open={containsCurrent}
+                className="ibe-glass-card group overflow-hidden rounded-xl border border-[var(--line)]/60 bg-[var(--surface)]/55 shadow-sm"
+              >
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-left transition hover:bg-[var(--surface-muted)]/50">
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ChevronRight className="h-4 w-4 shrink-0 text-[var(--muted)] transition group-open:hidden" />
+                    <ChevronDown className="hidden h-4 w-4 shrink-0 text-[var(--accent)] transition group-open:block" />
+                    <span className="text-[11px] font-bold tracking-wider text-[var(--ink)] uppercase">
+                      {groupTitle}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-[11px] text-[var(--muted)]">
+                    {items.length} {items.length === 1 ? 'aula' : 'aulas'}
+                    {groupDuration > 0 ? ` · ${formatDuration(groupDuration)}` : ''}
+                  </span>
+                </summary>
+                <div className="space-y-1 pb-2">
+                  {items.map((item) => {
+                    const isCurrent = item.id === data.lesson.id;
+                    return (
+                      <Link
+                        key={item.id}
+                        to={`/aula/${item.id}${moduleSuffix}`}
+                        onClick={() => closeAfterNavigate && onClose()}
+                        className={`mx-2 flex items-start gap-3 rounded-lg px-4 py-2.5 text-sm transition-colors ${
+                          isCurrent
+                            ? 'bg-[var(--accent)]/12 font-medium text-[var(--ink)]'
+                            : 'text-[var(--ink)]/85 hover:bg-[var(--surface-muted)]/50'
+                        }`}
+                      >
+                        {item.done ? (
+                          <CheckCircle2 className="mt-0.5 h-[22px] w-[22px] shrink-0 text-[var(--success)]" />
+                        ) : isCurrent ? (
+                          <span className="mt-0.5 flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border-2 border-[var(--accent)]">
+                            <span className="h-2.5 w-2.5 rounded-full bg-[var(--accent)]" />
+                          </span>
+                        ) : (
+                          <Circle className="mt-0.5 h-[22px] w-[22px] shrink-0 text-[var(--muted)]/40" />
+                        )}
+                        <span className="min-w-0 flex-1">
+                          <span className="block leading-snug">{item.title}</span>
+                          {item.duration > 0 && (
+                            <span className="mt-0.5 block text-[11px] text-[var(--muted)]">
+                              {formatDuration(item.duration)}
+                            </span>
+                          )}
+                        </span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              </details>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+
   return (
-    <div className="flex w-full flex-col lg:min-h-[calc(100vh-4rem)] lg:flex-row">
+    <div className="relative flex w-full flex-col min-[968px]:min-h-[calc(100vh-4rem)] min-[968px]:flex-row">
       {/* Main Lesson Column */}
-      <div className="min-w-0 flex-1">
-        {/* Top Editorial Header (900px centered, 836px inner width matching ibe.IA) */}
+      <div className="relative min-w-0 flex-1">
+        {/* Desktop Floating Sidebar Toggle (sits cleanly inside lesson area below header, never overlapping TopNav) */}
+        {!syllabusOpen && (
+          <div className="pointer-events-none sticky top-20 z-30 hidden h-0 justify-end overflow-visible pt-5 pr-5 min-[968px]:flex">
+            <button
+              type="button"
+              onClick={() => setSyllabusOpen(true)}
+              title="Abrir lista de aulas"
+              aria-label="Abrir lista de aulas"
+              className="pointer-events-auto inline-flex h-10 w-10 items-center justify-center rounded-md border border-[var(--line)] bg-[var(--surface)]/90 text-[var(--ink)] shadow-lg backdrop-blur-md transition hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+            >
+              <List className="h-5 w-5" />
+            </button>
+          </div>
+        )}
+
+        {/* Top Editorial Header (900px centered, matching ibe.IA) */}
         <div className="mx-auto w-full max-w-[900px] px-4 pt-6 pb-5 sm:px-6 lg:px-8">
-          {/* Breadcrumb + Utility Strip */}
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          {/* Breadcrumb + Utility Strip + Mobile Hamburger (exact Print 1 match) */}
+          <div className="mb-4 flex items-start justify-between gap-3">
             <nav
               aria-label="Breadcrumb"
-              className="flex flex-wrap items-center gap-1.5 text-sm text-[var(--muted)]"
+              className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm text-[var(--muted)]"
             >
               <Link to={`/?formacao=${data.formation.id}`} className="hover:text-[var(--ink)]">
                 {data.formation.title}
               </Link>
-              <ChevronRight className="h-3.5 w-3.5 opacity-70" />
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" />
               <Link
                 to={
                   data.trail.kind === 'trilha'
@@ -431,7 +593,7 @@ export function LessonPage() {
               >
                 {data.trail.title}
               </Link>
-              <ChevronRight className="h-3.5 w-3.5 opacity-70" />
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" />
               <Link
                 to={`/curso/${data.course.id}?indice=1`}
                 className="hover:text-[var(--ink)]"
@@ -440,17 +602,17 @@ export function LessonPage() {
               </Link>
               {(moduleCount > 1 || data.course.display_mode === 'modules') && (
                 <>
-                  <ChevronRight className="h-3.5 w-3.5 opacity-70" />
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" />
                   <span className="font-semibold text-[var(--ink)]">{data.lesson.section}</span>
                 </>
               )}
             </nav>
 
-            <div className="flex items-center gap-2">
+            <div className={`flex shrink-0 items-center gap-2 ${!syllabusOpen ? 'min-[968px]:mr-12' : ''}`}>
               {(moduleCount > 1 || data.course.display_mode === 'modules') && (
                 <Link
                   to={`/curso/${data.course.id}?indice=1`}
-                  className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] transition hover:border-[var(--accent)]"
+                  className="hidden h-8 items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--surface)]/80 px-2.5 text-xs font-medium text-[var(--ink)] transition hover:border-[var(--accent)] sm:inline-flex"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" /> Sessões
                 </Link>
@@ -458,21 +620,22 @@ export function LessonPage() {
               {user?.role === 'root' && (
                 <Link
                   to={`/admin?curso=${data.course.id}`}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] transition hover:border-[var(--accent)]"
+                  className="hidden h-8 items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--surface)]/80 px-2.5 text-xs font-medium text-[var(--ink)] transition hover:border-[var(--accent)] sm:inline-flex"
                 >
                   <Settings className="h-3.5 w-3.5" />
                   Editar no Admin
                 </Link>
               )}
-              {!syllabusOpen && (
-                <button
-                  type="button"
-                  onClick={() => setSyllabusOpen(true)}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] transition hover:border-[var(--accent)]"
-                >
-                  <PanelRightOpen className="h-3.5 w-3.5" /> Abrir lista de aulas
-                </button>
-              )}
+              {/* Mobile/Tablet Hamburger Button (exact Print 1 replica — opens right-side drawer) */}
+              <button
+                type="button"
+                onClick={() => setMobileSyllabusOpen(true)}
+                aria-label="Abrir lista de aulas"
+                title="Abrir lista de aulas"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-[var(--line)] bg-[var(--surface)]/80 text-[var(--ink)] backdrop-blur-sm transition hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] min-[968px]:hidden"
+              >
+                <Menu className="h-5 w-5" />
+              </button>
             </div>
           </div>
 
@@ -493,9 +656,10 @@ export function LessonPage() {
               </p>
             )}
 
-            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
-              {preferences.show_student_transcript && data.lesson.transcript && (
-                <div className="inline-flex h-8 items-center overflow-hidden rounded-md border border-[var(--line)] bg-[var(--surface)]/80">
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-3">
+              {/* Copiar Transcrição always placed immediately to the left of Favorito (exact ibe.IA layout) */}
+              {data.lesson.transcript ? (
+                <div className="inline-flex h-8 items-center overflow-hidden rounded-md border border-[var(--line)] bg-[var(--surface)]/75">
                   <button
                     type="button"
                     onClick={() =>
@@ -509,14 +673,14 @@ export function LessonPage() {
                         },
                       )
                     }
-                    className="inline-flex h-full items-center gap-1.5 px-3 text-xs font-medium text-[var(--muted)] transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                    className="inline-flex h-full items-center gap-1.5 px-3 text-sm font-medium text-[var(--muted)] transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
                   >
                     {copiedKey === 'header-transcript' ? (
-                      <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                      <Check className="h-4 w-4 text-[var(--success)]" />
                     ) : (
-                      <Clipboard className="h-3.5 w-3.5" />
+                      <Clipboard className="h-4 w-4" />
                     )}
-                    Copiar Transcrição
+                    <span className="hidden sm:inline">Copiar Transcrição</span>
                   </button>
                   <button
                     type="button"
@@ -531,10 +695,21 @@ export function LessonPage() {
                     title="Abrir pop-up para ler e copiar texto"
                     className="inline-flex h-full items-center border-l border-[var(--line)] px-2 text-[11px] font-semibold text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
                   >
-                    Pop-up
+                    Ver
                   </button>
                 </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  title="Nenhuma transcrição cadastrada para esta aula (adicione no Admin > Editar Aula > Transcrição)"
+                  className="inline-flex h-8 cursor-not-allowed items-center gap-1.5 rounded-md px-3 text-sm font-medium text-[var(--muted)]/55"
+                >
+                  <Clipboard className="h-4 w-4" />
+                  <span className="hidden sm:inline">Copiar Transcrição</span>
+                </button>
               )}
+
               <button
                 type="button"
                 onClick={() => void sendStudyAction({ action: 'favorite' }, true)}
@@ -548,42 +723,44 @@ export function LessonPage() {
               >
                 <Star className={`h-4 w-4 ${data.study.favorite ? 'fill-current' : ''}`} />
               </button>
-              <button
-                type="button"
-                onClick={() => void sendStudyAction({ action: 'like' })}
-                aria-pressed={data.study.reaction === 1}
-                aria-label={data.study.reaction === 1 ? 'Remover curtida' : 'Curtir esta aula'}
-                title={data.study.reaction === 1 ? 'Remover curtida' : 'Curtir esta aula'}
-                className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition ${
-                  data.study.reaction === 1
-                    ? 'border-[var(--success)] bg-emerald-500/15 text-[var(--success)]'
-                    : 'border-transparent text-[var(--muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]'
-                }`}
-              >
-                <ThumbsUp className={`h-4 w-4 ${data.study.reaction === 1 ? 'fill-current' : ''}`} />
-              </button>
-              <button
-                type="button"
-                onClick={() => void sendStudyAction({ action: 'dislike' })}
-                aria-pressed={data.study.reaction === -1}
-                aria-label={
-                  data.study.reaction === -1
-                    ? 'Remover avaliação negativa'
-                    : 'Não curtir esta aula'
-                }
-                title={
-                  data.study.reaction === -1
-                    ? 'Remover avaliação negativa'
-                    : 'Não curtir esta aula'
-                }
-                className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition ${
-                  data.study.reaction === -1
-                    ? 'border-[var(--danger)] bg-red-500/15 text-[var(--danger)]'
-                    : 'border-transparent text-[var(--muted)] hover:bg-red-500/10 hover:text-[var(--danger)]'
-                }`}
-              >
-                <ThumbsDown className={`h-4 w-4 ${data.study.reaction === -1 ? 'fill-current' : ''}`} />
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void sendStudyAction({ action: 'like' })}
+                  aria-pressed={data.study.reaction === 1}
+                  aria-label={data.study.reaction === 1 ? 'Remover curtida' : 'Curtir esta aula'}
+                  title={data.study.reaction === 1 ? 'Remover curtida' : 'Curtir esta aula'}
+                  className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition ${
+                    data.study.reaction === 1
+                      ? 'border-[var(--success)] bg-emerald-500/15 text-[var(--success)]'
+                      : 'border-transparent text-[var(--muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]'
+                  }`}
+                >
+                  <ThumbsUp className={`h-4 w-4 ${data.study.reaction === 1 ? 'fill-current' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void sendStudyAction({ action: 'dislike' })}
+                  aria-pressed={data.study.reaction === -1}
+                  aria-label={
+                    data.study.reaction === -1
+                      ? 'Remover avaliação negativa'
+                      : 'Não curtir esta aula'
+                  }
+                  title={
+                    data.study.reaction === -1
+                      ? 'Remover avaliação negativa'
+                      : 'Não curtir esta aula'
+                  }
+                  className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition ${
+                    data.study.reaction === -1
+                      ? 'border-[var(--danger)] bg-red-500/15 text-[var(--danger)]'
+                      : 'border-transparent text-[var(--muted)] hover:bg-red-500/10 hover:text-[var(--danger)]'
+                  }`}
+                >
+                  <ThumbsDown className={`h-4 w-4 ${data.study.reaction === -1 ? 'fill-current' : ''}`} />
+                </button>
+              </div>
             </div>
           </header>
         </div>
@@ -633,9 +810,9 @@ export function LessonPage() {
             </div>
           )}
 
-          {/* Resources Block directly below video (ibe.IA card grid) */}
+          {/* Resources Block directly below video (ibe.IA glass card grid) */}
           {(data.lesson.resources.length > 0 || data.lesson.resource_links.length > 0) && (
-            <section className="my-6">
+            <section className="my-8">
               <div className="mb-4 flex items-center gap-2">
                 <Paperclip className="h-4 w-4 text-[var(--accent)]" />
                 <h2 className="text-sm font-semibold tracking-wider text-[var(--ink)] uppercase">
@@ -649,7 +826,7 @@ export function LessonPage() {
                     href={link.url}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="group flex w-full items-center gap-3 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3 shadow-sm transition-all duration-200 hover:border-[var(--accent)]/40 hover:bg-[var(--accent-soft)]/50"
+                    className="ibe-glass-card group flex w-full items-center gap-3 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3 shadow-sm transition-all duration-200 hover:border-[var(--accent)]/35 hover:bg-[var(--accent-soft)]"
                   >
                     <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[var(--surface-muted)] text-[var(--muted)] group-hover:text-[var(--accent)]">
                       <Link2 className="h-4 w-4" />
@@ -1013,11 +1190,11 @@ export function LessonPage() {
                                   (e.currentTarget as HTMLDivElement).click();
                                 }
                               }}
-                              className={`flex cursor-pointer items-center justify-between gap-4 rounded-xl border p-4 shadow-sm backdrop-blur-md transition-all duration-200 ${
-                                checked
-                                  ? 'border-emerald-500/40 bg-emerald-500/10'
-                                  : 'border-[var(--line)] bg-[var(--surface)]/75 hover:border-[var(--accent)]/50 hover:bg-[var(--surface)]'
-                              }`}
+                                className={`ibe-glass-card flex cursor-pointer items-center justify-between gap-4 rounded-xl border p-4 shadow-sm backdrop-blur-md transition-all duration-300 ${
+                                  checked
+                                    ? 'border-emerald-500/40 bg-emerald-500/10'
+                                    : 'border-[var(--line)]/50 bg-[var(--surface)]/45 hover:border-[var(--accent)]/40 hover:bg-[var(--surface-muted)]/55'
+                                }`}
                             >
                               <div className="flex min-w-0 flex-1 items-center gap-3">
                                 {checked ? (
@@ -1210,6 +1387,13 @@ export function LessonPage() {
             );
           })()}
 
+          {/* Optional Lower Rich Description (below Tarefas/Anotações/Dúvidas tabs) */}
+          {data.lesson.footer_description && (
+            <section className="rounded-xl border border-[var(--line)]/50 bg-[var(--surface)]/30 p-5">
+              <RichMarkdownText content={data.lesson.footer_description} />
+            </section>
+          )}
+
           {/* Bottom Navigation (exact ibe.IA action bar) */}
           <nav className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-6">
             <div>
@@ -1279,133 +1463,29 @@ export function LessonPage() {
         </article>
       </div>
 
-      {/* Docked Right Sidebar Syllabus (320px width, ibe.IA proportion) */}
+      {/* Docked Desktop Right Sidebar Syllabus (320px width, 4px left border, push layout matching ibe.IA) */}
       {syllabusOpen && (
-        <aside className="flex w-full shrink-0 flex-col border-t border-[var(--line)] bg-[var(--surface)]/80 backdrop-blur-md lg:sticky lg:top-16 lg:h-[calc(100vh-4rem)] lg:w-[320px] lg:border-t-0 lg:border-l">
-          <div className="shrink-0 border-b border-[var(--line)] p-4">
-            <div className="flex items-start justify-between gap-2">
-              <h2 className="line-clamp-2 text-sm font-semibold text-[var(--ink)]">
-                {activeModuleId ? data.lesson.section : data.course.title}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setSyllabusOpen(false)}
-                title="Fechar lista de aulas"
-                aria-label="Fechar lista de aulas"
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--muted)] transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="mt-2.5 text-[11px] font-medium tracking-wider text-[var(--muted)] uppercase">
-              Progresso do módulo
-            </p>
-            <div className="mt-1.5 h-3 w-full overflow-hidden rounded-full border border-[var(--line)] bg-[var(--surface-muted)]">
-              <div
-                className="h-full rounded-full bg-[var(--accent)] transition-all"
-                style={{ width: `${progressPct}%` }}
-              />
-            </div>
-            <p className="mt-1.5 text-xs text-[var(--muted)]">
-              {completedCount} de {scopedSyllabus.length} aulas concluídas
-            </p>
-          </div>
-
-          <div className="flex-1 space-y-3 overflow-y-auto px-3 py-4">
-            {data.copilot_modal || data.copilot ? (
-              <button
-                type="button"
-                onClick={() => setCopilotModalOpen(true)}
-                className="flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] p-3 text-left transition hover:border-[var(--accent)] hover:brightness-105"
-              >
-                <div className="flex items-center gap-2.5">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)]/20 text-[var(--accent)]">
-                    <Sparkles className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <p className="text-xs font-bold tracking-wide text-[var(--ink)] uppercase">
-                      Copiloto IA
-                    </p>
-                    <p className="text-[11px] text-[var(--muted)]">Copie e cole na sua IA</p>
-                  </div>
-                </div>
-                <Copy className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-              </button>
-            ) : user?.role === 'root' ? (
-              <Link
-                to={`/admin?curso=${data.course.id}`}
-                className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed border-[var(--line)] bg-[var(--bg)] p-3 text-left text-xs text-[var(--muted)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
-              >
-                <span className="flex items-center gap-2 font-semibold">
-                  <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                  Configurar Copiloto IA deste módulo
-                </span>
-                <Settings className="h-3.5 w-3.5" />
-              </Link>
-            ) : null}
-
-            <div className="space-y-3">
-              {Array.from(topicGroups.entries()).map(([groupTitle, items]) => {
-                const groupDuration = items.reduce((sum, i) => sum + (i.duration || 0), 0);
-                const containsCurrent = items.some((i) => i.id === data.lesson.id);
-                return (
-                  <details
-                    key={groupTitle}
-                    open={containsCurrent}
-                    className="group overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--bg)]/70 shadow-xs"
-                  >
-                    <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-left transition hover:bg-[var(--surface-muted)]/50">
-                      <span className="flex min-w-0 items-center gap-2">
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition group-open:rotate-180" />
-                        <span className="text-xs font-bold tracking-wide text-[var(--ink)] uppercase">
-                          {groupTitle}
-                        </span>
-                      </span>
-                      <span className="shrink-0 text-[11px] text-[var(--muted)]">
-                        {items.length} {items.length === 1 ? 'aula' : 'aulas'}
-                        {groupDuration > 0 ? ` · ${formatDuration(groupDuration)}` : ''}
-                      </span>
-                    </summary>
-                    <div className="space-y-1 pb-2">
-                      {items.map((item) => {
-                        const isCurrent = item.id === data.lesson.id;
-                        return (
-                          <Link
-                            key={item.id}
-                            to={`/aula/${item.id}${moduleSuffix}`}
-                            className={`mx-2 flex items-start gap-3 rounded-lg px-3.5 py-2.5 text-sm transition ${
-                              isCurrent
-                                ? 'bg-[var(--accent)]/12 font-semibold text-[var(--ink)]'
-                                : 'text-[var(--ink)] hover:bg-[var(--surface-muted)]/60'
-                            }`}
-                          >
-                            {item.done ? (
-                              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--success)]" />
-                            ) : isCurrent ? (
-                              <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-2 border-[var(--accent)]">
-                                <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-                              </span>
-                            ) : (
-                              <Circle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--muted)]/60" />
-                            )}
-                            <span className="min-w-0 flex-1">
-                              <span className="block leading-snug">{item.title}</span>
-                              {item.duration > 0 && (
-                                <span className="mt-0.5 block text-xs text-[var(--muted)]">
-                                  {formatDuration(item.duration)}
-                                </span>
-                              )}
-                            </span>
-                          </Link>
-                        );
-                      })}
-                    </div>
-                  </details>
-                );
-              })}
-            </div>
-          </div>
+        <aside className="lesson-sidebar hidden w-[320px] shrink-0 flex-col border-l border-[var(--line)] bg-[var(--bg)]/95 backdrop-blur-md min-[968px]:sticky min-[968px]:top-16 min-[968px]:flex min-[968px]:h-[calc(100vh-4rem)]">
+          {renderSyllabusPanel(() => setSyllabusOpen(false), 'Ocultar lista de aulas', false)}
         </aside>
+      )}
+
+      {/* Mobile / Narrow-Viewport Right-Side Sheet Drawer (< 968px, exact Print 1 behavior) */}
+      {mobileSyllabusOpen && (
+        <div
+          onClick={() => setMobileSyllabusOpen(false)}
+          className="animate-fade-in fixed inset-0 z-50 flex justify-end bg-black/75 backdrop-blur-xs min-[968px]:hidden"
+        >
+          <aside
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Lista de aulas"
+            className="animate-slide-in-right flex h-full w-[320px] max-w-[90vw] flex-col border-l border-[var(--line)] bg-[var(--bg)] shadow-2xl"
+          >
+            {renderSyllabusPanel(() => setMobileSyllabusOpen(false), 'Fechar lista de aulas', true)}
+          </aside>
+        </div>
       )}
 
       {/* Image Lightbox */}
@@ -1444,11 +1524,11 @@ export function LessonPage() {
         />
       )}
 
-      {/* Interactive Task Quiz Dialog (exact ibe.IA modal replica) */}
+      {/* Interactive Task Quiz Dialog (exact ibe.IA Print 3 replica with correct-answer validation) */}
       {activeTaskQuiz && (
         <div
           onClick={() => setActiveTaskQuiz(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
         >
           <form
             onClick={(e) => e.stopPropagation()}
@@ -1456,64 +1536,159 @@ export function LessonPage() {
             aria-modal="true"
             onSubmit={async (e) => {
               e.preventDefault();
+              if (activeTaskQuiz.submitting) return;
               if (activeTaskQuiz.selectedOption === null) {
-                notify('Selecione uma opção para responder.', 'error');
+                setActiveTaskQuiz((prev) =>
+                  prev
+                    ? { ...prev, errorMessage: 'Selecione uma opção para responder.' }
+                    : prev,
+                );
                 return;
               }
-              await sendStudyAction({
-                action: 'task_answer',
-                task_index: activeTaskQuiz.index,
-                option_index: activeTaskQuiz.selectedOption,
-              });
-              notify(`Resposta salva! +${activeTaskQuiz.task.xp} XP`, 'success');
-              setActiveTaskQuiz(null);
+              const picked = activeTaskQuiz.selectedOption;
+              const expected = activeTaskQuiz.task.correct_index;
+              if (typeof expected === 'number' && picked !== expected) {
+                setActiveTaskQuiz((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        wrongOption: picked,
+                        errorMessage: 'Resposta incorreta. Tente novamente!',
+                      }
+                    : prev,
+                );
+                return;
+              }
+
+              setActiveTaskQuiz((prev) =>
+                prev ? { ...prev, submitting: true, errorMessage: undefined, wrongOption: null } : prev,
+              );
+              try {
+                const res = await apiFetch<{
+                  ok: boolean;
+                  correct?: boolean;
+                  error?: string;
+                  tasks?: string[];
+                  task_answers?: Record<string, number>;
+                  stats?: any;
+                }>(`/api/student/lessons/${lessonId}/study`, {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    action: 'task_answer',
+                    task_index: activeTaskQuiz.index,
+                    option_index: picked,
+                  }),
+                });
+                if (res.ok === false || res.correct === false) {
+                  setActiveTaskQuiz((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          submitting: false,
+                          wrongOption: picked,
+                          errorMessage: res.error || 'Resposta incorreta. Tente novamente!',
+                        }
+                      : prev,
+                  );
+                  return;
+                }
+                if (res.stats) updateStats(res.stats);
+                setData((prev) => {
+                  if (!prev) return prev;
+                  return {
+                    ...prev,
+                    study: {
+                      ...prev.study,
+                      tasks: res.tasks !== undefined ? res.tasks : prev.study.tasks,
+                      task_answers:
+                        res.task_answers !== undefined ? res.task_answers : prev.study.task_answers,
+                    },
+                  };
+                });
+                notify(`Resposta correta! +${activeTaskQuiz.task.xp} XP`, 'success');
+                setActiveTaskQuiz(null);
+              } catch (err) {
+                setActiveTaskQuiz((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        submitting: false,
+                        errorMessage:
+                          err instanceof ApiError ? err.message : 'Erro ao validar resposta.',
+                      }
+                    : prev,
+                );
+              }
             }}
-            className="relative flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-2xl"
+            className="relative flex max-h-[90vh] w-[calc(100%-1rem)] max-w-2xl flex-col overflow-hidden rounded-lg border border-[var(--line)] bg-[var(--bg)] shadow-2xl sm:w-full"
           >
             <button
               type="button"
               onClick={() => setActiveTaskQuiz(null)}
               aria-label="Fechar modal"
-              className="absolute top-4 right-4 inline-flex h-9 w-9 items-center justify-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] sm:top-6 sm:right-6"
+              className="absolute top-4 right-4 inline-flex h-9 w-9 items-center justify-center rounded-md text-[var(--muted)] transition hover:bg-[#522b64]/60 hover:text-[var(--ink)] sm:top-7 sm:right-7 sm:h-10 sm:w-10"
             >
               <X className="h-4 w-4" />
             </button>
 
-            <div className="flex flex-col items-center px-6 pt-8 pb-4 text-center sm:px-8">
-              <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-full border-2 border-purple-600 bg-purple-500 text-white shadow">
-                <HelpCircle className="h-8 w-8" />
+            <div className="flex flex-col items-center px-4 pt-6 pb-4 text-center sm:px-8 sm:pt-8 sm:pb-6">
+              <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-full border-2 border-purple-600 bg-purple-500 text-white shadow sm:h-16 sm:w-16">
+                <HelpCircle className="h-6 w-6 sm:h-8 sm:w-8" />
               </div>
-              <h3 className="text-xl font-semibold text-[var(--ink)] sm:text-2xl">
+              <h3 className="px-2 text-xl font-semibold tracking-tight text-[var(--ink)] sm:text-2xl">
                 {activeTaskQuiz.task.title}
               </h3>
             </div>
 
-            <div className="flex-1 space-y-3 overflow-y-auto px-6 py-4 sm:px-8">
-              <p className="text-center text-sm font-medium text-[var(--ink)]">
+            <div className="flex-1 space-y-4 overflow-y-auto px-4 py-2 sm:px-8 sm:py-4">
+              <p className="text-center text-sm font-medium text-[var(--ink)] sm:text-base">
                 Selecione uma opção
               </p>
-              <div className="grid grid-cols-1 gap-3">
+
+              {activeTaskQuiz.errorMessage && (
+                <div
+                  role="alert"
+                  className="flex items-center justify-center gap-2 rounded-lg border border-red-500/40 bg-red-500/12 px-4 py-2.5 text-sm font-medium text-red-400"
+                >
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>{activeTaskQuiz.errorMessage}</span>
+                </div>
+              )}
+
+              <div className="grid w-full grid-cols-1 gap-3 sm:gap-4">
                 {activeTaskQuiz.task.options.map((opt, oIdx) => {
                   const isSelected = activeTaskQuiz.selectedOption === oIdx;
+                  const isWrong = activeTaskQuiz.wrongOption === oIdx;
                   return (
                     <button
                       key={oIdx}
                       type="button"
                       onClick={() =>
                         setActiveTaskQuiz((prev) =>
-                          prev ? { ...prev, selectedOption: oIdx } : prev,
+                          prev
+                            ? {
+                                ...prev,
+                                selectedOption: oIdx,
+                                errorMessage: undefined,
+                                wrongOption: null,
+                              }
+                            : prev,
                         )
                       }
-                      className={`flex min-h-[60px] w-full items-center gap-3 rounded-lg border-2 px-5 py-3.5 text-left text-sm font-medium transition sm:text-base ${
-                        isSelected
-                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink)]'
-                          : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--accent)]/60 hover:bg-[var(--surface-muted)]/60'
+                      className={`flex h-auto min-h-[60px] w-full items-center gap-3 rounded-lg border-2 px-4 py-4 text-left text-sm font-medium transition-all sm:min-h-[70px] sm:px-6 sm:text-base ${
+                        isWrong
+                          ? 'border-[var(--danger)] bg-red-500/15 text-[var(--ink)]'
+                          : isSelected
+                            ? 'border-[var(--accent)] bg-[var(--accent)] text-white shadow-md hover:bg-[var(--accent-hover)]'
+                            : 'border-[var(--line)] bg-[var(--surface)]/45 text-[var(--ink)] hover:border-purple-500/50 hover:bg-[#522b64]/45'
                       }`}
                     >
-                      {isSelected ? (
-                        <CheckCircle2 className="h-5 w-5 shrink-0 text-[var(--accent)]" />
+                      {isSelected && !isWrong ? (
+                        <CheckCircle2 className="h-5 w-5 shrink-0 text-white sm:h-6 sm:w-6" />
+                      ) : isWrong ? (
+                        <AlertCircle className="h-5 w-5 shrink-0 text-[var(--danger)] sm:h-6 sm:w-6" />
                       ) : (
-                        <Circle className="h-5 w-5 shrink-0 text-[var(--muted)]" />
+                        <Circle className="h-5 w-5 shrink-0 text-[var(--muted)] sm:h-6 sm:w-6" />
                       )}
                       <span>{opt}</span>
                     </button>
@@ -1522,19 +1697,22 @@ export function LessonPage() {
               </div>
             </div>
 
-            <div className="flex flex-col-reverse gap-2 border-t border-[var(--line)] px-6 py-4 sm:flex-row sm:justify-end sm:gap-3 sm:px-8 sm:py-5">
+            <div className="flex flex-col-reverse gap-2 border-t border-[var(--line)] px-4 pt-4 pb-4 sm:flex-row sm:justify-end sm:gap-3 sm:px-8 sm:pt-6 sm:pb-8">
               <button
                 type="button"
                 onClick={() => setActiveTaskQuiz(null)}
-                className="h-10 rounded-md px-4 py-2 text-sm font-medium text-[var(--muted)] hover:bg-red-500/10 hover:text-[var(--danger)]"
+                className="h-10 rounded-md px-4 py-2 text-sm font-medium text-[var(--muted)] transition-all hover:scale-105 hover:bg-red-900/15 hover:text-red-400"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
-                className="inline-flex h-10 items-center justify-center rounded-md bg-[var(--accent)] px-5 py-2 text-sm font-semibold text-white hover:bg-[var(--accent-hover)]"
+                disabled={activeTaskQuiz.submitting}
+                className="inline-flex h-10 items-center justify-center rounded-md bg-[var(--accent)] px-5 py-2 text-sm font-medium text-white shadow-md transition hover:bg-[var(--accent-hover)] disabled:opacity-60"
               >
-                Salvar Resposta +{activeTaskQuiz.task.xp} XP
+                {activeTaskQuiz.submitting
+                  ? 'Verificando...'
+                  : `Salvar Resposta +${activeTaskQuiz.task.xp} XP`}
               </button>
             </div>
           </form>

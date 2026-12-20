@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch, uploadWithProgress } from '../../api/client';
 import { DropzoneField } from '../../components/DropzoneField';
+import { RichTextEditor } from '../../components/RichTextEditor';
 import { useAuth } from '../../context/AuthContext';
 import type {
   LessonDetail,
@@ -66,7 +67,6 @@ export function LessonEditorModal({
 }: LessonEditorModalProps) {
   const { notify } = useAuth();
   const videoRef = useRef<HTMLVideoElement>(null);
-  const descRef = useRef<HTMLTextAreaElement>(null);
 
   const [tab, setTab] = useState<EditorTab>('video');
   const [title, setTitle] = useState('');
@@ -75,6 +75,7 @@ export function LessonEditorModal({
   const [newModuleName, setNewModuleName] = useState('Aulas');
   const [subtitle, setSubtitle] = useState('');
   const [description, setDescription] = useState('');
+  const [footerDescription, setFooterDescription] = useState('');
   const [durationMinutes, setDurationMinutes] = useState('');
 
   // Video
@@ -114,6 +115,7 @@ export function LessonEditorModal({
     setNewModuleName('Aulas');
     setSubtitle(lesson?.subtitle || '');
     setDescription(lesson?.description || '');
+    setFooterDescription(lesson?.footer_description || '');
     setDurationMinutes(lesson && lesson.duration > 0 ? String(Number((lesson.duration / 60).toFixed(2))) : '');
     setVideoFiles([]);
     setVideoPath('');
@@ -262,6 +264,7 @@ export function LessonEditorModal({
       }
       form.set('subtitle', subtitle.trim());
       form.set('description', description.trim());
+      form.set('footer_description', footerDescription.trim());
       form.set('topic', topic.trim());
       if (durationMinutes.trim()) form.set('duration_minutes', durationMinutes.trim());
       if (removeVideo) form.set('remove_video', '1');
@@ -534,80 +537,40 @@ export function LessonEditorModal({
                 />
               </label>
 
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                    Descrição abaixo do vídeo (aceita **negrito** e links `[clique aqui](https://...)`)
+                    Descrição abaixo dos Recursos (Editor tipo Word com links, negrito, listas e títulos)
                   </span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const ta = descRef.current;
-                        if (!ta) return;
-                        const s = ta.selectionStart ?? description.length;
-                        const e = ta.selectionEnd ?? description.length;
-                        const sel = description.slice(s, e) || 'texto';
-                        const next = `${description.slice(0, s)}**${sel}**${description.slice(e)}`;
-                        setDescription(next);
-                      }}
-                      className="rounded-md border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-bold text-[var(--ink)] hover:border-[var(--accent)]"
-                      title="Inserir negrito (**texto**)"
-                    >
-                      B
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const ta = descRef.current;
-                        if (!ta) return;
-                        const s = ta.selectionStart ?? description.length;
-                        const e = ta.selectionEnd ?? description.length;
-                        const sel = description.slice(s, e) || 'texto';
-                        const next = `${description.slice(0, s)}*${sel}*${description.slice(e)}`;
-                        setDescription(next);
-                      }}
-                      className="rounded-md border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 text-[11px] italic text-[var(--ink)] hover:border-[var(--accent)]"
-                      title="Inserir itálico (*texto*)"
-                    >
-                      I
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const url = window.prompt('URL do link (https://...):', 'https://');
-                        if (!url || !url.trim()) return;
-                        const ta = descRef.current;
-                        const s = ta?.selectionStart ?? description.length;
-                        const e = ta?.selectionEnd ?? description.length;
-                        const label = description.slice(s, e).trim() || 'clique aqui';
-                        const snippet = `[${label}](${url.trim()})`;
-                        const next = `${description.slice(0, s)}${snippet}${description.slice(e)}`;
-                        setDescription(next);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
-                      title="Inserir link clicável no texto"
-                    >
-                      <Link2 className="h-3 w-3" /> Inserir Link
-                    </button>
-                  </div>
                 </div>
-                <textarea
-                  ref={descRef}
-                  rows={4}
+                <RichTextEditor
                   value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  placeholder={'Escreva a descrição completa que aparece abaixo do vídeo...\nEx: Link Mapa Mental: [clique aqui](https://miro.com/...)'}
-                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                  onChange={setDescription}
+                  placeholder="Escreva a descrição que aparece logo abaixo do vídeo e dos Recursos. Use o botão Link na barra acima para embutir links clicáveis (ex: clique aqui)..."
+                  minHeightClass="min-h-[150px]"
                 />
                 {description.trim() && (
                   <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-muted)]/30 p-3">
                     <span className="mb-1.5 block text-[10px] font-bold tracking-wider text-[var(--muted)] uppercase">
-                      Pré-visualização na página da aula
+                      Pré-visualização abaixo dos Recursos
                     </span>
                     <RichMarkdownText content={description} className="text-sm" />
                   </div>
                 )}
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                    Descrição Inferior / Rodapé da Aula (opcional — abaixo das Tarefas/Abas)
+                  </span>
+                </div>
+                <RichTextEditor
+                  value={footerDescription}
+                  onChange={setFooterDescription}
+                  placeholder="Opcional: texto rico, avisos ou links extras que aparecerão na parte inferior da aula, abaixo das Tarefas..."
+                  minHeightClass="min-h-[120px]"
+                />
               </div>
 
               {previewVideoUrl && (
@@ -1185,51 +1148,67 @@ export function LessonEditorModal({
                       {task.options.length > 0 && (
                         <div className="space-y-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface-muted)]/30 p-2.5">
                           <span className="block text-[10px] font-bold tracking-wider text-[var(--muted)] uppercase">
-                            Opções de resposta (selecione a bolinha da opção correta)
+                            Opções de resposta (marque a bolinha da única opção correta)
                           </span>
-                          {task.options.map((opt, oIdx) => (
-                            <div key={oIdx} className="flex items-center gap-2">
-                              <input
-                                type="radio"
-                                name={`correct-${task.id || idx}`}
-                                checked={task.correct_index === oIdx}
-                                onChange={() => {
-                                  const next = [...tasksList];
-                                  next[idx] = { ...task, correct_index: oIdx };
-                                  setTasksList(next);
-                                }}
-                                title="Marcar como resposta recomendada/correta"
-                                className="h-3.5 w-3.5 accent-[var(--accent)]"
-                              />
-                              <input
-                                type="text"
-                                value={opt}
-                                onChange={(e) => {
-                                  const nextOpts = [...task.options];
-                                  nextOpts[oIdx] = e.target.value;
-                                  const next = [...tasksList];
-                                  next[idx] = { ...task, options: nextOpts };
-                                  setTasksList(next);
-                                }}
-                                placeholder={`Opção ${oIdx + 1}...`}
-                                className="flex-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--ink)]"
-                              />
-                              {task.options.length > 2 && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const nextOpts = task.options.filter((_, oi) => oi !== oIdx);
+                          {task.options.map((opt, oIdx) => {
+                            const isCorrectOpt = task.correct_index === oIdx;
+                            return (
+                              <div key={oIdx} className="flex items-center gap-2">
+                                <input
+                                  type="radio"
+                                  name={`correct-${task.id || idx}`}
+                                  checked={isCorrectOpt}
+                                  onChange={() => {
                                     const next = [...tasksList];
-                                    next[idx] = { ...task, options: nextOpts, correct_index: 0 };
+                                    next[idx] = { ...task, correct_index: oIdx };
                                     setTasksList(next);
                                   }}
-                                  className="text-xs text-[var(--muted)] hover:text-[var(--danger)]"
-                                >
-                                  ×
-                                </button>
-                              )}
-                            </div>
-                          ))}
+                                  title="Marcar como única resposta correta"
+                                  className="h-3.5 w-3.5 accent-emerald-500"
+                                />
+                                <input
+                                  type="text"
+                                  value={opt}
+                                  onChange={(e) => {
+                                    const nextOpts = [...task.options];
+                                    nextOpts[oIdx] = e.target.value;
+                                    const next = [...tasksList];
+                                    next[idx] = { ...task, options: nextOpts };
+                                    setTasksList(next);
+                                  }}
+                                  placeholder={`Opção ${oIdx + 1}...`}
+                                  className={`flex-1 rounded-lg border px-2.5 py-1 text-xs text-[var(--ink)] ${
+                                    isCorrectOpt
+                                      ? 'border-emerald-500/50 bg-emerald-500/10'
+                                      : 'border-[var(--line)] bg-[var(--surface)]'
+                                  }`}
+                                />
+                                {isCorrectOpt && (
+                                  <span className="shrink-0 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
+                                    ✓ Correta
+                                  </span>
+                                )}
+                                {task.options.length > 2 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextOpts = task.options.filter((_, oi) => oi !== oIdx);
+                                      let nextCorrect = task.correct_index ?? 0;
+                                      if (oIdx === nextCorrect) nextCorrect = 0;
+                                      else if (oIdx < nextCorrect) nextCorrect -= 1;
+                                      nextCorrect = Math.max(0, Math.min(nextCorrect, nextOpts.length - 1));
+                                      const next = [...tasksList];
+                                      next[idx] = { ...task, options: nextOpts, correct_index: nextCorrect };
+                                      setTasksList(next);
+                                    }}
+                                    className="text-xs text-[var(--muted)] hover:text-[var(--danger)]"
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
                           <button
                             type="button"
                             onClick={() => {

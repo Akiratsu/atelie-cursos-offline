@@ -192,6 +192,7 @@ export interface LessonDetail {
   title: string;
   subtitle?: string;
   description: string;
+  footer_description?: string;
   has_video: boolean;
   video_exists: boolean;
   video_name: string;
@@ -535,6 +536,7 @@ export interface StudentLessonResponse {
     title: string;
     subtitle?: string;
     description: string;
+    footer_description?: string;
     section: string;
     topic: string;
     module_id: number;

@@ -1,6 +1,7 @@
 import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { TopNav } from './components/TopNav';
+import { XpStrip } from './components/XpStrip';
 import { FloatingAssistant } from './components/FloatingAssistant';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LoginPage } from './pages/LoginPage';
@@ -31,6 +32,7 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen bg-[var(--bg)]">
       <TopNav />
+      <XpStrip />
       <main>{children}</main>
       <FloatingAssistant />
     </div>
