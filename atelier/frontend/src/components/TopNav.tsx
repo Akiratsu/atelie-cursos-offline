@@ -11,7 +11,6 @@ import {
   ChevronsUpDown,
   Cpu,
   ExternalLink,
-  Flame,
   Gift,
   HelpCircle,
   History,
@@ -203,9 +202,9 @@ export function TopNav() {
 
   return (
     <>
-      <header className="sticky top-0 z-30 border-b border-[var(--line)] bg-[var(--surface)]/95 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-4">
-          <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
+      <header className="sticky top-0 z-40 border-b border-[var(--line)] bg-[var(--surface)]/95 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-[1600px] flex-nowrap items-center justify-between gap-2 px-3 sm:gap-3 sm:px-4">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <button
               type="button"
               onClick={() => setDrawerOpen(true)}
@@ -224,16 +223,16 @@ export function TopNav() {
               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--accent)] text-sm font-bold text-white">
                 ◩
               </span>
-              <span className="hidden xl:inline">Ateliê</span>
+              <span className="hidden 2xl:inline">Ateliê</span>
             </Link>
 
-            {/* Top-left Formações / Especializações / Categorias Switcher */}
+            {/* Top-left Formações / Especializações / Categorias Switcher (fixed min/max so nav never overlaps it) */}
             {formations.length > 0 && (
-              <div ref={portalMenuRef} className="relative min-w-0 shrink">
+              <div ref={portalMenuRef} className="relative z-10 shrink-0">
                 <button
                   type="button"
                   onClick={() => setPortalMenuOpen((v) => !v)}
-                  className="inline-flex max-w-[190px] items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/80 px-2 py-1.5 text-left text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] sm:max-w-[215px]"
+                  className="inline-flex h-10 w-[190px] items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/85 px-2.5 text-left text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] sm:w-[220px]"
                   title="Alternar entre Formações, Especializações e Categorias"
                 >
                   {(activeGuidedTrail?.cover_url || (!activeGuidedTrail && currentPortal?.cover_url)) ? (
@@ -247,7 +246,7 @@ export function TopNav() {
                       {activeGuidedTrail?.icon || '◩'}
                     </span>
                   )}
-                  <span className="line-clamp-2 flex-1 leading-tight">
+                  <span className="min-w-0 flex-1 truncate leading-tight">
                     {activeGuidedTrail?.title || currentPortal?.title || 'Selecionar catálogo'}
                   </span>
                   <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
@@ -329,14 +328,14 @@ export function TopNav() {
               </div>
             )}
 
-            <nav className="hidden shrink-0 items-center gap-0.5 min-[1024px]:flex">
+            <nav className="ml-1 hidden shrink-0 items-center gap-0.5 min-[1220px]:flex">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 return (
                   <Link
                     key={item.to}
                     to={item.to}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium whitespace-nowrap transition xl:px-2.5 xl:text-sm ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium whitespace-nowrap transition 2xl:px-2.5 2xl:text-sm ${
                       item.active && !isAdmin
                         ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                         : 'text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]'
@@ -353,7 +352,7 @@ export function TopNav() {
                   <button
                     type="button"
                     onClick={() => setLinksMenuOpen((v) => !v)}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--muted)] transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] xl:px-2.5 xl:text-sm"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium whitespace-nowrap text-[var(--muted)] transition hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] 2xl:px-2.5 2xl:text-sm"
                   >
                     <Link2 className="h-4 w-4 shrink-0" />
                     Links
@@ -435,25 +434,6 @@ export function TopNav() {
                 Ctrl K
               </kbd>
             </button>
-
-            <Link
-              to="/progresso"
-              className="hidden h-9 items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--surface-muted)]/60 px-2.5 text-xs font-semibold whitespace-nowrap text-[var(--ink)] hover:border-[var(--accent)] xl:inline-flex"
-              title="Ver progresso e XP"
-            >
-              <span>Nv. {stats.level}</span>
-              <span className="text-[var(--muted)]">•</span>
-              <span className="text-[var(--accent)]">{stats.xp} XP</span>
-              {stats.streak > 0 && (
-                <>
-                  <span className="text-[var(--muted)]">•</span>
-                  <span className="inline-flex items-center gap-0.5 text-amber-500">
-                    <Flame className="h-3.5 w-3.5" />
-                    {stats.streak}d
-                  </span>
-                </>
-              )}
-            </Link>
 
             {user.role === 'root' && (
               <Link
@@ -565,10 +545,13 @@ export function TopNav() {
               <div className="space-y-1">
                 {[
                   { to: '/', label: 'Início', icon: BookOpen, active: location.pathname === '/' && !searchParams.get('ver') },
+                  { to: '/formacoes', label: 'Formações', icon: LayoutDashboard, active: location.pathname === '/formacoes' },
                   { to: '/agenda', label: 'Agenda', icon: Calendar, active: location.pathname === '/agenda' },
                   { to: '/?ver=favoritos', label: 'Favoritos', icon: Bookmark, active: searchParams.get('ver') === 'favoritos' },
                   { to: '/?ver=historico', label: 'Histórico', icon: History, active: searchParams.get('ver') === 'historico' },
                   { to: '/ebooks', label: 'E-books', icon: BookOpen, active: location.pathname === '/ebooks', badge: ebooksCount > 0 ? ebooksCount : undefined },
+                  { to: '/assistente', label: 'Assistente IA', icon: Bot, active: location.pathname === '/assistente' },
+                  { to: '/perfil', label: 'MCP', icon: Cpu, active: location.pathname === '/perfil' },
                 ].map((nav) => {
                   const Icon = nav.icon;
                   return (

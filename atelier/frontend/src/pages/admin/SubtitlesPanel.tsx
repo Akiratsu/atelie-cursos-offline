@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  CheckSquare,
   Download,
   ExternalLink,
   Languages,
@@ -10,11 +11,13 @@ import {
   Play,
   RefreshCw,
   Save,
+  Search,
   Sparkles,
   Square,
   Subtitles,
   Trash2,
   Wand2,
+  X,
 } from 'lucide-react';
 import { ApiError, apiFetch, getCsrfToken } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
@@ -85,13 +88,17 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
   const [courseLessons, setCourseLessons] = useState<SubtitleLessonStatus[]>([]);
   const [loadingTree, setLoadingTree] = useState(false);
 
-  // Batch / Individual Translation controls
+  // Batch / Selection / Individual Translation controls
   const [sourceLang, setSourceLang] = useState('auto');
   const [targetLang, setTargetLang] = useState('pt');
+  const [targetLangs, setTargetLangs] = useState<string[]>(['pt']);
   const [provider, setProvider] = useState<SubtitleTranslateProvider>('argos_offline');
   const [model, setModel] = useState('small');
   const [skipExisting, setSkipExisting] = useState(true);
   const [enqueuing, setEnqueuing] = useState(false);
+  const [selectedLessonIds, setSelectedLessonIds] = useState<Set<number>>(new Set());
+  const [lessonFilter, setLessonFilter] = useState<'all' | 'none' | 'original' | 'translated'>('all');
+  const [lessonSearch, setLessonSearch] = useState('');
 
   // Queue monitor
   const [queue, setQueue] = useState<SubtitleQueueStatus | null>(null);
@@ -178,6 +185,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
   }, [loadSettings, loadQueue]);
 
   useEffect(() => {
+    setSelectedLessonIds(new Set());
     void loadCourseTree(selectedCourseId);
   }, [selectedCourseId, loadCourseTree]);
 
@@ -398,6 +406,76 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     const translated = courseLessons.filter((l) => l.status_badge === 'translated').length;
     return { total, none, original, translated };
   }, [courseLessons]);
+
+  const filteredCourseLessons = useMemo(() => {
+    const q = lessonSearch.trim().toLowerCase();
+    return courseLessons.filter((l) => {
+      if (lessonFilter !== 'all' && l.status_badge !== lessonFilter) return false;
+      if (q && !l.title.toLowerCase().includes(q) && !l.topic.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [courseLessons, lessonFilter, lessonSearch]);
+
+  const toggleTargetLangChip = (code: string) => {
+    setTargetLang(code);
+    setTargetLangs((prev) => {
+      if (prev.includes(code)) {
+        return prev.length > 1 ? prev.filter((c) => c !== code) : prev;
+      }
+      return [...prev, code];
+    });
+  };
+
+  const toggleLessonSelect = (id: number) => {
+    setSelectedLessonIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleModuleSelect = (modLessons: SubtitleLessonStatus[]) => {
+    setSelectedLessonIds((prev) => {
+      const next = new Set(prev);
+      const allSelected = modLessons.length > 0 && modLessons.every((l) => next.has(l.id));
+      for (const l of modLessons) {
+        if (allSelected) next.delete(l.id);
+        else next.add(l.id);
+      }
+      return next;
+    });
+  };
+
+  const selectByFilter = (mode: 'all' | 'visible' | 'none' | 'with_sub' | 'clear') => {
+    if (mode === 'clear') {
+      setSelectedLessonIds(new Set());
+      return;
+    }
+    if (mode === 'all') {
+      setSelectedLessonIds(new Set(courseLessons.map((l) => l.id)));
+      return;
+    }
+    if (mode === 'visible') {
+      setSelectedLessonIds(new Set(filteredCourseLessons.map((l) => l.id)));
+      return;
+    }
+    if (mode === 'none') {
+      setSelectedLessonIds(
+        new Set(courseLessons.filter((l) => l.status_badge === 'none' && l.video_exists).map((l) => l.id)),
+      );
+      return;
+    }
+    setSelectedLessonIds(
+      new Set(courseLessons.filter((l) => l.has_timed_transcript).map((l) => l.id)),
+    );
+  };
+
+  const activeTargetLangs = targetLangs.length > 0 ? targetLangs : [targetLang];
+  const activeTargetLabel = activeTargetLangs.map((c) => c.toUpperCase()).join(', ');
+  const selectedIdsArray = Array.from(selectedLessonIds);
 
   const queueTotalBatch = queue
     ? queue.total_pending + queue.done_count + queue.error_count
@@ -910,7 +988,11 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
               </select>
               <select
                 value={targetLang}
-                onChange={(e) => setTargetLang(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setTargetLang(val);
+                  setTargetLangs([val]);
+                }}
                 className="w-1/2 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-2 py-2 text-xs text-[var(--ink)]"
               >
                 {languages.map((lg) => (
@@ -938,28 +1020,95 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
           </label>
         </div>
 
+        {/* Multi-Language Target Chips (BULK translation to 1 or several languages at once) */}
+        {languages.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/50 px-3.5 py-2.5">
+            <span className="text-[11px] font-bold tracking-wider text-[var(--muted)] uppercase">
+              Idiomas destino (BULK):
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {languages.map((lg) => {
+                const active = activeTargetLangs.includes(lg.code);
+                return (
+                  <button
+                    key={lg.code}
+                    type="button"
+                    onClick={() => toggleTargetLangChip(lg.code)}
+                    title={lg.label}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold uppercase transition ${
+                      active
+                        ? 'border-[var(--accent)] bg-[var(--accent)] text-white shadow-xs'
+                        : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:border-[var(--accent)]/60 hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {lg.code.toUpperCase()}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="ml-auto text-[10px] text-[var(--muted)]">
+              Clique em 1 ou mais idiomas para traduzir em massa
+            </span>
+          </div>
+        )}
+
         {/* Batch Buttons */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)]/60 p-3.5">
           <div className="flex flex-wrap items-center gap-3 text-xs">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+            <button
+              type="button"
+              onClick={() => setLessonFilter('all')}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold transition ${
+                lessonFilter === 'all'
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+              }`}
+            >
+              Todas ({courseStats.total})
+            </button>
+            <button
+              type="button"
+              onClick={() => setLessonFilter('none')}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold transition ${
+                lessonFilter === 'none'
+                  ? 'border-red-500/50 bg-red-500/15 text-red-400'
+                  : 'border-transparent text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+              }`}
+            >
               <span className="h-2.5 w-2.5 rounded-full bg-red-500" /> {courseStats.none} sem legenda
-            </span>
-            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+            </button>
+            <button
+              type="button"
+              onClick={() => setLessonFilter('original')}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold transition ${
+                lessonFilter === 'original'
+                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
+                  : 'border-transparent text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+              }`}
+            >
               <span className="h-2.5 w-2.5 rounded-full bg-amber-400" /> {courseStats.original}{' '}
-              legenda original
-            </span>
-            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+              original
+            </button>
+            <button
+              type="button"
+              onClick={() => setLessonFilter('translated')}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold transition ${
+                lessonFilter === 'translated'
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                  : 'border-transparent text-[var(--ink)] hover:bg-[var(--surface-muted)]'
+              }`}
+            >
               <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />{' '}
               {courseStats.translated} traduzida(s)
-            </span>
-            <label className="ml-2 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--muted)]">
+            </button>
+            <label className="ml-1 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--muted)]">
               <input
                 type="checkbox"
                 checked={skipExisting}
                 onChange={(e) => setSkipExisting(e.target.checked)}
                 className="h-3.5 w-3.5 accent-[var(--accent)]"
               />
-              Pular aulas que já possuem o idioma alvo / legenda
+              Pular já existentes
             </label>
           </div>
 
@@ -982,7 +1131,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
               className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
             >
               <Wand2 className="h-3.5 w-3.5" />
-              Gerar Legendas em Todos Sem Legenda (Curso)
+              Gerar Sem Legenda (Curso)
             </button>
             <button
               type="button"
@@ -995,15 +1144,16 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                     provider,
                     source_lang: sourceLang,
                     target_lang: targetLang,
+                    target_langs: activeTargetLangs,
                     skip_existing: skipExisting,
                   },
-                  `traduzir curso para ${targetLang.toUpperCase()}`,
+                  `traduzir curso para ${activeTargetLabel}`,
                 )
               }
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               <Languages className="h-3.5 w-3.5" />
-              Traduzir Todas as Legendas do Curso (→ {targetLang.toUpperCase()})
+              Traduzir Curso (→ {activeTargetLabel})
             </button>
             {selectedFormationId > 0 && (
               <button
@@ -1017,9 +1167,10 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                       provider,
                       source_lang: sourceLang,
                       target_lang: targetLang,
+                      target_langs: activeTargetLangs,
                       skip_existing: skipExisting,
                     },
-                    `traduzir formação inteira para ${targetLang.toUpperCase()}`,
+                    `traduzir formação inteira para ${activeTargetLabel}`,
                   )
                 }
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50"
@@ -1030,39 +1181,166 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
           </div>
         </div>
 
+        {/* Selection Toolbar + Search Filter */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="mr-1 font-semibold text-[var(--muted)]">Seleção rápida:</span>
+            <button
+              type="button"
+              onClick={() => selectByFilter('all')}
+              className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+            >
+              Todas
+            </button>
+            <button
+              type="button"
+              onClick={() => selectByFilter('none')}
+              className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+            >
+              Só sem legenda
+            </button>
+            <button
+              type="button"
+              onClick={() => selectByFilter('with_sub')}
+              className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+            >
+              Com legenda (p/ traduzir)
+            </button>
+            {selectedIdsArray.length > 0 && (
+              <button
+                type="button"
+                onClick={() => selectByFilter('clear')}
+                className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1 font-semibold text-[var(--danger)] hover:bg-red-500/20"
+              >
+                <X className="h-3 w-3" /> Limpar ({selectedIdsArray.length})
+              </button>
+            )}
+          </div>
+
+          <div className="relative w-full max-w-xs">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+            <input
+              type="search"
+              value={lessonSearch}
+              onChange={(e) => setLessonSearch(e.target.value)}
+              placeholder="Filtrar aulas por nome..."
+              className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] py-1.5 pr-3 pl-8 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+            />
+          </div>
+        </div>
+
+        {/* Sticky BULK Action Bar (visible whenever 1+ lessons are checked) */}
+        {selectedIdsArray.length > 0 && (
+          <div className="sticky top-[4.5rem] z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)]/95 px-4 py-3 shadow-xl backdrop-blur-md">
+            <div className="flex items-center gap-2 text-xs font-bold text-[var(--ink)]">
+              <CheckSquare className="h-4 w-4 text-[var(--accent)]" />
+              <span>
+                {selectedIdsArray.length}{' '}
+                {selectedIdsArray.length === 1 ? 'aula selecionada' : 'aulas selecionadas'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={enqueuing}
+                onClick={() =>
+                  void enqueue(
+                    {
+                      kind: 'generate',
+                      lesson_ids: selectedIdsArray,
+                      model,
+                      source_lang: settings.autosubs_lang || 'auto',
+                      skip_existing: skipExisting,
+                    },
+                    `${selectedIdsArray.length} aula(s) selecionada(s)`,
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                Gerar Legendas ({selectedIdsArray.length})
+              </button>
+              <button
+                type="button"
+                disabled={enqueuing}
+                onClick={() =>
+                  void enqueue(
+                    {
+                      kind: 'translate',
+                      lesson_ids: selectedIdsArray,
+                      provider,
+                      source_lang: sourceLang,
+                      target_lang: targetLang,
+                      target_langs: activeTargetLangs,
+                      skip_existing: skipExisting,
+                    },
+                    `traduzir ${selectedIdsArray.length} aula(s) → ${activeTargetLabel}`,
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-1.5 text-xs font-bold text-white shadow hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              >
+                <Languages className="h-3.5 w-3.5" />
+                Traduzir Selecionadas (→ {activeTargetLabel})
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Course Module / Lesson Tree */}
         {loadingTree ? (
           <div className="py-8 text-center text-xs text-[var(--muted)]">
             Carregando estrutura de aulas...
           </div>
-        ) : courseLessons.length === 0 ? (
+        ) : filteredCourseLessons.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--line)] py-8 text-center text-xs text-[var(--muted)]">
-            Nenhuma aula cadastrada neste curso.
+            {courseLessons.length === 0
+              ? 'Nenhuma aula cadastrada neste curso.'
+              : 'Nenhuma aula corresponde ao filtro atual.'}
           </div>
         ) : (
           <div className="space-y-4">
             {courseModules.map((mod) => {
-              const modLessons = courseLessons.filter((l) => l.module_id === mod.id);
+              const modLessons = filteredCourseLessons.filter((l) => l.module_id === mod.id);
               if (modLessons.length === 0) return null;
+              const allModSelected = modLessons.every((l) => selectedLessonIds.has(l.id));
               return (
                 <div
                   key={mod.id}
-                  className="rounded-xl border border-[var(--line)] bg-[var(--bg)]/40 p-3 space-y-2"
+                  className="space-y-2 rounded-xl border border-[var(--line)] bg-[var(--bg)]/40 p-3"
                 >
-                  <div className="flex items-center justify-between px-1">
-                    <span className="text-xs font-bold text-[var(--ink)]">{mod.title}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-bold text-[var(--ink)]">
+                      <input
+                        type="checkbox"
+                        checked={allModSelected}
+                        onChange={() => toggleModuleSelect(modLessons)}
+                        className="h-3.5 w-3.5 accent-[var(--accent)]"
+                      />
+                      <span>{mod.title}</span>
+                    </label>
                     <span className="text-[11px] text-[var(--muted)]">
                       {modLessons.length} {modLessons.length === 1 ? 'aula' : 'aulas'}
                     </span>
                   </div>
 
                   <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)] bg-[var(--surface)]">
-                    {modLessons.map((lesson) => (
+                    {modLessons.map((lesson) => {
+                      const isChecked = selectedLessonIds.has(lesson.id);
+                      return (
                       <div
                         key={lesson.id}
-                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                        className={`flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs transition ${
+                          isChecked ? 'bg-[var(--accent-soft)]/50' : ''
+                        }`}
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleLessonSelect(lesson.id)}
+                            aria-label={`Selecionar aula ${lesson.title}`}
+                            className="h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                          />
                           <span
                             className={`h-2.5 w-2.5 shrink-0 rounded-full ${
                               lesson.status_badge === 'translated'
@@ -1174,19 +1452,21 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                                   provider,
                                   source_lang: sourceLang,
                                   target_lang: targetLang,
+                                  target_langs: activeTargetLangs,
                                   skip_existing: false,
                                 },
-                                lesson.title,
+                                `${lesson.title} → ${activeTargetLabel}`,
                               )
                             }
                             className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-40"
                           >
                             <Languages className="h-3 w-3" />
-                            Traduzir SRT (→ {targetLang.toUpperCase()})
+                            Traduzir (→ {activeTargetLabel})
                           </button>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               );

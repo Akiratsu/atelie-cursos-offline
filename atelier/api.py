@@ -4708,21 +4708,60 @@ def api_subtitle_enqueue():
     lesson_id = _int_or_none(data.get("lesson_id"))
     course_id = _int_or_none(data.get("course_id"))
     formation_id = _int_or_none(data.get("formation_id"))
+    raw_lesson_ids = data.get("lesson_ids")
+    raw_course_ids = data.get("course_ids")
+    lesson_ids = [
+        int(x) for x in raw_lesson_ids
+        if isinstance(raw_lesson_ids, list) and str(x).isdigit()
+    ] if isinstance(raw_lesson_ids, list) else []
+    course_ids = [
+        int(x) for x in raw_course_ids
+        if isinstance(raw_course_ids, list) and str(x).isdigit()
+    ] if isinstance(raw_course_ids, list) else []
     skip_existing = bool(data.get("skip_existing", True))
     model = _field(data, "model")
     provider = _field(data, "provider")
     source_lang = _field(data, "source_lang") or "auto"
-    target_lang = (_field(data, "target_lang") or "pt").strip().lower()
+    raw_target_langs = data.get("target_langs")
+    if isinstance(raw_target_langs, list) and raw_target_langs:
+        target_langs = []
+        for lg in raw_target_langs:
+            clean_lg = str(lg or "").strip().lower().split("-")[0]
+            if clean_lg and clean_lg != "auto" and clean_lg not in target_langs:
+                target_langs.append(clean_lg)
+    else:
+        target_langs = []
+    if not target_langs:
+        target_langs = [(_field(data, "target_lang") or "pt").strip().lower()]
+    target_lang = target_langs[0]
     source_file = _field(data, "source_file")
     run_sync = bool(data.get("sync"))
 
-    if not (lesson_id or course_id or formation_id):
-        return jsonify(error="Informe aula, curso ou formação para processar."), 400
+    if not (lesson_id or lesson_ids or course_id or course_ids or formation_id):
+        return jsonify(error="Informe aula(s), curso(s) ou formação para processar."), 400
 
     conn = db()
     target_lessons = []
-    if lesson_id:
+    if lesson_ids:
+        placeholders = ",".join("?" for _ in lesson_ids)
+        target_lessons = conn.execute(
+            f"""SELECT l.* FROM lessons l
+                JOIN modules m ON m.id=l.module_id
+                WHERE l.id IN ({placeholders})
+                ORDER BY l.course, m.position, m.id, l.position, l.id""",
+            tuple(lesson_ids),
+        ).fetchall()
+    elif lesson_id:
         target_lessons = [get("lessons", lesson_id)]
+    elif course_ids:
+        placeholders = ",".join("?" for _ in course_ids)
+        target_lessons = conn.execute(
+            f"""SELECT l.* FROM lessons l
+                JOIN modules m ON m.id=l.module_id
+                WHERE l.course IN ({placeholders})
+                ORDER BY l.course, m.position, m.id, l.position, l.id""",
+            tuple(course_ids),
+        ).fetchall()
     elif course_id:
         get("courses", course_id)
         target_lessons = conn.execute(
@@ -4776,21 +4815,22 @@ def api_subtitle_enqueue():
             if not timed_tracks and not has_timed_db and not source_file:
                 skipped += 1
                 continue
-            clean_tgt = target_lang.split("-")[0]
-            if skip_existing and any(t["lang"] == clean_tgt for t in timed_tracks):
-                skipped += 1
-                continue
-            jobs_spec.append(
-                {
-                    "course_id": cid,
-                    "lesson_id": l["id"],
-                    "kind": "translate",
-                    "provider": provider,
-                    "source_lang": source_lang,
-                    "target_lang": target_lang,
-                    "source_file": source_file if lesson_id else "",
-                }
-            )
+            for tgt in target_langs:
+                clean_tgt = tgt.split("-")[0]
+                if skip_existing and any(t["lang"] == clean_tgt for t in timed_tracks):
+                    skipped += 1
+                    continue
+                jobs_spec.append(
+                    {
+                        "course_id": cid,
+                        "lesson_id": l["id"],
+                        "kind": "translate",
+                        "provider": provider,
+                        "source_lang": source_lang,
+                        "target_lang": tgt,
+                        "source_file": source_file if (lesson_id and not lesson_ids and len(target_langs) == 1) else "",
+                    }
+                )
 
     if not jobs_spec:
         return jsonify(
