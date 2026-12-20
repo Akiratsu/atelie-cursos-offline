@@ -25,7 +25,6 @@ import {
   Settings,
   Sparkles,
   Sun,
-  User as UserIcon,
   X,
   Zap,
 } from 'lucide-react';
@@ -465,11 +464,53 @@ export function TopNav() {
 
             <Link
               to="/perfil"
-              className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-2.5 text-xs font-medium whitespace-nowrap text-[var(--ink)] hover:bg-[var(--surface-muted)] xl:text-sm"
-              title="Perfil e Conexões MCP"
+              className="inline-flex h-10 items-center gap-2 rounded-full pl-1 pr-1 transition hover:opacity-90 2xl:pr-2"
+              title={`Perfil (${user.name}) · Nível ${stats.level} · ${stats.xp} XP`}
             >
-              <UserIcon className="h-4 w-4 shrink-0 text-[var(--muted)]" />
-              <span className="hidden 2xl:inline">{user.name}</span>
+              <span className="hidden text-xs font-semibold text-[var(--ink)] 2xl:inline">
+                {user.name}
+              </span>
+              <span className="relative inline-flex h-10 w-10 shrink-0 items-center justify-center">
+                <svg
+                  width="40"
+                  height="40"
+                  viewBox="0 0 40 40"
+                  className="absolute inset-0 -rotate-90"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="20"
+                    cy="20"
+                    r="18.5"
+                    fill="none"
+                    strokeWidth="3"
+                    className="stroke-[var(--muted)]/25"
+                  />
+                  <circle
+                    cx="20"
+                    cy="20"
+                    r="18.5"
+                    fill="none"
+                    strokeWidth="3"
+                    strokeLinecap="round"
+                    strokeDasharray={2 * Math.PI * 18.5}
+                    strokeDashoffset={
+                      2 * Math.PI * 18.5 * (1 - Math.max(0, Math.min(50, stats.level_progress || 0)) / 50)
+                    }
+                    className="stroke-[var(--accent)] transition-[stroke-dashoffset] duration-700 ease-out"
+                    style={{ filter: 'drop-shadow(0 0 3px var(--accent))' }}
+                  />
+                </svg>
+                <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#7c3aed] text-xs font-semibold text-white">
+                  {user.name.slice(0, 1).toUpperCase()}
+                </span>
+                <span
+                  aria-label={`Nível ${stats.level}`}
+                  className="absolute -right-1 -bottom-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] leading-none font-bold text-white ring-2 ring-[var(--bg)] tabular-nums"
+                >
+                  {stats.level}
+                </span>
+              </span>
             </Link>
 
             <button

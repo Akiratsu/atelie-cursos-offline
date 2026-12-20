@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRight,
   Bookmark,
   Check,
@@ -398,9 +399,20 @@ export function LibraryPage() {
     );
   };
 
+  const isTrailPageView = Boolean(
+    !mode && !queryTerm && trailId && data.trail_page && data.trail_page.kind === 'trilha',
+  );
+
   return (
-    <div className="mx-auto w-full max-w-[1860px] space-y-6 px-4 py-6 sm:px-8">
-      {/* Top Toolbar: Formation Selector + Active Trail Pill + Filter Pills + Search */}
+    <div
+      className={
+        isTrailPageView
+          ? 'mx-auto w-full max-w-[1280px] space-y-6 px-3 py-6 min-[468px]:px-4 md:px-8'
+          : 'mx-auto w-full max-w-[1860px] space-y-6 px-4 py-6 sm:px-8'
+      }
+    >
+      {/* Top Toolbar (hidden on /trilha/:id to match clean ibe.IA trail page layout) */}
+      {!isTrailPageView && (
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           {data.formations.length > 0 && !trailId && !groupId && (
@@ -493,6 +505,7 @@ export function LibraryPage() {
           </button>
         </form>
       </div>
+      )}
 
       {/* Filtered Results View */}
       {(mode || queryTerm) && (
@@ -577,46 +590,46 @@ export function LibraryPage() {
           });
         }
 
+        const backFormationId =
+          data.trail_page.linked_formations?.[0]?.id || data.trail_page.formation;
+
         return (
           <div className="space-y-6">
-            {/* Hero Cover Card */}
-            <div className="relative flex min-h-[190px] items-end overflow-hidden rounded-3xl border border-[var(--line)] bg-gradient-to-br from-[#2b265d] via-[#1c1942] to-[#0f0d24] p-6 text-white shadow-lg sm:p-8">
-              {data.trail_page.cover_url && (
+            {/* Back Link (exact ibe.IA /t/trilha-saas-web layout) */}
+            <div>
+              <Link
+                to={backFormationId ? `/?formacao=${backFormationId}` : '/'}
+                className="inline-flex h-10 max-w-[220px] items-center justify-center gap-2 rounded-md px-4 py-2 text-sm font-medium whitespace-nowrap text-[var(--ink)] transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                Voltar
+              </Link>
+            </div>
+
+            {/* Hero Banner Card (exact ibe.IA proportions: min-h-[140px] md:min-h-[280px], rounded-2xl) */}
+            <div className="relative flex min-h-[140px] w-full flex-col justify-end overflow-hidden rounded-2xl border border-white/10 bg-[var(--surface-muted)] shadow-2xl md:min-h-[280px]">
+              {data.trail_page.cover_url ? (
                 <img
                   src={data.trail_page.cover_url}
                   alt={data.trail_page.title}
                   className="absolute inset-0 h-full w-full object-cover"
                 />
+              ) : (
+                <div className="absolute inset-0 bg-gradient-to-br from-[#2b265d] via-[#1c1942] to-[#0f0d24]" />
               )}
-              <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-black/15" />
-              <div className="relative z-10 flex w-full flex-wrap items-end justify-between gap-4">
-                <div className="flex items-center gap-4">
-                  <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-white/20 bg-black/50 text-2xl backdrop-blur-md">
-                    {data.trail_page.icon || '🧭'}
+              <div className="absolute inset-0 bg-black/40" />
+              <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/40 to-transparent" />
+              <div className="relative z-10 w-full p-4 md:p-8">
+                <div className="flex items-end gap-3 md:gap-5">
+                  <div className="hidden h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-white/20 bg-white/10 shadow-[0_0_20px_rgba(255,255,255,0.1)] backdrop-blur-md md:flex">
+                    <span className="text-3xl">{data.trail_page.icon || '🚀'}</span>
                   </div>
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-white uppercase">
-                        Trilha Guiada
-                      </span>
-                      {(data.trail_page.linked_formations || []).map((lf) => (
-                        <Link
-                          key={lf.id}
-                          to={`/?formacao=${lf.id}`}
-                          className="rounded-full border border-white/25 bg-black/40 px-2.5 py-0.5 text-[10px] font-semibold text-white/90 backdrop-blur-xs hover:bg-white/20"
-                        >
-                          {lf.title}
-                        </Link>
-                      ))}
-                    </div>
-                    <h1
-                      className="mt-1 text-2xl font-bold sm:text-3xl"
-                      style={{ fontFamily: 'var(--font-serif)' }}
-                    >
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <h1 className="text-xl font-bold tracking-tight break-words text-white md:text-3xl lg:text-4xl">
                       {data.trail_page.title}
                     </h1>
                     {data.trail_page.description && (
-                      <p className="mt-1 max-w-2xl text-sm text-white/85">
+                      <p className="max-w-2xl text-sm leading-relaxed text-gray-200/90 md:text-base">
                         {data.trail_page.description}
                       </p>
                     )}
@@ -625,107 +638,148 @@ export function LibraryPage() {
               </div>
             </div>
 
-            {/* "Ver caminho" Progress Bar & Trilha Ativa toggle */}
-            <div className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="text-base font-bold text-[var(--ink)]">Ver caminho</h2>
-                <div className="flex flex-wrap items-center gap-3 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      localStorage.setItem(storageKey, String(data.trail_page!.id));
-                      setActiveTrailVersion((v) => v + 1);
-                      window.dispatchEvent(new Event('atelie:active-trail-changed'));
-                    }}
-                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-semibold transition ${
-                      isTrailActive
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                        : 'border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--accent)]'
-                    }`}
-                  >
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    {isTrailActive ? 'Trilha ativa' : 'Ativar trilha'}
-                  </button>
+            {/* Centered Roadmap Column (max-w-3xl = 768px, exact ibe.IA layout) */}
+            <div className="mx-auto w-full max-w-3xl space-y-6">
+              {/* Header Row: "Ver caminho" + Active status / "Trocar trilha" */}
+              <div className="flex items-center justify-between gap-4">
+                <h2 className="text-lg font-semibold text-[var(--ink)]">Ver caminho</h2>
+                <div className="flex items-center gap-2 text-sm font-medium text-[var(--accent)]">
+                  {isTrailActive ? (
+                    <>
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      <span>Trilha ativa</span>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        localStorage.setItem(storageKey, String(data.trail_page!.id));
+                        setActiveTrailVersion((v) => v + 1);
+                        window.dispatchEvent(new Event('atelie:active-trail-changed'));
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-sm font-medium text-[var(--accent)] transition hover:bg-[var(--accent-soft)]"
+                    >
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      Ativar trilha
+                    </button>
+                  )}
                   <Link
                     to="/formacoes?categoria=trilha"
-                    className="font-semibold text-[var(--muted)] hover:text-[var(--accent)]"
+                    className="inline-flex h-auto max-w-[220px] items-center justify-center rounded-md px-1 py-0 text-xs font-medium whitespace-nowrap text-[var(--muted)] transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
                   >
-                    Todas as trilhas
+                    Trocar trilha
                   </Link>
                 </div>
               </div>
 
-              <div className="relative flex items-center gap-3">
-                <div className="relative h-5 flex-1 overflow-hidden rounded-full bg-[var(--surface-muted)]">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-[#5a86ff] to-[#4c6ef5] transition-all"
-                    style={{ width: `${Math.max(totalSteps > 0 ? 8 : 0, pct)}%` }}
-                  />
-                  <span className="absolute inset-0 flex items-center justify-center text-[11px] font-bold text-white drop-shadow">
-                    {doneSteps} de {totalSteps} {totalSteps === 1 ? 'etapa' : 'etapas'}
-                  </span>
+              {/* Metallic Glossy Trail Progress Bar with Left Faceted Diamond SVG (exact ibe.IA replica) */}
+              <div className="pl-2">
+                <div className="relative">
+                  <div className="rounded-full bg-gradient-to-b from-slate-100 to-slate-300 p-[3px] shadow-[0_1px_2px_rgba(0,0,0,0.1),inset_0_1px_1px_rgba(255,255,255,0.9)]">
+                    <div
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={totalSteps || 1}
+                      aria-valuenow={doneSteps}
+                      className="relative h-4 overflow-hidden rounded-full bg-sky-50 shadow-[inset_0_1px_2px_rgba(0,0,0,0.08)]"
+                    >
+                      <div
+                        className="relative h-full rounded-full bg-gradient-to-r from-sky-300 to-blue-600 transition-[width] duration-700 ease-out"
+                        style={{ width: `${totalSteps > 0 ? Math.max(doneSteps > 0 ? 6 : 0, pct) : 0}%` }}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-x-0 top-0 h-1/2 rounded-t-full bg-gradient-to-b from-white/55 to-transparent"
+                        />
+                      </div>
+                      <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px] font-extrabold text-white [text-shadow:0_0_2px_rgba(0,0,0,0.75),0_1px_2px_rgba(0,0,0,0.6)]">
+                        {doneSteps} de {totalSteps} {totalSteps === 1 ? 'etapa' : 'etapas'}
+                      </span>
+                    </div>
+                  </div>
+                  <svg
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 left-[-6px] h-[26px] w-[26px] -translate-y-1/2 drop-shadow-[0_2px_3px_rgba(0,0,0,0.4)]"
+                  >
+                    <polygon points="12,1 22,9 12,23 2,9" fill="#0284c7" />
+                    <polygon points="12,1 22,9 12,9" fill="#7dd3fc" />
+                    <polygon points="12,1 12,9 2,9" fill="#bae6fd" />
+                    <polygon points="2,9 12,9 12,23" fill="#38bdf8" />
+                    <polygon points="22,9 12,9 12,23" fill="#0ea5e9" />
+                    <polygon points="12,2 16,9 12,9" fill="#e0f2fe" opacity="0.9" />
+                  </svg>
                 </div>
               </div>
-            </div>
 
-            {lockedHint && (
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-[var(--ink)]">
-                <span className="inline-flex items-center gap-2">
-                  <Lock className="h-3.5 w-3.5 text-amber-500" />
-                  {lockedHint}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setLockedHint(null)}
-                  className="text-[11px] font-bold text-[var(--muted)] hover:text-[var(--ink)]"
-                >
-                  Fechar
-                </button>
-              </div>
-            )}
+              {lockedHint && (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-[var(--ink)]">
+                  <span className="inline-flex items-center gap-2">
+                    <Lock className="h-3.5 w-3.5 text-amber-500" />
+                    {lockedHint}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLockedHint(null)}
+                    className="text-[11px] font-bold text-[var(--muted)] hover:text-[var(--ink)]"
+                  >
+                    Fechar
+                  </button>
+                </div>
+              )}
 
-            {/* Interactive Map Timeline Canvas (ibe.IA reference clone) */}
-            {timelineSections.length === 0 ? (
-              <div className="rounded-3xl border border-dashed border-[var(--line)] bg-[var(--surface)] p-10 text-center">
-                <p className="text-sm font-semibold text-[var(--ink)]">
-                  Nenhum curso vinculado a esta trilha ainda.
-                </p>
-                <p className="mt-1 text-xs text-[var(--muted)]">
-                  No Admin Studio, adicione seções e vincule cursos existentes ou crie novos cursos nesta trilha.
-                </p>
-              </div>
-            ) : (
-              <div className="rounded-3xl border border-[var(--line)] bg-gradient-to-br from-[#5a86ff]/[0.07] via-[var(--surface)] to-[#9370db]/[0.08] px-4 py-7 shadow-sm sm:px-8 sm:py-9">
-                <div className="relative space-y-10 pl-7 before:absolute before:top-3 before:bottom-6 before:left-2 before:w-0.5 before:bg-[var(--line)] sm:pl-9 sm:before:left-2.5">
+              {/* Vertical Timeline Rail directly on page background (exact ibe.IA /t/trilha-saas-web) */}
+              {timelineSections.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-[var(--line)] bg-[var(--surface)]/50 p-10 text-center">
+                  <p className="text-sm font-semibold text-[var(--ink)]">
+                    Nenhum curso vinculado a esta trilha ainda.
+                  </p>
+                  <p className="mt-1 text-xs text-[var(--muted)]">
+                    No Admin Studio, adicione seções e vincule cursos existentes ou crie novos cursos nesta trilha.
+                  </p>
+                </div>
+              ) : (
+                <div className="relative ml-2 w-full space-y-6 border-l-[3px] border-[var(--muted)]/25 pl-6">
                   {timelineSections.map((section) => {
                     const sectionAllDone = section.courses.every(
                       (c) => c.total > 0 && c.done >= c.total,
                     );
-                    const sectionStarted = section.courses.some((c) => !c.locked);
                     return (
-                      <section key={section.key} className="relative">
+                      <section key={section.key} className="relative space-y-4">
                         {/* Timeline dot on vertical rail */}
                         <span
-                          className={`absolute top-2.5 -left-[25px] flex h-3.5 w-3.5 items-center justify-center rounded-full border-2 border-[var(--surface)] shadow-xs sm:-left-[33px] sm:h-4 sm:w-4 ${
+                          aria-hidden="true"
+                          className={`absolute top-5 -left-[34px] h-4 w-4 rounded-full ring-2 ring-[var(--bg)] ${
                             sectionAllDone
-                              ? 'bg-emerald-500'
-                              : sectionStarted
-                                ? 'bg-[#5a86ff]'
-                                : 'bg-[var(--muted)]/40'
+                              ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.5)]'
+                              : 'bg-[var(--muted)]/40'
                           }`}
                         />
 
-                        {/* Section Header Pill */}
-                        <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)]/85 px-4 py-2.5 text-sm font-bold text-[var(--ink)] shadow-xs backdrop-blur-xs sm:text-base">
-                          {section.title}
+                        {/* Section Header Card */}
+                        <div
+                          className={`relative my-4 flex items-center gap-3 rounded-lg border px-4 py-3 ${
+                            sectionAllDone
+                              ? 'border-green-500/50 bg-green-50/40 dark:bg-green-950/20'
+                              : 'border-[var(--line)]/60 bg-[var(--surface-muted)]/60'
+                          }`}
+                        >
+                          <p
+                            className={`text-base font-bold ${
+                              sectionAllDone
+                                ? 'text-green-700 dark:text-green-400'
+                                : 'text-[var(--ink)]'
+                            }`}
+                          >
+                            {section.title}
+                          </p>
                         </div>
 
-                        {/* Horizontal Chained Step Nodes */}
-                        <div className="mt-6 flex flex-wrap items-start gap-y-7">
+                        {/* Horizontal Snap Row of 3D Glossy 80x80 Step Nodes */}
+                        <div className="flex snap-x items-start gap-2 overflow-x-auto pt-1 pb-4">
                           {section.courses.map((course, idx) => {
                             const isCompleted = course.total > 0 && course.done >= course.total;
                             const isLocked = Boolean(course.locked);
-                            const isStarted = course.done > 0 && !isCompleted;
                             const courseHref =
                               course.should_show_modules === false && course.resume_lesson_id
                                 ? `/aula/${course.resume_lesson_id}`
@@ -735,12 +789,8 @@ export function LibraryPage() {
                               <React.Fragment key={course.id}>
                                 {idx > 0 && (
                                   <div
-                                    className={`mx-1.5 mt-7 h-2 w-7 shrink-0 rounded-full sm:mx-3 sm:w-12 ${
-                                      isLocked
-                                        ? 'bg-[var(--muted)]/30'
-                                        : 'bg-gradient-to-r from-[#6ea1ff] to-[#4c6ef5]'
-                                    }`}
                                     aria-hidden="true"
+                                    className="mt-[34px] h-3 w-10 shrink-0 rounded-full bg-[var(--muted)]/40 dark:bg-[var(--muted)]/50"
                                   />
                                 )}
 
@@ -752,58 +802,54 @@ export function LibraryPage() {
                                         `Conclua a etapa anterior para desbloquear "${course.title}".`,
                                       )
                                     }
-                                    className="group flex w-[124px] flex-col items-center text-center sm:w-[146px]"
+                                    className="flex w-24 shrink-0 snap-start flex-col items-center gap-2"
                                     title="Etapa bloqueada — conclua a etapa anterior"
                                   >
-                                    <span className="flex h-16 w-16 items-center justify-center rounded-full border border-[var(--line)] bg-[var(--surface-muted)] text-[var(--muted)] shadow-inner ring-4 ring-[var(--surface)] transition group-hover:scale-105">
-                                      <Lock className="h-6 w-6" strokeWidth={1.8} />
+                                    <span className="relative flex h-20 w-20 cursor-not-allowed items-center justify-center overflow-hidden rounded-full border border-white/10 bg-[var(--surface-muted)]/70 text-[var(--muted)]/40 shadow-[0_7px_0_0_rgba(148,163,184,0.2)] backdrop-blur-sm">
+                                      <span
+                                        aria-hidden="true"
+                                        className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/30 to-transparent"
+                                      />
+                                      <Lock className="relative h-9 w-9" />
                                     </span>
-                                    <span className="mt-2.5 line-clamp-3 text-xs leading-snug font-medium text-[var(--muted)]">
+                                    <span className="max-w-[88px] text-center text-xs leading-tight font-bold text-[var(--muted)]/50">
                                       {course.title}
                                     </span>
                                   </button>
+                                ) : isCompleted ? (
+                                  <Link
+                                    to={courseHref}
+                                    className="flex w-24 shrink-0 snap-start flex-col items-center gap-2"
+                                  >
+                                    <span className="relative flex h-20 w-20 items-center justify-center overflow-hidden rounded-full bg-green-500/95 text-white shadow-[0_7px_0_0_#15803d] backdrop-blur-sm transition-all duration-150 ease-out hover:translate-y-[2px] hover:shadow-[0_5px_0_0_#15803d] active:translate-y-[5px] active:shadow-[0_2px_0_0_#15803d]">
+                                      <span
+                                        aria-hidden="true"
+                                        className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/30 to-transparent"
+                                      />
+                                      <CheckCircle2 className="relative h-9 w-9" />
+                                    </span>
+                                    <span className="max-w-[88px] text-center text-xs leading-tight font-bold text-green-600 dark:text-green-400">
+                                      {course.title}
+                                    </span>
+                                  </Link>
                                 ) : (
                                   <Link
                                     to={courseHref}
-                                    className="group flex w-[124px] flex-col items-center text-center sm:w-[146px]"
+                                    className="flex w-24 shrink-0 snap-start flex-col items-center gap-2"
                                   >
-                                    {isCompleted ? (
-                                      <span className="flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-b from-emerald-400 to-emerald-600 text-white shadow-[0_8px_22px_rgba(16,185,129,0.35)] ring-4 ring-emerald-500/20 transition group-hover:scale-105">
-                                        <Check className="h-7 w-7" strokeWidth={2.5} />
-                                      </span>
-                                    ) : (
-                                      <span className="flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-b from-[#6ea1ff] to-[#4c6ef5] text-white shadow-[0_8px_22px_rgba(76,110,245,0.42)] ring-4 ring-[#6ea1ff]/25 transition group-hover:scale-105">
-                                        <Play className="ml-0.5 h-6 w-6" strokeWidth={2} />
-                                      </span>
-                                    )}
-                                    <span
-                                      className={`mt-2.5 line-clamp-3 text-xs leading-snug font-bold ${
-                                        isCompleted
-                                          ? 'text-emerald-600 dark:text-emerald-400'
-                                          : 'text-[#4c6ef5] dark:text-[#84abff]'
-                                      }`}
-                                    >
+                                    <span className="relative flex h-20 w-20 animate-pulse items-center justify-center overflow-hidden rounded-full bg-[var(--accent)]/95 text-white shadow-[0_7px_0_0_rgba(59,130,246,0.45)] ring-4 ring-[var(--accent)]/25 backdrop-blur-sm transition-all duration-150 ease-out hover:translate-y-[2px] hover:shadow-[0_5px_0_0_rgba(59,130,246,0.45)] active:translate-y-[5px] active:shadow-[0_2px_0_0_rgba(59,130,246,0.45)]">
+                                      <span
+                                        aria-hidden="true"
+                                        className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-white/30 to-transparent"
+                                      />
+                                      <Play className="relative ml-0.5 h-9 w-9" />
+                                    </span>
+                                    <span className="max-w-[88px] text-center text-xs leading-tight font-bold text-[var(--accent)]">
                                       {course.title}
                                     </span>
-                                    <span
-                                      className={`mt-1 text-[10px] font-bold tracking-wider uppercase ${
-                                        isCompleted
-                                          ? 'text-emerald-600 dark:text-emerald-400'
-                                          : 'text-[#4c6ef5] dark:text-[#84abff]'
-                                      }`}
-                                    >
-                                      {isCompleted
-                                        ? 'CONCLUÍDO'
-                                        : isStarted
-                                          ? 'CONTINUAR'
-                                          : 'COMEÇAR'}
+                                    <span className="text-[10px] font-bold tracking-wide text-[var(--accent)] uppercase">
+                                      {course.done > 0 ? 'Continuar' : 'Começar'}
                                     </span>
-                                    {course.total > 0 && (
-                                      <span className="mt-0.5 text-[10px] text-[var(--muted)]">
-                                        {course.done}/{course.total}{' '}
-                                        {course.total === 1 ? 'aula' : 'aulas'}
-                                      </span>
-                                    )}
                                   </Link>
                                 )}
                               </React.Fragment>
@@ -814,8 +860,8 @@ export function LibraryPage() {
                     );
                   })}
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         );
       })()}
