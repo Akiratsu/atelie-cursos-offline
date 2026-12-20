@@ -144,6 +144,16 @@ export interface PromptBlock {
   content: string;
 }
 
+export interface TaskItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  kind: 'check' | 'quiz';
+  options: string[];
+  correct_index: number | null;
+  xp: number;
+}
+
 export interface ResourceLink {
   title: string;
   url: string;
@@ -180,6 +190,7 @@ export interface LessonDetail {
   topic: string;
   position: number;
   title: string;
+  subtitle?: string;
   description: string;
   has_video: boolean;
   video_exists: boolean;
@@ -195,6 +206,7 @@ export interface LessonDetail {
   prompts: PromptBlock[];
   tasks: string;
   tasks_list: string[];
+  tasks_items?: TaskItem[];
   resource_links: ResourceLink[];
   resources: LessonResource[];
   media_jobs: MediaJob[];
@@ -474,6 +486,7 @@ export interface StudentLibraryResponse {
   courses: Array<{
     id: number;
     title: string;
+    subtitle?: string;
     description: string;
     trail_id: number;
     trail_title: string;
@@ -520,6 +533,7 @@ export interface StudentLessonResponse {
   lesson: {
     id: number;
     title: string;
+    subtitle?: string;
     description: string;
     section: string;
     topic: string;
@@ -530,6 +544,7 @@ export interface StudentLessonResponse {
     subtitle_tracks?: StudentSubtitleTrack[];
     prompts: PromptBlock[];
     tasks_list: string[];
+    tasks_items?: TaskItem[];
     resource_links: ResourceLink[];
     resources: LessonResource[];
   };
@@ -555,6 +570,7 @@ export interface StudentLessonResponse {
     favorite: boolean;
     note: string;
     tasks: string[];
+    task_answers?: Record<string, number>;
     reaction: number;
   };
   questions: Array<{ id: number; body: string; resolved: boolean }>;

@@ -1744,7 +1744,7 @@ def store_lesson_attachment_in_course_folder(
 
 def write_course_manifest(connection, course_id: int, media_dir: Path | None = None) -> Path | None:
     from app_state import MEDIA
-    from services import parse_prompts
+    from services import parse_prompts, parse_tasks
 
     resolved_media = media_dir or MEDIA
     course_row = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
@@ -1859,6 +1859,7 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
                 "sessao_titulo": l["module_title"] or l["section"] or "Aulas",
                 "modulo_interno": l["topic"] or "",
                 "duration": float(l["duration"] or 0),
+                "subtitulo": (l["subtitle"] if "subtitle" in l.keys() else "") or "",
                 "descricao": l["description"] or "",
                 "legenda_rel_path": legenda_rel,
                 "legendas_rel_paths": legendas_rels,
@@ -1866,6 +1867,7 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
                 "visual_text": l["visual_text"] or "",
                 "prompts": parse_prompts(l),
                 "tasks": l["tasks"] or "",
+                "tasks_items": parse_tasks(l),
                 "links_externos": links_clean,
                 "anexos": res_by_lesson.get(l["id"], []),
             }
@@ -1895,6 +1897,12 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
         if not auid:
             continue
         uentry = progress_by_user.setdefault(sr["user"], {})
+        try:
+            task_ans_raw = json.loads((sr["task_answers"] if "task_answers" in sr.keys() else "{}") or "{}")
+            if not isinstance(task_ans_raw, dict):
+                task_ans_raw = {}
+        except ValueError:
+            task_ans_raw = {}
         uentry[auid] = {
             "done": bool(sr["done"]),
             "position": float(sr["position"] or 0),
@@ -1902,6 +1910,7 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
             "reaction": int(sr["reaction"] or 0),
             "note": sr["note"] or "",
             "tasks": sr["tasks"] or "",
+            "task_answers": task_ans_raw,
             "touched": sr["touched"] or "",
             "xp_activities": [],
             "questions": [],
@@ -3379,7 +3388,7 @@ def _upsert_course_from_disk(
     position: int | None = None,
 ) -> tuple[int, int, int]:
     """Idempotently create or update a course and all its modules, lessons, attachments, links, and progress."""
-    from services import serialize_prompts
+    from services import serialize_prompts, serialize_tasks
 
     preview = _parse_course_preview(course_dir, nested_mode=nested_mode, session_title=session_title)
     c_meta = preview["meta"]
@@ -3618,7 +3627,13 @@ def _upsert_course_from_disk(
                         }
                     )
         links_json = json.dumps(links_list, ensure_ascii=False)
-        tasks_str = str((a_meta.get("tasks") if a_meta else "") or "")
+        raw_tasks_items = a_meta.get("tasks_items") if a_meta else None
+        raw_tasks_txt = str((a_meta.get("tasks") if a_meta else "") or "")
+        tasks_json_str, tasks_str = serialize_tasks(
+            raw_tasks_items if isinstance(raw_tasks_items, list) else None,
+            fallback_tasks=raw_tasks_txt,
+        )
+        subtitle_str = str((a_meta.get("subtitulo") if a_meta else "") or "")
         desc_str = str((a_meta.get("descricao") if a_meta else "") or "")
         vis_text = str((a_meta.get("visual_text") if a_meta else "") or "")
         pos_val = int((a_meta.get("ordem") if a_meta else 0) or item_idx)
@@ -3641,7 +3656,7 @@ def _upsert_course_from_disk(
             lesson_id = l_existing["id"]
             connection.execute(
                 """UPDATE lessons SET section=?, topic=?, title=?, video=?, transcript=?, prompt=?, prompts_json=?,
-                   tasks=?, module_id=?, duration=?, description=?, resource_links=?, visual_text=?,
+                   tasks=?, tasks_json=?, module_id=?, duration=?, subtitle=?, description=?, resource_links=?, visual_text=?,
                    position=?, aula_uid=? WHERE id=?""",
                 (
                     mod_name,
@@ -3652,8 +3667,10 @@ def _upsert_course_from_disk(
                     combined_prompt or l_existing["prompt"],
                     prompts_json if (a_meta and a_meta.get("prompts")) else l_existing["prompts_json"],
                     tasks_str if a_meta else l_existing["tasks"],
+                    tasks_json_str if (a_meta and isinstance(a_meta.get("tasks_items"), list)) else (l_existing["tasks_json"] if "tasks_json" in l_existing.keys() else "[]"),
                     mod_id,
                     float(item["duration"] or l_existing["duration"] or 0),
+                    subtitle_str if a_meta else (l_existing["subtitle"] if "subtitle" in l_existing.keys() else ""),
                     desc_str if a_meta else l_existing["description"],
                     links_json if a_meta else l_existing["resource_links"],
                     vis_text or l_existing["visual_text"],
@@ -3665,9 +3682,9 @@ def _upsert_course_from_disk(
         else:
             lesson_id = connection.execute(
                 """INSERT INTO lessons(course, section, topic, title, video, transcript, prompt, prompts_json,
-                                       tasks, module_id, duration, description, resource_links, visual_text,
+                                       tasks, tasks_json, module_id, duration, subtitle, description, resource_links, visual_text,
                                        position, aula_uid)
-                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     course_id,
                     mod_name,
@@ -3678,8 +3695,10 @@ def _upsert_course_from_disk(
                     combined_prompt,
                     prompts_json,
                     tasks_str,
+                    tasks_json_str,
                     mod_id,
                     float(item["duration"] or 0),
+                    subtitle_str,
                     desc_str,
                     links_json,
                     vis_text,
@@ -3766,8 +3785,9 @@ def _upsert_course_from_disk(
                 if not lid_int or not isinstance(st, dict):
                     continue
                 connection.execute("INSERT OR IGNORE INTO study(user, lesson) VALUES(?, ?)", (uid_int, lid_int))
+                task_ans_dict = st.get("task_answers") if isinstance(st.get("task_answers"), dict) else {}
                 connection.execute(
-                    """UPDATE study SET done=?, position=?, favorite=?, reaction=?, note=?, tasks=?,
+                    """UPDATE study SET done=?, position=?, favorite=?, reaction=?, note=?, tasks=?, task_answers=?,
                        touched=CASE WHEN ?<>'' THEN ? ELSE touched END
                        WHERE user=? AND lesson=?""",
                     (
@@ -3777,6 +3797,7 @@ def _upsert_course_from_disk(
                         int(st.get("reaction") or 0),
                         str(st.get("note") or ""),
                         str(st.get("tasks") or ""),
+                        json.dumps(task_ans_dict, ensure_ascii=False),
                         str(st.get("touched") or ""),
                         str(st.get("touched") or ""),
                         uid_int,

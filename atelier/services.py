@@ -227,6 +227,133 @@ def serialize_prompts(prompts_list, fallback_prompt=""):
     return "[]", ""
 
 
+def parse_tasks(row):
+    """Return normalized structured lesson tasks (supporting Quiz options and plain checklist lines)."""
+    raw_json = row["tasks_json"] if "tasks_json" in row.keys() else "[]"
+    try:
+        parsed = json.loads(raw_json or "[]")
+        if isinstance(parsed, list) and parsed:
+            items = []
+            for idx, entry in enumerate(parsed):
+                if not isinstance(entry, dict):
+                    continue
+                title = str(entry.get("title") or "").strip()[:300]
+                if not title:
+                    continue
+                raw_opts = entry.get("options")
+                opts = (
+                    [str(o or "").strip()[:300] for o in raw_opts if str(o or "").strip()]
+                    if isinstance(raw_opts, list)
+                    else []
+                )
+                kind = "quiz" if len(opts) >= 2 or str(entry.get("kind") or "") == "quiz" else "check"
+                try:
+                    xp_val = max(0, min(500, int(entry.get("xp") if entry.get("xp") is not None else 20)))
+                except (TypeError, ValueError):
+                    xp_val = 20
+                c_idx_raw = entry.get("correct_index")
+                c_idx = (
+                    int(c_idx_raw)
+                    if isinstance(c_idx_raw, int) and 0 <= c_idx_raw < len(opts)
+                    else None
+                )
+                items.append(
+                    {
+                        "id": str(entry.get("id") or str(idx)),
+                        "title": title,
+                        "subtitle": str(entry.get("subtitle") or "").strip()[:300],
+                        "kind": kind,
+                        "options": opts,
+                        "correct_index": c_idx,
+                        "xp": xp_val,
+                    }
+                )
+            if items:
+                return items
+    except (TypeError, ValueError):
+        pass
+    lines = [line.strip() for line in (row["tasks"] or "").splitlines() if line.strip()]
+    return [
+        {
+            "id": str(idx),
+            "title": line[:300],
+            "subtitle": "",
+            "kind": "check",
+            "options": [],
+            "correct_index": None,
+            "xp": 10,
+        }
+        for idx, line in enumerate(lines)
+    ]
+
+
+def serialize_tasks(tasks_list, fallback_tasks=""):
+    """Serialize structured tasks_list or plain newline text into (tasks_json, plain_tasks_text)."""
+    if isinstance(tasks_list, list):
+        cleaned = []
+        plain_lines = []
+        for idx, item in enumerate(tasks_list):
+            if isinstance(item, str):
+                title = item.strip()[:300]
+                if not title:
+                    continue
+                cleaned.append(
+                    {
+                        "id": str(idx),
+                        "title": title,
+                        "subtitle": "",
+                        "kind": "check",
+                        "options": [],
+                        "correct_index": None,
+                        "xp": 20,
+                    }
+                )
+                plain_lines.append(title)
+                continue
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()[:300]
+            if not title:
+                continue
+            raw_opts = item.get("options")
+            opts = (
+                [str(o or "").strip()[:300] for o in raw_opts if str(o or "").strip()]
+                if isinstance(raw_opts, list)
+                else []
+            )
+            kind = "quiz" if len(opts) >= 2 else "check"
+            try:
+                xp_val = max(0, min(500, int(item.get("xp") if item.get("xp") is not None else 20)))
+            except (TypeError, ValueError):
+                xp_val = 20
+            c_idx_raw = item.get("correct_index")
+            c_idx = None
+            if c_idx_raw is not None and str(c_idx_raw).strip() != "":
+                try:
+                    c_int = int(c_idx_raw)
+                    if 0 <= c_int < len(opts):
+                        c_idx = c_int
+                except (TypeError, ValueError):
+                    c_idx = None
+            cleaned.append(
+                {
+                    "id": str(item.get("id") or uuid4().hex),
+                    "title": title,
+                    "subtitle": str(item.get("subtitle") or "").strip()[:300],
+                    "kind": kind,
+                    "options": opts,
+                    "correct_index": c_idx,
+                    "xp": xp_val,
+                }
+            )
+            plain_lines.append(title)
+        if cleaned:
+            return json.dumps(cleaned, ensure_ascii=False), "\n".join(plain_lines)
+        return "[]", ""
+    lines = [line.strip() for line in (fallback_tasks or "").splitlines() if line.strip()]
+    return "[]", "\n".join(lines)
+
+
 def cleanup_orphaned_media(connection, candidate_paths):
     media_root = MEDIA.resolve()
     refs = set()

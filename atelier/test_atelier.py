@@ -2664,5 +2664,139 @@ class ExplorerHierarchyFlow(unittest.TestCase):
 
             shutil.rmtree(fs_sync.win_long_path(tmp_dir), ignore_errors=True)
 
+    def test_lesson_rich_description_subtitle_and_quiz_tasks_roundtrip(self):
+        helper = FilesystemTruthFlow()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir()
+            acervo = root / "AcervoMarketing"
+            _app, client, headers = helper._boot_client(data)
+            self.assertEqual(
+                client.patch("/api/admin/backup/settings", json={"acervo_root": str(acervo)}, headers=headers).status_code,
+                200,
+            )
+
+            fid = client.post(
+                "/api/admin/formations",
+                json={"title": "Especialização em Marketing para SaaS", "category": "especializacao"},
+                headers=headers,
+            ).get_json()["id"]
+            tid = client.post(
+                "/api/admin/trails",
+                json={"formation_id": fid, "title": "Geral"},
+                headers=headers,
+            ).get_json()["id"]
+            cid = client.post(
+                "/api/admin/courses",
+                json={"title": "Pilares e primeiros passos", "trail_id": tid},
+                headers=headers,
+            ).get_json()["id"]
+            mod_id = client.post(
+                "/api/admin/modules",
+                json={"course_id": cid, "title": "Personas e Audiência"},
+                headers=headers,
+            ).get_json()["id"]
+
+            vid_bytes = self._make_sample_video_bytes(root)
+            desc_md = (
+                "Você com certeza já ouviu falar de Audiência, Personas, Funis de vendas.\n\n"
+                "Link Mapa Mental: [clique aqui](https://miro.com/app/board/uXjVKl9M9_Q=/)"
+            )
+            tasks_spec = [
+                {
+                    "id": "q1",
+                    "title": "O que é um funil no marketing?",
+                    "subtitle": "O que é um funil no marketing?",
+                    "kind": "quiz",
+                    "options": [
+                        "É a representação da audiência com diferentes níveis de consciência.",
+                        "É um tipo de software.",
+                    ],
+                    "correct_index": 0,
+                    "xp": 20,
+                },
+                {
+                    "id": "c1",
+                    "title": "Abrir o Mapa Mental",
+                    "subtitle": "Revise o link na descrição",
+                    "kind": "check",
+                    "options": [],
+                    "correct_index": None,
+                    "xp": 20,
+                },
+            ]
+
+            up = client.post(
+                f"/api/admin/courses/{cid}/lessons",
+                data={
+                    "title": "Como vender qualquer coisa na internet",
+                    "subtitle": "Entenda como identificar audiências e personas.",
+                    "description": desc_md,
+                    "module_id": str(mod_id),
+                    "topic": "Personas e Audiência",
+                    "tasks_items": json.dumps(tasks_spec),
+                    "video": (io.BytesIO(vid_bytes), "vender.mp4"),
+                },
+                headers=headers,
+            )
+            self.assertEqual(up.status_code, 201)
+            lid = up.get_json()["id"]
+
+            st = client.get(f"/api/student/lessons/{lid}").get_json()
+            self.assertEqual(st["lesson"]["subtitle"], "Entenda como identificar audiências e personas.")
+            self.assertIn("[clique aqui](https://miro.com/app/board/uXjVKl9M9_Q=/)", st["lesson"]["description"])
+            self.assertEqual(len(st["lesson"]["tasks_items"]), 2)
+            self.assertEqual(st["lesson"]["tasks_items"][0]["xp"], 20)
+            self.assertEqual(len(st["lesson"]["tasks_items"][0]["options"]), 2)
+
+            # Submit quiz answer -> marks done + stores option + grants +20 XP
+            ans = client.post(
+                f"/api/student/lessons/{lid}/study",
+                json={"action": "task_answer", "task_index": 0, "option_index": 0},
+                headers=headers,
+            )
+            self.assertEqual(ans.status_code, 200)
+            ans_json = ans.get_json()
+            self.assertIn("0", ans_json["tasks"])
+            self.assertEqual(ans_json["task_answers"].get("0"), 0)
+            self.assertEqual(ans_json["stats"]["xp"], 20)
+
+            # Toggle second task -> +20 XP total = 40 XP; uncheck index 0 -> back to 20 XP
+            t2 = client.post(
+                f"/api/student/lessons/{lid}/study",
+                json={"action": "tasks", "tasks": ["0", "1"]},
+                headers=headers,
+            ).get_json()
+            self.assertEqual(t2["stats"]["xp"], 40)
+
+            t_uncheck = client.post(
+                f"/api/student/lessons/{lid}/study",
+                json={"action": "tasks", "tasks": ["1"]},
+                headers=headers,
+            ).get_json()
+            self.assertEqual(t_uncheck["stats"]["xp"], 20)
+
+            # Manifest backup -> restore on fresh empty DB -> subtitle, description links, quiz options & task_answers survive!
+            backup_copy = root / "AcervoBackup"
+            shutil.copytree(acervo, backup_copy)
+            data2 = root / "data2"
+            data2.mkdir()
+            _app2, client2, headers2 = helper._boot_client(data2)
+            rst = client2.post(
+                "/api/admin/courses/import-folder",
+                json={"folder": str(backup_copy), "scope": "auto"},
+                headers=headers2,
+            )
+            self.assertEqual(rst.status_code, 201)
+            cat2 = client2.get("/api/admin/catalog", headers=headers2).get_json()
+            c2_id = next(c["id"] for c in cat2["courses"] if c["title"] == "Pilares e primeiros passos")
+            l2_id = client2.get(f"/api/admin/courses/{c2_id}", headers=headers2).get_json()["lessons"][0]["id"]
+            st2 = client2.get(f"/api/student/lessons/{l2_id}").get_json()
+            self.assertEqual(st2["lesson"]["subtitle"], "Entenda como identificar audiências e personas.")
+            self.assertIn("uXjVKl9M9_Q=/", st2["lesson"]["description"])
+            self.assertEqual(len(st2["lesson"]["tasks_items"][0]["options"]), 2)
+
+
 
 

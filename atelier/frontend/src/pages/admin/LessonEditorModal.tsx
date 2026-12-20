@@ -25,7 +25,9 @@ import type {
   PromptBlock,
   ResourceLink,
   SubtitleTrackFile,
+  TaskItem,
 } from '../../types';
+import { RichMarkdownText } from '../../utils/richText';
 import { parseTranscript } from '../../utils/vtt';
 
 interface LessonEditorModalProps {
@@ -64,12 +66,14 @@ export function LessonEditorModal({
 }: LessonEditorModalProps) {
   const { notify } = useAuth();
   const videoRef = useRef<HTMLVideoElement>(null);
+  const descRef = useRef<HTMLTextAreaElement>(null);
 
   const [tab, setTab] = useState<EditorTab>('video');
   const [title, setTitle] = useState('');
   const [moduleId, setModuleId] = useState<string>('');
   const [topic, setTopic] = useState('');
   const [newModuleName, setNewModuleName] = useState('Aulas');
+  const [subtitle, setSubtitle] = useState('');
   const [description, setDescription] = useState('');
   const [durationMinutes, setDurationMinutes] = useState('');
 
@@ -94,7 +98,7 @@ export function LessonEditorModal({
   const [assetFiles, setAssetFiles] = useState<File[]>([]);
   const [assetsPath, setAssetsPath] = useState('');
   const [links, setLinks] = useState<ResourceLink[]>([]);
-  const [tasksList, setTasksList] = useState<string[]>([]);
+  const [tasksList, setTasksList] = useState<TaskItem[]>([]);
 
   const [saving, setSaving] = useState(false);
   const [uploadPercent, setUploadPercent] = useState<number | null>(null);
@@ -108,6 +112,7 @@ export function LessonEditorModal({
     setModuleId(initialMod ? String(initialMod) : '');
     setTopic(lesson ? (lesson.topic || '') : (defaultTopic || ''));
     setNewModuleName('Aulas');
+    setSubtitle(lesson?.subtitle || '');
     setDescription(lesson?.description || '');
     setDurationMinutes(lesson && lesson.duration > 0 ? String(Number((lesson.duration / 60).toFixed(2))) : '');
     setVideoFiles([]);
@@ -126,7 +131,28 @@ export function LessonEditorModal({
     setAssetFiles([]);
     setAssetsPath('');
     setLinks(lesson?.resource_links || []);
-    setTasksList(lesson?.tasks_list || []);
+    if (lesson?.tasks_items?.length) {
+      setTasksList(
+        lesson.tasks_items.map((t) => ({
+          ...t,
+          options: t.options ? [...t.options] : [],
+        })),
+      );
+    } else if (lesson?.tasks_list?.length) {
+      setTasksList(
+        lesson.tasks_list.map((txt, idx) => ({
+          id: String(idx),
+          title: txt,
+          subtitle: '',
+          kind: 'check',
+          options: [],
+          correct_index: null,
+          xp: 20,
+        })),
+      );
+    } else {
+      setTasksList([]);
+    }
     setSaving(false);
     setUploadPercent(null);
     setError('');
@@ -234,6 +260,7 @@ export function LessonEditorModal({
       } else {
         form.set('section', newModuleName.trim() || 'Aulas');
       }
+      form.set('subtitle', subtitle.trim());
       form.set('description', description.trim());
       form.set('topic', topic.trim());
       if (durationMinutes.trim()) form.set('duration_minutes', durationMinutes.trim());
@@ -253,13 +280,16 @@ export function LessonEditorModal({
       const cleanedLinks = links.filter((l) => l.title.trim() || l.url.trim());
       form.set('resource_links', JSON.stringify(cleanedLinks));
 
-      form.set(
-        'tasks',
-        tasksList
-          .map((t) => t.trim())
-          .filter(Boolean)
-          .join('\n'),
-      );
+      const cleanedTasks = tasksList
+        .map((t) => ({
+          ...t,
+          title: t.title.trim(),
+          subtitle: (t.subtitle || '').trim(),
+          options: (t.options || []).map((o) => o.trim()).filter(Boolean),
+        }))
+        .filter((t) => t.title.length > 0);
+      form.set('tasks_items', JSON.stringify(cleanedTasks));
+      form.set('tasks', cleanedTasks.map((t) => t.title).join('\n'));
 
       for (const file of assetFiles) {
         form.append('assets', file);
@@ -493,16 +523,92 @@ export function LessonEditorModal({
 
               <label className="block space-y-1">
                 <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                  Descrição / Resumo da aula
+                  Subtítulo curto (cabeçalho acima do vídeo — opcional)
                 </span>
-                <textarea
-                  rows={2}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  placeholder="O que o aluno aprenderá nesta aula..."
+                <input
+                  type="text"
+                  value={subtitle}
+                  onChange={(e) => setSubtitle(e.target.value)}
+                  placeholder="Ex: Entenda como identificar audiências, criar personas e construir funis eficazes..."
                   className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
                 />
               </label>
+
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                    Descrição abaixo do vídeo (aceita **negrito** e links `[clique aqui](https://...)`)
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ta = descRef.current;
+                        if (!ta) return;
+                        const s = ta.selectionStart ?? description.length;
+                        const e = ta.selectionEnd ?? description.length;
+                        const sel = description.slice(s, e) || 'texto';
+                        const next = `${description.slice(0, s)}**${sel}**${description.slice(e)}`;
+                        setDescription(next);
+                      }}
+                      className="rounded-md border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-bold text-[var(--ink)] hover:border-[var(--accent)]"
+                      title="Inserir negrito (**texto**)"
+                    >
+                      B
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ta = descRef.current;
+                        if (!ta) return;
+                        const s = ta.selectionStart ?? description.length;
+                        const e = ta.selectionEnd ?? description.length;
+                        const sel = description.slice(s, e) || 'texto';
+                        const next = `${description.slice(0, s)}*${sel}*${description.slice(e)}`;
+                        setDescription(next);
+                      }}
+                      className="rounded-md border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 text-[11px] italic text-[var(--ink)] hover:border-[var(--accent)]"
+                      title="Inserir itálico (*texto*)"
+                    >
+                      I
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = window.prompt('URL do link (https://...):', 'https://');
+                        if (!url || !url.trim()) return;
+                        const ta = descRef.current;
+                        const s = ta?.selectionStart ?? description.length;
+                        const e = ta?.selectionEnd ?? description.length;
+                        const label = description.slice(s, e).trim() || 'clique aqui';
+                        const snippet = `[${label}](${url.trim()})`;
+                        const next = `${description.slice(0, s)}${snippet}${description.slice(e)}`;
+                        setDescription(next);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--line)] bg-[var(--bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
+                      title="Inserir link clicável no texto"
+                    >
+                      <Link2 className="h-3 w-3" /> Inserir Link
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  ref={descRef}
+                  rows={4}
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  placeholder={'Escreva a descrição completa que aparece abaixo do vídeo...\nEx: Link Mapa Mental: [clique aqui](https://miro.com/...)'}
+                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                />
+                {description.trim() && (
+                  <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-muted)]/30 p-3">
+                    <span className="mb-1.5 block text-[10px] font-bold tracking-wider text-[var(--muted)] uppercase">
+                      Pré-visualização na página da aula
+                    </span>
+                    <RichMarkdownText content={description} className="text-sm" />
+                  </div>
+                )}
+              </div>
 
               {previewVideoUrl && (
                 <div className="space-y-2 rounded-2xl border border-[var(--line)] bg-black/90 p-3">
@@ -955,42 +1061,188 @@ export function LessonEditorModal({
 
               {/* Tasks */}
               <div className="space-y-3 border-t border-[var(--line)] pt-5">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--ink)]">
                     <CheckSquare className="h-4 w-4 text-[var(--accent)]" />
-                    Tarefas Práticas da Aula (+10 XP cada)
+                    Tarefas da Aula (Checklist ou Pergunta/Quiz)
                   </h3>
-                  <button
-                    type="button"
-                    onClick={() => setTasksList((prev) => [...prev, ''])}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Adicionar Tarefa
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTasksList((prev) => [
+                          ...prev,
+                          {
+                            id: crypto.randomUUID(),
+                            title: '',
+                            subtitle: '',
+                            kind: 'check',
+                            options: [],
+                            correct_index: null,
+                            xp: 20,
+                          },
+                        ])
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Tarefa Simples
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTasksList((prev) => [
+                          ...prev,
+                          {
+                            id: crypto.randomUUID(),
+                            title: '',
+                            subtitle: '',
+                            kind: 'quiz',
+                            options: ['', '', '', ''],
+                            correct_index: 0,
+                            xp: 20,
+                          },
+                        ])
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-purple-500/40 bg-purple-500/10 px-2.5 py-1 text-xs font-semibold text-purple-400 hover:bg-purple-500 hover:text-white"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Tarefa Pergunta (Quiz)
+                    </button>
+                  </div>
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-3">
                   {tasksList.map((task, idx) => (
-                    <div key={idx} className="flex items-center gap-2">
+                    <div
+                      key={task.id || idx}
+                      className="space-y-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={task.title}
+                          onChange={(e) => {
+                            const next = [...tasksList];
+                            next[idx] = { ...task, title: e.target.value };
+                            setTasksList(next);
+                          }}
+                          placeholder={`Título da tarefa / pergunta ${idx + 1}...`}
+                          className="min-w-[200px] flex-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)]"
+                        />
+                        <label className="flex items-center gap-1 text-[11px] font-semibold text-amber-400">
+                          XP:
+                          <input
+                            type="number"
+                            min={0}
+                            max={500}
+                            step={5}
+                            value={task.xp}
+                            onChange={(e) => {
+                              const next = [...tasksList];
+                              next[idx] = { ...task, xp: Math.max(0, Number(e.target.value) || 0) };
+                              setTasksList(next);
+                            }}
+                            className="w-16 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--ink)]"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = [...tasksList];
+                            if (task.options.length > 0) {
+                              next[idx] = { ...task, kind: 'check', options: [], correct_index: null };
+                            } else {
+                              next[idx] = { ...task, kind: 'quiz', options: ['', '', '', ''], correct_index: 0 };
+                            }
+                            setTasksList(next);
+                          }}
+                          className="rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--ink)]"
+                        >
+                          {task.options.length > 0 ? 'Converter em simples' : '+ Opções Quiz'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTasksList((prev) => prev.filter((_, i) => i !== idx))}
+                          className="rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+
                       <input
                         type="text"
-                        value={task}
+                        value={task.subtitle}
                         onChange={(e) => {
                           const next = [...tasksList];
-                          next[idx] = e.target.value;
+                          next[idx] = { ...task, subtitle: e.target.value };
                           setTasksList(next);
                         }}
-                        placeholder={`Tarefa ${idx + 1}...`}
-                        className="flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-1.5 text-xs text-[var(--ink)]"
+                        placeholder="Subtítulo curto exibido no card da tarefa (opcional)"
+                        className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-1 text-xs text-[var(--ink)]"
                       />
-                      <button
-                        type="button"
-                        onClick={() => setTasksList((prev) => prev.filter((_, i) => i !== idx))}
-                        className="rounded-lg p-1.5 text-[var(--muted)] hover:text-[var(--danger)]"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
+
+                      {task.options.length > 0 && (
+                        <div className="space-y-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface-muted)]/30 p-2.5">
+                          <span className="block text-[10px] font-bold tracking-wider text-[var(--muted)] uppercase">
+                            Opções de resposta (selecione a bolinha da opção correta)
+                          </span>
+                          {task.options.map((opt, oIdx) => (
+                            <div key={oIdx} className="flex items-center gap-2">
+                              <input
+                                type="radio"
+                                name={`correct-${task.id || idx}`}
+                                checked={task.correct_index === oIdx}
+                                onChange={() => {
+                                  const next = [...tasksList];
+                                  next[idx] = { ...task, correct_index: oIdx };
+                                  setTasksList(next);
+                                }}
+                                title="Marcar como resposta recomendada/correta"
+                                className="h-3.5 w-3.5 accent-[var(--accent)]"
+                              />
+                              <input
+                                type="text"
+                                value={opt}
+                                onChange={(e) => {
+                                  const nextOpts = [...task.options];
+                                  nextOpts[oIdx] = e.target.value;
+                                  const next = [...tasksList];
+                                  next[idx] = { ...task, options: nextOpts };
+                                  setTasksList(next);
+                                }}
+                                placeholder={`Opção ${oIdx + 1}...`}
+                                className="flex-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--ink)]"
+                              />
+                              {task.options.length > 2 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextOpts = task.options.filter((_, oi) => oi !== oIdx);
+                                    const next = [...tasksList];
+                                    next[idx] = { ...task, options: nextOpts, correct_index: 0 };
+                                    setTasksList(next);
+                                  }}
+                                  className="text-xs text-[var(--muted)] hover:text-[var(--danger)]"
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = [...tasksList];
+                              next[idx] = { ...task, options: [...task.options, ''] };
+                              setTasksList(next);
+                            }}
+                            className="text-[11px] font-semibold text-[var(--accent)] hover:underline"
+                          >
+                            + Adicionar opção
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))}
                   {tasksList.length === 0 && (

@@ -47,7 +47,9 @@ from services import (
     enqueue_media_job,
     lesson_context,
     parse_prompts,
+    parse_tasks,
     serialize_prompts,
+    serialize_tasks,
 )
 from fs_sync import (
     FileInUseError,
@@ -237,8 +239,24 @@ def _parse_prompts_input(data):
     return serialize_prompts(None, _field(data, "prompt", ""))
 
 
+def _parse_tasks_input(data):
+    raw_items = data.get("tasks_items")
+    fallback_txt = str(data.get("tasks") or "")
+    if isinstance(raw_items, str) and raw_items.strip().startswith("["):
+        try:
+            loaded = json.loads(raw_items)
+            if isinstance(loaded, list):
+                return serialize_tasks(loaded, fallback_txt)
+        except ValueError:
+            pass
+    if isinstance(raw_items, list):
+        return serialize_tasks(raw_items, fallback_txt)
+    return serialize_tasks(None, fallback_txt)
+
+
 def _serialize_lesson(row, resources=None, jobs_list=None, course_dir=None):
     prompts = parse_prompts(row)
+    tasks_items = parse_tasks(row)
     try:
         links = json.loads(row["resource_links"] or "[]")
     except (TypeError, ValueError):
@@ -255,6 +273,7 @@ def _serialize_lesson(row, resources=None, jobs_list=None, course_dir=None):
         "topic": (row["topic"] if "topic" in row.keys() else "") or "",
         "position": row["position"],
         "title": row["title"],
+        "subtitle": (row["subtitle"] if "subtitle" in row.keys() else "") or "",
         "description": row["description"] or "",
         "has_video": bool(video_path),
         "video_exists": bool(video_path and fs_is_file(video_path)),
@@ -270,6 +289,7 @@ def _serialize_lesson(row, resources=None, jobs_list=None, course_dir=None):
         "prompts": prompts,
         "tasks": row["tasks"] or "",
         "tasks_list": [line for line in (row["tasks"] or "").splitlines() if line.strip()],
+        "tasks_items": tasks_items,
         "resource_links": links,
         "resources": resources if resources is not None else [],
         "media_jobs": jobs_list if jobs_list is not None else [],
@@ -2328,9 +2348,10 @@ def api_create_lesson(course_id):
             title = clean_title_from_filename(Path(_field(data, "video_path")).name)
     if not title:
         return jsonify(error="Informe o título da aula ou envie um vídeo."), 400
+    subtitle = _field(data, "subtitle")
     description = _field(data, "description")
     topic = _field(data, "topic")
-    tasks = str(data.get("tasks") or "")
+    tasks_json_str, tasks = _parse_tasks_input(data)
     transcript = str(data.get("transcript") or "")
     module_id = _int_or_none(data.get("module_id") or data.get("module"))
     section = _field(data, "section") or "Aulas"
@@ -2375,8 +2396,8 @@ def api_create_lesson(course_id):
             duration = (minutes * 60) if (minutes is not None and minutes > 0) else measured
             cursor = connection.execute(
                 """INSERT INTO lessons(course, section, topic, title, video, transcript, prompt, prompts_json,
-                                       tasks, module_id, duration, description, resource_links, aula_uid, position)
-                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
+                                       tasks, tasks_json, module_id, duration, subtitle, description, resource_links, aula_uid, position)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(position), 0)+1
                    FROM lessons WHERE module_id=?""",
                 (
                     course_id,
@@ -2388,8 +2409,10 @@ def api_create_lesson(course_id):
                     combined_prompt,
                     prompts_json,
                     tasks,
+                    tasks_json_str,
                     module_id,
                     duration,
+                    subtitle,
                     description,
                     json.dumps(links, ensure_ascii=False),
                     uuid4().hex,
@@ -2522,9 +2545,14 @@ def api_update_lesson(lesson_id):
     row = get("lessons", lesson_id)
     data = _payload()
     title = _field(data, "title") or row["title"]
+    subtitle = _field(data, "subtitle") if "subtitle" in data else ((row["subtitle"] if "subtitle" in row.keys() else "") or "")
     description = _field(data, "description") if "description" in data else row["description"]
     topic = _field(data, "topic") if "topic" in data else ((row["topic"] if "topic" in row.keys() else "") or "")
-    tasks = str(data.get("tasks") or "") if "tasks" in data else row["tasks"]
+    if "tasks_items" in data or "tasks" in data:
+        tasks_json_str, tasks = _parse_tasks_input(data)
+    else:
+        tasks_json_str = row["tasks_json"] if "tasks_json" in row.keys() else "[]"
+        tasks = row["tasks"]
     transcript = str(data.get("transcript") or "") if "transcript" in data else row["transcript"]
 
     if "prompts" in data or "prompt" in data:
@@ -2588,7 +2616,7 @@ def api_update_lesson(lesson_id):
 
             connection.execute(
                 """UPDATE lessons SET section=?, topic=?, title=?, video=?, transcript=?, prompt=?, prompts_json=?,
-                   tasks=?, module_id=?, duration=?, description=?, resource_links=?, visual_text=?
+                   tasks=?, tasks_json=?, module_id=?, duration=?, subtitle=?, description=?, resource_links=?, visual_text=?
                    WHERE id=?""",
                 (
                     section,
@@ -2599,8 +2627,10 @@ def api_update_lesson(lesson_id):
                     combined_prompt,
                     prompts_json,
                     tasks,
+                    tasks_json_str,
                     module_id,
                     new_duration,
+                    subtitle,
                     description,
                     links_json,
                     new_visual,
@@ -3485,11 +3515,19 @@ def api_student_lesson(lesson_id):
 
     course_dir = infer_course_source_folder(db(), course_row["id"], MEDIA)
     subtitle_tracks = build_student_subtitle_tracks(row, course_dir=course_dir)
+    tasks_items = parse_tasks(row)
+    try:
+        task_answers = json.loads((study_row["task_answers"] if study_row and "task_answers" in study_row.keys() else "{}") or "{}")
+        if not isinstance(task_answers, dict):
+            task_answers = {}
+    except (TypeError, ValueError):
+        task_answers = {}
 
     return jsonify(
         lesson={
             "id": row["id"],
             "title": row["title"],
+            "subtitle": (row["subtitle"] if "subtitle" in row.keys() else "") or "",
             "description": row["description"] or "",
             "section": row["section"],
             "topic": (row["topic"] if "topic" in row.keys() else "") or "",
@@ -3499,7 +3537,8 @@ def api_student_lesson(lesson_id):
             "transcript": row["transcript"] or "",
             "subtitle_tracks": subtitle_tracks,
             "prompts": parse_prompts(row),
-            "tasks_list": [t for t in (row["tasks"] or "").splitlines() if t.strip()],
+            "tasks_list": [t["title"] for t in tasks_items],
+            "tasks_items": tasks_items,
             "resource_links": links,
             "resources": formatted_assets,
         },
@@ -3528,6 +3567,7 @@ def api_student_lesson(lesson_id):
             "favorite": bool(study_row["favorite"]) if study_row else False,
             "note": study_row["note"] if study_row else "",
             "tasks": [t for t in (study_row["tasks"] or "").split(",") if t] if study_row else [],
+            "task_answers": task_answers,
             "reaction": study_row["reaction"] if study_row else 0,
         },
         questions=[
@@ -3577,15 +3617,60 @@ def api_student_study(lesson_id):
                 (str(data.get("note") or ""), user, lesson_id),
             )
         elif action == "tasks":
-            allowed_tasks = {str(i) for i, _ in enumerate((row["tasks"] or "").splitlines())}
+            parsed_tasks = parse_tasks(row)
+            allowed_tasks = {str(i) for i in range(len(parsed_tasks))}
             raw_tasks = data.get("tasks") or []
-            checked = ",".join(sorted({str(t) for t in raw_tasks} & allowed_tasks))
+            selected = sorted({str(t) for t in raw_tasks} & allowed_tasks)
+            checked = ",".join(selected)
             connection.execute(
                 "UPDATE study SET tasks=? WHERE user=? AND lesson=?", (checked, user, lesson_id)
             )
-            connection.executemany(
-                "INSERT OR IGNORE INTO xp VALUES(?, ?, ?, 10)",
-                ((user, lesson_id, "task:" + task) for task in checked.split(",") if task),
+            for idx_str in allowed_tasks:
+                if idx_str in selected:
+                    pts = int(parsed_tasks[int(idx_str)].get("xp") or 10)
+                    connection.execute(
+                        "INSERT OR IGNORE INTO xp VALUES(?, ?, ?, ?)",
+                        (user, lesson_id, "task:" + idx_str, pts),
+                    )
+                else:
+                    connection.execute(
+                        "DELETE FROM xp WHERE user=? AND lesson=? AND activity=?",
+                        (user, lesson_id, "task:" + idx_str),
+                    )
+        elif action == "task_answer":
+            parsed_tasks = parse_tasks(row)
+            idx_val = _int_or_none(data.get("task_index"))
+            if idx_val is None or not 0 <= idx_val < len(parsed_tasks):
+                return jsonify(error="Tarefa inválida."), 400
+            task_item = parsed_tasks[idx_val]
+            opt_idx = _int_or_none(data.get("option_index"))
+            if task_item.get("options"):
+                if opt_idx is None or not 0 <= opt_idx < len(task_item["options"]):
+                    return jsonify(error="Selecione uma opção válida."), 400
+            cur_st = connection.execute(
+                "SELECT tasks, task_answers FROM study WHERE user=? AND lesson=?", (user, lesson_id)
+            ).fetchone()
+            cur_tasks = [t for t in ((cur_st["tasks"] or "") if cur_st else "").split(",") if t]
+            idx_key = str(idx_val)
+            if idx_key not in cur_tasks:
+                cur_tasks.append(idx_key)
+            cur_tasks = sorted(set(cur_tasks))
+            try:
+                ans_map = json.loads((cur_st["task_answers"] if cur_st and "task_answers" in cur_st.keys() else "{}") or "{}")
+                if not isinstance(ans_map, dict):
+                    ans_map = {}
+            except (TypeError, ValueError):
+                ans_map = {}
+            if opt_idx is not None:
+                ans_map[idx_key] = opt_idx
+            connection.execute(
+                "UPDATE study SET tasks=?, task_answers=? WHERE user=? AND lesson=?",
+                (",".join(cur_tasks), json.dumps(ans_map, ensure_ascii=False), user, lesson_id),
+            )
+            pts = int(task_item.get("xp") or 20)
+            connection.execute(
+                "INSERT OR IGNORE INTO xp VALUES(?, ?, ?, ?)",
+                (user, lesson_id, "task:" + idx_key, pts),
             )
         elif action == "question":
             body = _field(data, "body")
@@ -3656,12 +3741,19 @@ def api_student_study(lesson_id):
     else:
         with db() as connection:
             flush_course_manifest_sync(connection, row["course"], media_dir=MEDIA)
+    try:
+        task_ans_out = json.loads((study_row["task_answers"] if study_row and "task_answers" in study_row.keys() else "{}") or "{}")
+        if not isinstance(task_ans_out, dict):
+            task_ans_out = {}
+    except (TypeError, ValueError):
+        task_ans_out = {}
     payload = {
         "ok": True,
         "done": bool(study_row and study_row["done"]),
         "favorite": bool(study_row and study_row["favorite"]),
         "reaction": int(study_row["reaction"] or 0) if study_row else 0,
         "tasks": [t for t in ((study_row["tasks"] or "") if study_row else "").split(",") if t],
+        "task_answers": task_ans_out,
         "note": (study_row["note"] or "") if study_row else "",
         "stats": account_stats(user),
     }
@@ -4039,6 +4131,7 @@ def _serialize_platform_resource(row):
         "id": row["id"],
         "kind": row["kind"] or "link",
         "title": row["title"],
+        "subtitle": (row["subtitle"] if "subtitle" in row.keys() else "") or "",
         "description": row["description"] or "",
         "url": row["url"] or "",
         "file_name": row["file_name"] or "",

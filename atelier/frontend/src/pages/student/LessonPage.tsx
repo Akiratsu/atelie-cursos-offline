@@ -2,34 +2,39 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
-  Bookmark,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Circle,
+  Clipboard,
   Copy,
   Download,
-  ExternalLink,
   FileText,
+  HelpCircle,
+  Link2,
   MessageSquare,
   PanelRightOpen,
   Paperclip,
   RotateCcw,
   Search,
+  Send,
   Settings,
   Sparkles,
+  Star,
   ThumbsDown,
   ThumbsUp,
   X,
+  Zap,
 } from 'lucide-react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ApiError, apiFetch, getCsrfToken } from '../../api/client';
 import { CopilotModal } from '../../components/CopilotModal';
 import { VideoPlayer } from '../../components/VideoPlayer';
 import { useAuth } from '../../context/AuthContext';
-import type { StudentLessonResponse, TranscriptCopyFormat } from '../../types';
+import type { StudentLessonResponse, TaskItem, TranscriptCopyFormat } from '../../types';
 import { formatBytes, formatDuration } from '../../utils/format';
+import { RichMarkdownText } from '../../utils/richText';
 import {
   formatTranscriptForCopy,
   hasTimedSubtitles,
@@ -43,6 +48,7 @@ export function LessonPage() {
   const navigate = useNavigate();
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const questionRef = useRef<HTMLTextAreaElement>(null);
   const lastSavedPosRef = useRef<number>(0);
 
   const [data, setData] = useState<StudentLessonResponse | null>(null);
@@ -57,18 +63,29 @@ export function LessonPage() {
     return Number.isFinite(saved) && saved >= 0.5 && saved <= 2 ? saved : 1;
   });
 
-  // Transcript & Study UI state
+  // Transcript, Tasks Quiz, Copy Popup & Study UI state
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [transcriptQuery, setTranscriptQuery] = useState('');
   const [copyFormat, setCopyFormat] = useState<TranscriptCopyFormat>(
     preferences.transcript_copy_format,
   );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyPopup, setCopyPopup] = useState<{
+    title: string;
+    subtitle?: string;
+    text: string;
+    kind?: 'transcript' | 'prompt' | 'text';
+  } | null>(null);
   const [studyTab, setStudyTab] = useState<'tasks' | 'notes' | 'questions'>('tasks');
   const [noteDraft, setNoteDraft] = useState('');
   const [questionDraft, setQuestionDraft] = useState('');
   const [lightboxImage, setLightboxImage] = useState<{ url: string; title: string } | null>(null);
   const [copilotModalOpen, setCopilotModalOpen] = useState(false);
+  const [activeTaskQuiz, setActiveTaskQuiz] = useState<{
+    index: number;
+    task: TaskItem;
+    selectedOption: number | null;
+  } | null>(null);
 
   const loadLesson = useCallback(async () => {
     setLoading(true);
@@ -76,7 +93,10 @@ export function LessonPage() {
       const res = await apiFetch<StudentLessonResponse>(`/api/student/lessons/${lessonId}`);
       setData(res);
       setNoteDraft(res.study.note);
-      setStudyTab(res.lesson.tasks_list.length > 0 ? 'tasks' : 'notes');
+      const hasTasks = (res.lesson.tasks_items?.length || res.lesson.tasks_list.length) > 0;
+      setStudyTab(hasTasks ? 'tasks' : 'notes');
+      setActiveTaskQuiz(null);
+      setCopyPopup(null);
       lastSavedPosRef.current = res.study.position;
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Erro ao carregar aula.', 'error');
@@ -123,6 +143,17 @@ export function LessonPage() {
             );
           } else if (action === 'tasks' && Array.isArray(payload.tasks)) {
             nextStudy.tasks = payload.tasks.map(String);
+          } else if (action === 'task_answer') {
+            const idxStr = String(payload.task_index ?? '');
+            if (idxStr && !nextStudy.tasks.includes(idxStr)) {
+              nextStudy.tasks = [...nextStudy.tasks, idxStr];
+            }
+            if (payload.option_index !== undefined && payload.option_index !== null) {
+              nextStudy.task_answers = {
+                ...(prev.study.task_answers || {}),
+                [idxStr]: Number(payload.option_index),
+              };
+            }
           } else if (action === 'notes') {
             nextStudy.note = String(payload.note || '');
           }
@@ -137,6 +168,7 @@ export function LessonPage() {
           favorite?: boolean;
           reaction?: number;
           tasks?: string[];
+          task_answers?: Record<string, number>;
           note?: string;
           questions?: StudentLessonResponse['questions'];
           stats?: typeof data extends null ? never : any;
@@ -157,6 +189,8 @@ export function LessonPage() {
                 favorite: res.favorite !== undefined ? res.favorite : prev.study.favorite,
                 reaction: res.reaction !== undefined ? res.reaction : prev.study.reaction,
                 tasks: res.tasks !== undefined ? res.tasks : prev.study.tasks,
+                task_answers:
+                  res.task_answers !== undefined ? res.task_answers : prev.study.task_answers,
                 note: res.note !== undefined ? res.note : prev.study.note,
               },
               questions: res.questions !== undefined ? res.questions : prev.questions,
@@ -264,11 +298,41 @@ export function LessonPage() {
     return parsedTranscript.cues.filter((c) => c.text.toLowerCase().includes(q));
   }, [parsedTranscript.cues, transcriptQuery]);
 
-  const copyText = async (key: string, text: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    notify('Copiado para a área de transferência!', 'success');
-    window.setTimeout(() => setCopiedKey(null), 1800);
+  const copyText = async (
+    key: string,
+    text: string,
+    popupMeta?: { title: string; subtitle?: string; kind?: 'transcript' | 'prompt' | 'text' },
+  ) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      notify('Texto copiado para a área de transferência!', 'success');
+      window.setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      if (popupMeta) {
+        setCopyPopup({ ...popupMeta, text });
+      } else {
+        setCopyPopup({ title: 'Copiar Texto', text, kind: 'text' });
+      }
+    }
+  };
+
+  const applyQuestionFormatting = (mode: 'bold' | 'italic' | 'strike' | 'link') => {
+    const ta = questionRef.current;
+    const s = ta?.selectionStart ?? questionDraft.length;
+    const e = ta?.selectionEnd ?? questionDraft.length;
+    const sel = questionDraft.slice(s, e);
+    let snippet = '';
+    if (mode === 'bold') snippet = `**${sel || 'texto'}**`;
+    else if (mode === 'italic') snippet = `*${sel || 'texto'}*`;
+    else if (mode === 'strike') snippet = `~~${sel || 'texto'}~~`;
+    else {
+      const url = window.prompt('URL do link (https://...):', 'https://');
+      if (!url || !url.trim()) return;
+      snippet = `[${sel.trim() || 'clique aqui'}](${url.trim()})`;
+    }
+    const next = `${questionDraft.slice(0, s)}${snippet}${questionDraft.slice(e)}`;
+    setQuestionDraft(next);
   };
 
   const jumpToTime = (seconds: number) => {
@@ -423,99 +487,103 @@ export function LessonPage() {
             <h1 className="text-3xl leading-tight font-semibold tracking-tight text-[var(--ink)] md:text-4xl">
               {data.lesson.title}
             </h1>
-            {data.lesson.description && (
+            {data.lesson.subtitle && (
               <p className="mt-3 text-base leading-relaxed text-[var(--muted)]">
-                {data.lesson.description}
+                {data.lesson.subtitle}
               </p>
             )}
 
-            <div className="mt-4 flex flex-wrap items-center justify-end gap-2.5">
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
               {preferences.show_student_transcript && data.lesson.transcript && (
-                <div className="inline-flex h-8 items-center overflow-hidden rounded-md border border-[var(--line)] bg-[var(--surface)]">
+                <div className="inline-flex h-8 items-center overflow-hidden rounded-md border border-[var(--line)] bg-[var(--surface)]/80">
                   <button
                     type="button"
                     onClick={() =>
                       void copyText(
                         'header-transcript',
                         formatTranscriptForCopy(data.lesson.transcript, copyFormat),
+                        {
+                          title: 'Copiar Transcrição',
+                          subtitle: data.lesson.title,
+                          kind: 'transcript',
+                        },
                       )
                     }
-                    className="inline-flex h-full items-center gap-1.5 px-3 text-xs font-medium text-[var(--ink)] transition hover:bg-[var(--surface-muted)]"
+                    className="inline-flex h-full items-center gap-1.5 px-3 text-xs font-medium text-[var(--muted)] transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
                   >
                     {copiedKey === 'header-transcript' ? (
                       <Check className="h-3.5 w-3.5 text-[var(--success)]" />
                     ) : (
-                      <Copy className="h-3.5 w-3.5" />
+                      <Clipboard className="h-3.5 w-3.5" />
                     )}
-                    Copiar Transcrição ({copyFormat.toUpperCase()})
+                    Copiar Transcrição
                   </button>
-                  <select
-                    value={copyFormat}
-                    onChange={(e) => setCopyFormat(e.target.value as TranscriptCopyFormat)}
-                    aria-label="Formato ao copiar transcrição"
-                    title="Formato da transcrição (TXT para IA, SRT ou VTT)"
-                    className="h-full border-l border-[var(--line)] bg-[var(--bg)] px-2 text-[11px] font-bold text-[var(--accent)] uppercase outline-none"
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCopyPopup({
+                        title: 'Copiar Texto da Transcrição',
+                        subtitle: data.lesson.title,
+                        text: formatTranscriptForCopy(data.lesson.transcript, copyFormat),
+                        kind: 'transcript',
+                      })
+                    }
+                    title="Abrir pop-up para ler e copiar texto"
+                    className="inline-flex h-full items-center border-l border-[var(--line)] px-2 text-[11px] font-semibold text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)]"
                   >
-                    <option value="txt">TXT</option>
-                    <option value="srt">SRT</option>
-                    <option value="vtt">VTT</option>
-                  </select>
+                    Pop-up
+                  </button>
                 </div>
               )}
               <button
                 type="button"
                 onClick={() => void sendStudyAction({ action: 'favorite' }, true)}
-                aria-label={data.study.favorite ? 'Remover dos favoritos' : 'Favoritar aula'}
-                title={data.study.favorite ? 'Remover dos favoritos' : 'Favoritar aula'}
-                className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition ${
+                aria-label={data.study.favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos'}
+                title={data.study.favorite ? 'Remover dos favoritos' : 'Adicionar aos favoritos'}
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition ${
                   data.study.favorite
                     ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                    : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--ink)]'
+                    : 'border-transparent text-[var(--muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]'
                 }`}
               >
-                <Bookmark className="h-3.5 w-3.5" />
-                {data.study.favorite && <span>Favoritada</span>}
+                <Star className={`h-4 w-4 ${data.study.favorite ? 'fill-current' : ''}`} />
               </button>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => void sendStudyAction({ action: 'like' })}
-                  aria-pressed={data.study.reaction === 1}
-                  aria-label={data.study.reaction === 1 ? 'Remover curtida' : 'Curtir aula'}
-                  title={data.study.reaction === 1 ? 'Remover curtida' : 'Curtir aula'}
-                  className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border px-2.5 text-xs font-medium transition ${
-                    data.study.reaction === 1
-                      ? 'border-[var(--success)] bg-emerald-500/15 text-[var(--success)]'
-                      : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--ink)]'
-                  }`}
-                >
-                  <ThumbsUp className="h-3.5 w-3.5" />
-                  {data.study.reaction === 1 && <span>Curtida</span>}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void sendStudyAction({ action: 'dislike' })}
-                  aria-pressed={data.study.reaction === -1}
-                  aria-label={
-                    data.study.reaction === -1
-                      ? 'Remover avaliação negativa'
-                      : 'Não curti / precisa melhorar'
-                  }
-                  title={
-                    data.study.reaction === -1
-                      ? 'Remover avaliação negativa'
-                      : 'Não curti / precisa melhorar'
-                  }
-                  className={`inline-flex h-8 items-center justify-center gap-1 rounded-md border px-2.5 text-xs font-medium transition ${
-                    data.study.reaction === -1
-                      ? 'border-[var(--danger)] bg-red-500/15 text-[var(--danger)]'
-                      : 'border-[var(--line)] bg-[var(--surface)] text-[var(--muted)] hover:border-[var(--danger)]/50 hover:text-[var(--ink)]'
-                  }`}
-                >
-                  <ThumbsDown className="h-3.5 w-3.5" />
-                  {data.study.reaction === -1 && <span>Desmarcar</span>}
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => void sendStudyAction({ action: 'like' })}
+                aria-pressed={data.study.reaction === 1}
+                aria-label={data.study.reaction === 1 ? 'Remover curtida' : 'Curtir esta aula'}
+                title={data.study.reaction === 1 ? 'Remover curtida' : 'Curtir esta aula'}
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition ${
+                  data.study.reaction === 1
+                    ? 'border-[var(--success)] bg-emerald-500/15 text-[var(--success)]'
+                    : 'border-transparent text-[var(--muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]'
+                }`}
+              >
+                <ThumbsUp className={`h-4 w-4 ${data.study.reaction === 1 ? 'fill-current' : ''}`} />
+              </button>
+              <button
+                type="button"
+                onClick={() => void sendStudyAction({ action: 'dislike' })}
+                aria-pressed={data.study.reaction === -1}
+                aria-label={
+                  data.study.reaction === -1
+                    ? 'Remover avaliação negativa'
+                    : 'Não curtir esta aula'
+                }
+                title={
+                  data.study.reaction === -1
+                    ? 'Remover avaliação negativa'
+                    : 'Não curtir esta aula'
+                }
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition ${
+                  data.study.reaction === -1
+                    ? 'border-[var(--danger)] bg-red-500/15 text-[var(--danger)]'
+                    : 'border-transparent text-[var(--muted)] hover:bg-red-500/10 hover:text-[var(--danger)]'
+                }`}
+              >
+                <ThumbsDown className={`h-4 w-4 ${data.study.reaction === -1 ? 'fill-current' : ''}`} />
+              </button>
             </div>
           </header>
         </div>
@@ -525,7 +593,7 @@ export function LessonPage() {
           <div className="border-t border-[var(--line)]" />
         </div>
 
-        {/* Main Video + Lesson Workspace (max-w-900px => ~836x470 16:9 container) */}
+        {/* Main Video + Resources + Rich Description + Study Tabs (900px centered, matching ibe.IA) */}
         <article className="mx-auto w-full max-w-[900px] space-y-6 px-4 py-6 sm:px-6 lg:px-8">
           {/* Video Player (github.com/muxinc/media-chrome) */}
           {data.lesson.video_url ? (
@@ -565,39 +633,140 @@ export function LessonPage() {
             </div>
           )}
 
-          {/* Prompts para Copiar (Collapsible Accordions) */}
+          {/* Resources Block directly below video (ibe.IA card grid) */}
+          {(data.lesson.resources.length > 0 || data.lesson.resource_links.length > 0) && (
+            <section className="my-6">
+              <div className="mb-4 flex items-center gap-2">
+                <Paperclip className="h-4 w-4 text-[var(--accent)]" />
+                <h2 className="text-sm font-semibold tracking-wider text-[var(--ink)] uppercase">
+                  Recursos
+                </h2>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {data.lesson.resource_links.map((link, idx) => (
+                  <a
+                    key={`lnk-${idx}`}
+                    href={link.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="group flex w-full items-center gap-3 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3 shadow-sm transition-all duration-200 hover:border-[var(--accent)]/40 hover:bg-[var(--accent-soft)]/50"
+                  >
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[var(--surface-muted)] text-[var(--muted)] group-hover:text-[var(--accent)]">
+                      <Link2 className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <span className="line-clamp-2 text-sm leading-snug font-medium break-words text-[var(--ink)]">
+                        {link.title}
+                      </span>
+                      {link.description && (
+                        <span className="mt-0.5 block truncate text-[11px] text-[var(--muted)]">
+                          {link.description}
+                        </span>
+                      )}
+                    </div>
+                  </a>
+                ))}
+
+                {data.lesson.resources.map((res) => (
+                  <a
+                    key={`res-${res.id}`}
+                    href={res.download_url}
+                    download={res.is_image ? undefined : res.title}
+                    onClick={(e) => {
+                      if (res.is_image && res.preview_url) {
+                        e.preventDefault();
+                        setLightboxImage({ url: res.preview_url, title: res.title });
+                      }
+                    }}
+                    className="group flex w-full items-center gap-3 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3 shadow-sm transition-all duration-200 hover:border-[var(--accent)]/40 hover:bg-[var(--accent-soft)]/50"
+                  >
+                    {res.is_image && res.preview_url ? (
+                      <img
+                        src={res.preview_url}
+                        alt={res.title}
+                        className="h-9 w-9 shrink-0 rounded-md border border-[var(--line)] object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-[var(--surface-muted)] text-[var(--muted)] group-hover:text-[var(--accent)]">
+                        <Download className="h-4 w-4" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <span className="line-clamp-2 text-sm leading-snug font-medium break-words text-[var(--ink)]">
+                        {res.title}
+                      </span>
+                      {res.size_bytes ? (
+                        <span className="mt-0.5 block text-[11px] text-[var(--muted)]">
+                          {formatBytes(res.size_bytes)}
+                        </span>
+                      ) : null}
+                    </div>
+                  </a>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Rich Lesson Description directly below Video & Recursos (ibe.IA layout, no card box, supports clickable Markdown links) */}
+          {data.lesson.description && (
+            <section className="pt-1">
+              <RichMarkdownText content={data.lesson.description} />
+            </section>
+          )}
+
+          {/* Prompts para Copiar (Collapsible Accordions + Copy Text Popup Trigger) */}
           {data.lesson.prompts.length > 0 && (
             <section className="space-y-3">
               {data.lesson.prompts.map((prompt, pIdx) => (
                 <details
                   key={prompt.id}
                   open={pIdx === 0}
-                  className="group overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)]"
+                  className="group overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-sm"
                 >
-                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-5 py-3.5 text-sm font-bold text-[var(--ink)] hover:bg-[var(--surface-muted)]/40">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-sm font-semibold text-[var(--ink)] hover:bg-[var(--surface-muted)]/40">
                     <span className="flex items-center gap-2">
                       <ChevronDown className="h-4 w-4 text-[var(--accent)] transition group-open:rotate-180" />
                       <Sparkles className="h-4 w-4 text-[var(--accent)]" />
                       <span>{prompt.title}</span>
                     </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        void copyText(`prompt-${prompt.id}`, prompt.content);
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
-                    >
-                      {copiedKey === `prompt-${prompt.id}` ? (
-                        <>
-                          <Check className="h-3.5 w-3.5" /> Copiado!
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3.5 w-3.5" /> Copiar
-                        </>
-                      )}
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          setCopyPopup({
+                            title: prompt.title,
+                            subtitle: 'Copie o texto / prompt abaixo',
+                            text: prompt.content,
+                            kind: 'prompt',
+                          });
+                        }}
+                        className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-xs font-medium text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--ink)]"
+                      >
+                        Abrir pop-up
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          void copyText(`prompt-${prompt.id}`, prompt.content, {
+                            title: prompt.title,
+                            kind: 'prompt',
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+                      >
+                        {copiedKey === `prompt-${prompt.id}` ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" /> Copiado!
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" /> Copiar
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </summary>
                   <div className="border-t border-[var(--line)] bg-[var(--bg)] p-4">
                     <pre className="max-h-80 overflow-auto font-mono text-xs leading-relaxed whitespace-pre-wrap text-[var(--ink)]">
@@ -611,12 +780,12 @@ export function LessonPage() {
 
           {/* Interactive Transcript (optional via Admin -> Sistema) */}
           {preferences.show_student_transcript && data.lesson.transcript && (
-            <section className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
+            <section className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <button
                   type="button"
                   onClick={() => setTranscriptOpen((v) => !v)}
-                  className="flex items-center gap-2 text-base font-bold text-[var(--ink)]"
+                  className="flex items-center gap-2 text-base font-semibold text-[var(--ink)]"
                 >
                   <FileText className="h-4 w-4 text-[var(--accent)]" />
                   Transcrição ({parsedTranscript.cues.length} trechos)
@@ -628,9 +797,14 @@ export function LessonPage() {
                       void copyText(
                         'transcript',
                         formatTranscriptForCopy(data.lesson.transcript, copyFormat),
+                        {
+                          title: 'Copiar Transcrição',
+                          subtitle: data.lesson.title,
+                          kind: 'transcript',
+                        },
                       )
                     }
-                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
                   >
                     <Copy className="h-3.5 w-3.5" /> Copiar {copyFormat.toUpperCase()}
                   </button>
@@ -646,7 +820,7 @@ export function LessonPage() {
                       a.click();
                       URL.revokeObjectURL(url);
                     }}
-                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
                   >
                     <Download className="h-3.5 w-3.5" /> Baixar {copyFormat.toUpperCase()}
                   </button>
@@ -705,252 +879,351 @@ export function LessonPage() {
             </section>
           )}
 
-          {/* Resources */}
-          {(data.lesson.resources.length > 0 || data.lesson.resource_links.length > 0) && (
-            <section className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-5">
-              <h2 className="flex items-center gap-2 text-base font-bold text-[var(--ink)]">
-                <Paperclip className="h-4 w-4 text-[var(--accent)]" />
-                Recursos &amp; Materiais
-              </h2>
-              <div className="grid gap-2.5 sm:grid-cols-2">
-                {data.lesson.resources.map((res) => (
-                  <div
-                    key={res.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      {res.is_image && res.preview_url ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setLightboxImage({ url: res.preview_url!, title: res.title })
-                          }
-                          className="shrink-0 overflow-hidden rounded-lg border border-[var(--line)]"
-                        >
-                          <img
-                            src={res.preview_url}
-                            alt={res.title}
-                            className="h-10 w-10 object-cover"
-                          />
-                        </button>
-                      ) : (
-                        <Paperclip className="h-4 w-4 shrink-0 text-[var(--muted)]" />
-                      )}
-                      <div className="min-w-0">
-                        <span className="block truncate text-xs font-semibold text-[var(--ink)]">
-                          {res.title}
-                        </span>
-                        {res.size_bytes ? (
-                          <span className="text-[10px] text-[var(--muted)]">
-                            {formatBytes(res.size_bytes)} • FILE
-                          </span>
-                        ) : null}
-                      </div>
-                    </div>
-                    <a
-                      href={res.download_url}
-                      download={res.title}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)]"
-                    >
-                      <Download className="h-3.5 w-3.5" /> Baixar
-                    </a>
-                  </div>
-                ))}
+          <div className="border-t border-[var(--line)]" />
 
-                {data.lesson.resource_links.map((link, idx) => (
-                  <a
-                    key={idx}
-                    href={link.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-xs font-semibold text-[var(--accent)] hover:border-[var(--accent)]"
-                  >
-                    <span className="truncate">{link.title}</span>
-                    <ExternalLink className="h-4 w-4 shrink-0" />
-                  </a>
-                ))}
-              </div>
-            </section>
-          )}
+          {/* Interactive Study Tabs: Tarefas, Minhas anotações, Dúvidas (exact ibe.IA design) */}
+          {(() => {
+            const resolvedTasks: TaskItem[] =
+              data.lesson.tasks_items && data.lesson.tasks_items.length > 0
+                ? data.lesson.tasks_items
+                : data.lesson.tasks_list.map((txt, idx) => ({
+                    id: String(idx),
+                    title: txt,
+                    subtitle: '',
+                    kind: 'check',
+                    options: [],
+                    correct_index: null,
+                    xp: 20,
+                  }));
+            const doneTasksCount = resolvedTasks.filter((_, idx) =>
+              data.study.tasks.includes(String(idx)),
+            ).length;
+            const tasksPct = resolvedTasks.length
+              ? Math.round((doneTasksCount * 100) / resolvedTasks.length)
+              : 0;
 
-          {/* Interactive Study Tabs: Tarefas, Anotações, Dúvidas (ibe.IA segmented tabs) */}
-          <section className="space-y-4">
-            <div
-              role="tablist"
-              className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-[var(--surface-muted)] p-1 text-[var(--ink)]"
-            >
-              {data.lesson.tasks_list.length > 0 && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={studyTab === 'tasks'}
-                  onClick={() => setStudyTab('tasks')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                    studyTab === 'tasks'
-                      ? 'bg-[var(--surface)] text-[var(--ink)] shadow-sm'
-                      : 'text-[var(--muted)] hover:text-[var(--ink)]'
-                  }`}
+            return (
+              <section className="space-y-6">
+                <div
+                  role="tablist"
+                  className="inline-flex h-auto flex-wrap items-center justify-center gap-1 rounded-xl bg-[var(--surface-muted)] p-1 text-[var(--ink)]"
                 >
-                  Tarefas ({data.study.tasks.length}/{data.lesson.tasks_list.length})
-                  <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent)]">
-                    +10 XP
-                  </span>
-                </button>
-              )}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={studyTab === 'notes'}
-                onClick={() => setStudyTab('notes')}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  studyTab === 'notes'
-                    ? 'bg-[var(--surface)] text-[var(--ink)] shadow-sm'
-                    : 'text-[var(--muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                Minhas anotações
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={studyTab === 'questions'}
-                onClick={() => setStudyTab('questions')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  studyTab === 'questions'
-                    ? 'bg-[var(--surface)] text-[var(--ink)] shadow-sm'
-                    : 'text-[var(--muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                <MessageSquare className="h-3.5 w-3.5" />
-                Dúvidas ({data.questions.length})
-              </button>
-            </div>
-
-            <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 shadow-sm">
-
-            {studyTab === 'tasks' && data.lesson.tasks_list.length > 0 ? (
-              <div className="space-y-2">
-                {data.lesson.tasks_list.map((task, idx) => {
-                  const key = String(idx);
-                  const checked = data.study.tasks.includes(key);
-                  return (
-                    <label
-                      key={idx}
-                      className="flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 text-sm text-[var(--ink)]"
-                    >
-                      <span className="flex items-center gap-2.5">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            const next = e.target.checked
-                              ? [...data.study.tasks, key]
-                              : data.study.tasks.filter((t) => t !== key);
-                            void sendStudyAction({ action: 'tasks', tasks: next }, true);
-                          }}
-                          className="h-4 w-4 accent-[var(--accent)]"
-                        />
-                        <span className={checked ? 'line-through opacity-65' : ''}>{task}</span>
-                      </span>
-                      <span className="text-[11px] font-semibold text-[var(--accent)]">+10 XP</span>
-                    </label>
-                  );
-                })}
-              </div>
-            ) : studyTab === 'notes' ? (
-              <div className="space-y-3">
-                <textarea
-                  rows={5}
-                  value={noteDraft}
-                  onChange={(e) => setNoteDraft(e.target.value)}
-                  placeholder="Suas anotações privadas sobre esta aula..."
-                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
-                />
-                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={async () => {
-                      await sendStudyAction({ action: 'notes', note: noteDraft }, true);
-                      notify('Anotação salva!', 'success');
-                    }}
-                    className="rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white"
+                    role="tab"
+                    aria-selected={studyTab === 'tasks'}
+                    onClick={() => setStudyTab('tasks')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                      studyTab === 'tasks'
+                        ? 'bg-[var(--bg)] text-[var(--ink)] shadow-sm'
+                        : 'text-[var(--muted)] hover:bg-[var(--bg)]/50 hover:text-[var(--ink)]'
+                    }`}
                   >
-                    Salvar anotação
+                    <CheckCircle2 className="h-4 w-4" />
+                    Tarefas
                   </button>
                   <button
                     type="button"
-                    onClick={() => void copyText('note', noteDraft)}
-                    className="rounded-xl border border-[var(--line)] px-4 py-2 text-xs font-semibold text-[var(--ink)]"
+                    role="tab"
+                    aria-selected={studyTab === 'notes'}
+                    onClick={() => setStudyTab('notes')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                      studyTab === 'notes'
+                        ? 'bg-[var(--bg)] text-[var(--ink)] shadow-sm'
+                        : 'text-[var(--muted)] hover:bg-[var(--bg)]/50 hover:text-[var(--ink)]'
+                    }`}
                   >
-                    Copiar anotação
+                    <FileText className="h-4 w-4" />
+                    Minhas anotações
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={studyTab === 'questions'}
+                    onClick={() => setStudyTab('questions')}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition ${
+                      studyTab === 'questions'
+                        ? 'bg-[var(--bg)] text-[var(--ink)] shadow-sm'
+                        : 'text-[var(--muted)] hover:bg-[var(--bg)]/50 hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    <MessageSquare className="h-4 w-4" />
+                    Dúvidas
                   </button>
                 </div>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (!questionDraft.trim()) return;
-                    await sendStudyAction({ action: 'question', body: questionDraft }, true);
-                    setQuestionDraft('');
-                  }}
-                  className="space-y-2"
-                >
-                  <textarea
-                    rows={3}
-                    required
-                    value={questionDraft}
-                    onChange={(e) => setQuestionDraft(e.target.value)}
-                    placeholder="Registre uma dúvida sobre esta aula..."
-                    className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-sm text-[var(--ink)]"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white"
-                  >
-                    Registrar dúvida
-                  </button>
-                </form>
 
-                <div className="space-y-2">
-                  {data.questions.map((q) => (
+                {studyTab === 'tasks' ? (
+                  resolvedTasks.length > 0 ? (
+                    <div role="tabpanel" className="space-y-4">
+                      <div className="mb-4">
+                        <div className="mb-2 flex items-center justify-between">
+                          <h2 className="text-lg font-semibold tracking-tight text-[var(--ink)]">
+                            Tarefas
+                          </h2>
+                          <span className="text-sm text-[var(--muted)]">
+                            {doneTasksCount}/{resolvedTasks.length} concluídas
+                          </span>
+                        </div>
+                        <div
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={tasksPct}
+                          className="relative h-4 w-full overflow-hidden rounded-full border-2 border-[var(--line)] bg-sky-400/30"
+                        >
+                          <div
+                            className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                            style={{ width: `${tasksPct}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-4">
+                        {resolvedTasks.map((task, idx) => {
+                          const key = String(idx);
+                          const checked = data.study.tasks.includes(key);
+                          const hasQuiz = task.options && task.options.length >= 2;
+                          return (
+                            <div
+                              key={task.id || idx}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => {
+                                if (hasQuiz) {
+                                  const existingAns = data.study.task_answers?.[key];
+                                  setActiveTaskQuiz({
+                                    index: idx,
+                                    task,
+                                    selectedOption:
+                                      typeof existingAns === 'number' ? existingAns : null,
+                                  });
+                                } else {
+                                  const next = checked
+                                    ? data.study.tasks.filter((t) => t !== key)
+                                    : [...data.study.tasks, key];
+                                  void sendStudyAction({ action: 'tasks', tasks: next });
+                                  if (!checked && task.xp > 0) {
+                                    notify(`Tarefa concluída! +${task.xp} XP`, 'success');
+                                  }
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  (e.currentTarget as HTMLDivElement).click();
+                                }
+                              }}
+                              className={`flex cursor-pointer items-center justify-between gap-4 rounded-xl border p-4 shadow-sm backdrop-blur-md transition-all duration-200 ${
+                                checked
+                                  ? 'border-emerald-500/40 bg-emerald-500/10'
+                                  : 'border-[var(--line)] bg-[var(--surface)]/75 hover:border-[var(--accent)]/50 hover:bg-[var(--surface)]'
+                              }`}
+                            >
+                              <div className="flex min-w-0 flex-1 items-center gap-3">
+                                {checked ? (
+                                  <CheckCircle2 className="h-5 w-5 shrink-0 text-[var(--success)]" />
+                                ) : (
+                                  <Circle className="h-5 w-5 shrink-0 text-[var(--muted)]" />
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <span
+                                    className={`block text-sm font-medium ${
+                                      checked
+                                        ? 'text-[var(--ink)] line-through opacity-75'
+                                        : 'text-[var(--ink)]'
+                                    }`}
+                                  >
+                                    {task.title}
+                                  </span>
+                                  {(task.subtitle || hasQuiz) && (
+                                    <p className="mt-0.5 line-clamp-1 text-xs text-[var(--muted)]">
+                                      {task.subtitle || task.title}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+
+                              <span
+                                className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+                                  checked
+                                    ? 'border-emerald-500 bg-emerald-500 text-white'
+                                    : 'border-yellow-500 bg-yellow-400 text-black'
+                                }`}
+                              >
+                                <Zap className="h-3 w-3 fill-current" />
+                                {task.xp} XP
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
                     <div
-                      key={q.id}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-xs"
+                      role="tabpanel"
+                      className="rounded-xl border border-dashed border-[var(--line)] bg-[var(--surface)]/50 px-5 py-8 text-center text-sm text-[var(--muted)]"
                     >
-                      <span className={q.resolved ? 'line-through opacity-60' : ''}>{q.body}</span>
+                      Nenhuma tarefa cadastrada para esta aula.
+                    </div>
+                  )
+                ) : studyTab === 'notes' ? (
+                  <div role="tabpanel" className="space-y-4">
+                    <h3 className="text-lg font-semibold text-[var(--ink)]">Minhas anotações</h3>
+                    <textarea
+                      rows={10}
+                      value={noteDraft}
+                      onChange={(e) => setNoteDraft(e.target.value)}
+                      placeholder="Comece a escrever suas anotações privadas aqui..."
+                      className="min-h-[260px] w-full resize-y rounded-md border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5 font-mono text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await sendStudyAction({ action: 'notes', note: noteDraft }, true);
+                          notify('Anotação salva!', 'success');
+                        }}
+                        className="rounded-md bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+                      >
+                        Salvar anotação
+                      </button>
                       <button
                         type="button"
                         onClick={() =>
-                          void sendStudyAction({ action: 'resolve', question_id: q.id }, true)
+                          void copyText('note', noteDraft, {
+                            title: 'Copiar Anotação',
+                            subtitle: data.lesson.title,
+                            kind: 'text',
+                          })
                         }
-                        className="shrink-0 rounded-lg border border-[var(--line)] px-2.5 py-1 font-semibold"
+                        className="rounded-md border border-[var(--line)] bg-[var(--surface)] px-4 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
                       >
-                        {q.resolved ? 'Reabrir' : 'Marcar resolvida'}
+                        Copiar anotação
                       </button>
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
-            </div>
-          </section>
+                  </div>
+                ) : (
+                  <div role="tabpanel" className="space-y-5">
+                    <div className="flex items-center gap-2">
+                      <MessageSquare className="h-5 w-5 text-[var(--accent)]" />
+                      <h2 className="text-xl font-semibold text-[var(--ink)]">Dúvidas</h2>
+                      <span className="rounded-full bg-[var(--surface-muted)] px-2.5 py-0.5 text-xs font-semibold text-[var(--muted)]">
+                        {data.questions.length}
+                      </span>
+                    </div>
 
-          {/* Bottom Navigation (ibe.IA compact action bar) */}
-          <nav className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-5">
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!questionDraft.trim()) return;
+                        await sendStudyAction({ action: 'question', body: questionDraft }, true);
+                        setQuestionDraft('');
+                        notify('Dúvida enviada!', 'success');
+                      }}
+                      className="flex items-start gap-3"
+                    >
+                      <div className="hidden h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--surface-muted)] text-xs font-bold text-[var(--ink)] uppercase sm:flex">
+                        {(user?.name || 'AL').slice(0, 2)}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1 rounded-t-md border border-b-0 border-[var(--line)] bg-[var(--surface-muted)]/60 px-2 py-1">
+                          <button
+                            type="button"
+                            onClick={() => applyQuestionFormatting('bold')}
+                            className="rounded px-2 py-1 text-xs font-bold text-[var(--ink)] hover:bg-[var(--surface)]"
+                            title="Negrito"
+                          >
+                            B
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyQuestionFormatting('italic')}
+                            className="rounded px-2 py-1 text-xs italic text-[var(--ink)] hover:bg-[var(--surface)]"
+                            title="Itálico"
+                          >
+                            I
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyQuestionFormatting('strike')}
+                            className="rounded px-2 py-1 text-xs line-through text-[var(--ink)] hover:bg-[var(--surface)]"
+                            title="Tachado"
+                          >
+                            S
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyQuestionFormatting('link')}
+                            className="rounded px-2 py-1 text-[var(--ink)] hover:bg-[var(--surface)]"
+                            title="Inserir Link"
+                          >
+                            <Link2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <div className="relative">
+                          <textarea
+                            ref={questionRef}
+                            rows={4}
+                            required
+                            value={questionDraft}
+                            onChange={(e) => setQuestionDraft(e.target.value)}
+                            placeholder="Escreva sua dúvida..."
+                            className="min-h-[120px] w-full rounded-b-md border border-[var(--line)] bg-[var(--surface)] p-3 pr-12 pb-12 text-sm text-[var(--ink)] outline-none focus:border-[var(--accent)]"
+                          />
+                          <button
+                            type="submit"
+                            title="Enviar dúvida"
+                            className="absolute right-3 bottom-3 inline-flex h-8 w-8 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow hover:bg-[var(--accent-hover)]"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+
+                    {data.questions.length > 0 && (
+                      <div className="space-y-2.5">
+                        {data.questions.map((q) => (
+                          <div
+                            key={q.id}
+                            className="flex items-start justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3.5 text-sm"
+                          >
+                            <div className={q.resolved ? 'line-through opacity-60' : ''}>
+                              <RichMarkdownText content={q.body} className="text-sm" />
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void sendStudyAction({ action: 'resolve', question_id: q.id }, true)
+                              }
+                              className="shrink-0 rounded-md border border-[var(--line)] px-2.5 py-1 text-xs font-semibold hover:border-[var(--accent)]"
+                            >
+                              {q.resolved ? 'Reabrir' : 'Resolvida'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+            );
+          })()}
+
+          {/* Bottom Navigation (exact ibe.IA action bar) */}
+          <nav className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] pt-6">
             <div>
               {scopedPrevId && (
                 <Link
                   to={`/aula/${scopedPrevId}${moduleSuffix}`}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--surface)] px-4 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)]"
+                  className="inline-flex h-10 items-center gap-2 rounded-md border border-[var(--line)] bg-[var(--surface)] px-4 text-xs font-bold tracking-wider text-[var(--ink)] uppercase transition hover:border-[var(--accent)]"
                 >
                   <ArrowLeft className="h-4 w-4" /> Aula anterior
                 </Link>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
+            <div className="ml-auto flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 aria-pressed={data.study.done}
@@ -968,20 +1241,15 @@ export function LessonPage() {
                     ? 'Clique para desmarcar a conclusão e rever esta aula depois'
                     : 'Marcar aula como concluída (+20 XP)'
                 }
-                className={`inline-flex h-10 items-center gap-1.5 rounded-md border px-4 text-xs font-semibold transition ${
+                className={`inline-flex h-10 items-center gap-2 rounded-md border px-4 text-xs font-bold tracking-wider uppercase transition sm:text-sm ${
                   data.study.done
                     ? 'border-[var(--success)] bg-emerald-500/15 text-[var(--success)] hover:border-amber-500/50 hover:bg-amber-500/10 hover:text-amber-400'
-                    : 'border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)]'
+                    : 'border-[var(--line)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--accent)] hover:text-[var(--accent)]'
                 }`}
               >
                 <CheckCircle2 className="h-4 w-4" />
-                <span>{data.study.done ? 'Concluída · Desfazer' : 'Concluir aula'}</span>
-                {data.study.done && (
-                  <span className="ml-1 inline-flex items-center gap-1 rounded bg-black/15 px-1.5 py-0.5 text-[10px]">
-                    <RotateCcw className="h-3 w-3" />
-                    Reverter
-                  </span>
-                )}
+                <span>{data.study.done ? 'Concluída · Desfazer' : 'Concluir'}</span>
+                {data.study.done && <RotateCcw className="h-3.5 w-3.5" />}
               </button>
 
               {scopedNextId && (
@@ -992,16 +1260,17 @@ export function LessonPage() {
                       await sendStudyAction({ action: 'next' }, false);
                       navigate(`/aula/${scopedNextId}${moduleSuffix}`);
                     }}
-                    className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[var(--accent)] px-4 text-xs font-semibold text-white transition hover:bg-[var(--accent-hover)]"
+                    className="inline-flex h-10 items-center gap-2 rounded-md bg-[var(--accent)] px-4 text-xs font-bold tracking-wider text-white uppercase transition hover:bg-[var(--accent-hover)] sm:text-sm"
                   >
                     Concluir e avançar <ArrowRight className="h-4 w-4" />
                   </button>
                   <Link
                     to={`/aula/${scopedNextId}${moduleSuffix}`}
-                    title="Avançar para a próxima aula sem concluir esta"
-                    className="inline-flex h-10 items-center gap-1.5 rounded-md border border-[var(--line)] bg-[var(--surface)] px-4 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)]"
+                    title="Próxima Aula (avançar sem concluir)"
+                    aria-label="Avançar para próxima aula"
+                    className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-transparent text-[var(--ink)] transition hover:border-[var(--line)] hover:bg-[var(--surface-muted)] hover:text-[var(--accent)]"
                   >
-                    Avançar <ArrowRight className="h-4 w-4" />
+                    <ArrowRight className="h-4 w-4" />
                   </Link>
                 </>
               )}
@@ -1173,6 +1442,193 @@ export function LessonPage() {
           videoUrl={data.copilot_modal?.video_url}
           onClose={() => setCopilotModalOpen(false)}
         />
+      )}
+
+      {/* Interactive Task Quiz Dialog (exact ibe.IA modal replica) */}
+      {activeTaskQuiz && (
+        <div
+          onClick={() => setActiveTaskQuiz(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (activeTaskQuiz.selectedOption === null) {
+                notify('Selecione uma opção para responder.', 'error');
+                return;
+              }
+              await sendStudyAction({
+                action: 'task_answer',
+                task_index: activeTaskQuiz.index,
+                option_index: activeTaskQuiz.selectedOption,
+              });
+              notify(`Resposta salva! +${activeTaskQuiz.task.xp} XP`, 'success');
+              setActiveTaskQuiz(null);
+            }}
+            className="relative flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-2xl"
+          >
+            <button
+              type="button"
+              onClick={() => setActiveTaskQuiz(null)}
+              aria-label="Fechar modal"
+              className="absolute top-4 right-4 inline-flex h-9 w-9 items-center justify-center rounded-md text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--ink)] sm:top-6 sm:right-6"
+            >
+              <X className="h-4 w-4" />
+            </button>
+
+            <div className="flex flex-col items-center px-6 pt-8 pb-4 text-center sm:px-8">
+              <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-full border-2 border-purple-600 bg-purple-500 text-white shadow">
+                <HelpCircle className="h-8 w-8" />
+              </div>
+              <h3 className="text-xl font-semibold text-[var(--ink)] sm:text-2xl">
+                {activeTaskQuiz.task.title}
+              </h3>
+            </div>
+
+            <div className="flex-1 space-y-3 overflow-y-auto px-6 py-4 sm:px-8">
+              <p className="text-center text-sm font-medium text-[var(--ink)]">
+                Selecione uma opção
+              </p>
+              <div className="grid grid-cols-1 gap-3">
+                {activeTaskQuiz.task.options.map((opt, oIdx) => {
+                  const isSelected = activeTaskQuiz.selectedOption === oIdx;
+                  return (
+                    <button
+                      key={oIdx}
+                      type="button"
+                      onClick={() =>
+                        setActiveTaskQuiz((prev) =>
+                          prev ? { ...prev, selectedOption: oIdx } : prev,
+                        )
+                      }
+                      className={`flex min-h-[60px] w-full items-center gap-3 rounded-lg border-2 px-5 py-3.5 text-left text-sm font-medium transition sm:text-base ${
+                        isSelected
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink)]'
+                          : 'border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] hover:border-[var(--accent)]/60 hover:bg-[var(--surface-muted)]/60'
+                      }`}
+                    >
+                      {isSelected ? (
+                        <CheckCircle2 className="h-5 w-5 shrink-0 text-[var(--accent)]" />
+                      ) : (
+                        <Circle className="h-5 w-5 shrink-0 text-[var(--muted)]" />
+                      )}
+                      <span>{opt}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-col-reverse gap-2 border-t border-[var(--line)] px-6 py-4 sm:flex-row sm:justify-end sm:gap-3 sm:px-8 sm:py-5">
+              <button
+                type="button"
+                onClick={() => setActiveTaskQuiz(null)}
+                className="h-10 rounded-md px-4 py-2 text-sm font-medium text-[var(--muted)] hover:bg-red-500/10 hover:text-[var(--danger)]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="inline-flex h-10 items-center justify-center rounded-md bg-[var(--accent)] px-5 py-2 text-sm font-semibold text-white hover:bg-[var(--accent-hover)]"
+              >
+                Salvar Resposta +{activeTaskQuiz.task.xp} XP
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Pop-up Copiar Texto */}
+      {copyPopup && (
+        <div
+          onClick={() => setCopyPopup(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--line)] px-6 py-4">
+              <div>
+                <h3 className="text-base font-bold text-[var(--ink)]">{copyPopup.title}</h3>
+                {copyPopup.subtitle && (
+                  <p className="mt-0.5 text-xs text-[var(--muted)]">{copyPopup.subtitle}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setCopyPopup(null)}
+                className="rounded-md p-1.5 text-[var(--muted)] hover:bg-[var(--surface-muted)]"
+                aria-label="Fechar"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {copyPopup.kind === 'transcript' && (
+              <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--bg)]/60 px-6 py-2.5 text-xs">
+                <span className="font-medium text-[var(--muted)]">Formato do texto:</span>
+                <div className="flex items-center gap-1.5">
+                  {(['txt', 'srt', 'vtt'] as TranscriptCopyFormat[]).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => {
+                        setCopyFormat(fmt);
+                        setCopyPopup((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                text: formatTranscriptForCopy(data.lesson.transcript, fmt),
+                              }
+                            : prev,
+                        );
+                      }}
+                      className={`rounded-md px-2.5 py-1 text-[11px] font-bold uppercase ${
+                        copyFormat === fmt
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'border border-[var(--line)] bg-[var(--surface)] text-[var(--ink)]'
+                      }`}
+                    >
+                      {fmt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto p-6">
+              <pre className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-4 font-mono text-xs leading-relaxed whitespace-pre-wrap text-[var(--ink)] select-all">
+                {copyPopup.text}
+              </pre>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-[var(--line)] px-6 py-4">
+              <button
+                type="button"
+                onClick={() => setCopyPopup(null)}
+                className="h-9 rounded-md border border-[var(--line)] px-4 text-xs font-semibold text-[var(--ink)] hover:bg-[var(--surface-muted)]"
+              >
+                Fechar
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await copyText('popup-copy', copyPopup.text);
+                  setCopyPopup(null);
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-md bg-[var(--accent)] px-4 text-xs font-semibold text-white hover:bg-[var(--accent-hover)]"
+              >
+                <Copy className="h-3.5 w-3.5" /> Copiar tudo
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
