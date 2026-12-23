@@ -549,22 +549,72 @@ def _collect_shadow_matches(video_stem: str, shadow_dir: Path | None) -> list[Pa
     return hits
 
 
+def _get_hidden_subtitle_keys(lesson_row) -> set[str]:
+    """Return normalized path keys for external subtitles hidden in the DB (never deleted from disk)."""
+    if not lesson_row:
+        return set()
+    try:
+        keys = lesson_row.keys() if hasattr(lesson_row, "keys") else ()
+        raw = lesson_row["hidden_subtitles_json"] if "hidden_subtitles_json" in keys else "[]"
+    except (KeyError, IndexError, TypeError):
+        raw = "[]"
+    if not raw:
+        return set()
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    return {str(x).strip().lower() for x in parsed if str(x).strip()}
+
+
+def _save_hidden_subtitle_keys(connection, lesson_id: int, hidden_keys: set[str]) -> None:
+    payload = json.dumps(sorted(hidden_keys), ensure_ascii=False)
+    try:
+        connection.execute(
+            "UPDATE lessons SET hidden_subtitles_json=? WHERE id=?",
+            (payload, int(lesson_id)),
+        )
+    except Exception:
+        # Handle older SQLite schemas gracefully if column hasn't migrated yet
+        cols = {r[1] for r in connection.execute("PRAGMA table_info(lessons)").fetchall()}
+        if "hidden_subtitles_json" not in cols:
+            connection.execute("ALTER TABLE lessons ADD COLUMN hidden_subtitles_json TEXT NOT NULL DEFAULT '[]'")
+            connection.execute(
+                "UPDATE lessons SET hidden_subtitles_json=? WHERE id=?",
+                (payload, int(lesson_id)),
+            )
+        else:
+            raise
+
+
+def count_hidden_external_subtitles(lesson_row) -> int:
+    return len(_get_hidden_subtitle_keys(lesson_row))
+
+
 def detect_lesson_subtitle_tracks(
     lesson_row,
     course_dir: Path | None = None,
     shadow_dir: Path | None = None,
+    *,
+    include_hidden: bool = False,
 ) -> list[dict]:
     """Discover all subtitle files (.srt/.vtt/.txt/.idx) for a lesson.
 
     Searches both the original video/course directory (read-only when external)
     and the internal Acervo shadow directory (``shadow_dir``) so generated,
     translated, or uploaded tracks never modify external folders.
+
+    External tracks hidden in ``lessons.hidden_subtitles_json`` are excluded by default
+    so users can remove them from the app/player without touching external torrent files.
     """
     vpath_str = (lesson_row["video"] or "").strip() if lesson_row else ""
     if not vpath_str:
         return []
     vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
     vp_exists = os.path.isfile(win_long_path(vp))
+    hidden_keys = set() if include_hidden else _get_hidden_subtitle_keys(lesson_row)
 
     candidates: list[tuple[Path, bool]] = []  # (path, is_external)
     seen_keys: set[str] = set()
@@ -586,6 +636,8 @@ def detect_lesson_subtitle_tracks(
             if k not in seen_keys:
                 seen_keys.add(k)
                 is_ext = bool(shadow_dir and not _is_path_inside(fabs, shadow_dir))
+                if is_ext and hidden_keys and (k in hidden_keys or fabs.name.casefold() in hidden_keys):
+                    continue
                 candidates.append((fabs, is_ext))
 
     tracks: list[dict] = []
@@ -824,7 +876,12 @@ def delete_lesson_subtitle_track(
     media_dir: Path | None = None,
     shadow_dir: Path | None = None,
 ) -> dict:
-    """Safely delete a lesson's Acervo subtitle file (NEVER deletes files inside external folders!)."""
+    """Safely delete an Acervo subtitle file, or hide an external track in the DB only.
+
+    External files (outside Acervo, e.g. torrent folders) are **never** deleted or modified on disk.
+    They are recorded in ``lessons.hidden_subtitles_json`` and can be recovered anytime via
+    ``restore_external_subtitles()``.
+    """
     from fs_sync import infer_course_source_folder, write_course_manifest
 
     lrow = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
@@ -834,6 +891,7 @@ def delete_lesson_subtitle_track(
     tracks = detect_lesson_subtitle_tracks(lrow, course_dir=course_dir, shadow_dir=shadow_dir)
 
     deleted_files: list[str] = []
+    hidden_external: list[str] = []
     if track_path or track_name:
         req_key = norm_path_key(track_path) if track_path else ""
         matched = None
@@ -847,15 +905,17 @@ def delete_lesson_subtitle_track(
         if not matched:
             raise ValueError("Arquivo de legenda não encontrado para esta aula.")
         if matched.get("external"):
-            raise ValueError(
-                f"A legenda '{matched['name']}' está na pasta externa original e é protegida contra exclusão. "
-                "Apenas legendas geradas/enviadas dentro do Acervo podem ser excluídas."
-            )
-        fpath = Path(matched["path"])
-        if os.path.isfile(win_long_path(fpath)):
-            os.unlink(win_long_path(fpath))
-        deleted_files.append(matched["name"])
-        _resync_lesson_transcript(connection, lrow, course_dir, shadow_dir)
+            hidden_keys = _get_hidden_subtitle_keys(lrow)
+            hidden_keys.add(norm_path_key(matched["path"]))
+            _save_hidden_subtitle_keys(connection, lesson_id, hidden_keys)
+            hidden_external.append(matched["name"])
+        else:
+            fpath = Path(matched["path"])
+            if os.path.isfile(win_long_path(fpath)):
+                os.unlink(win_long_path(fpath))
+            deleted_files.append(matched["name"])
+        l_mid = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+        _resync_lesson_transcript(connection, l_mid, course_dir, shadow_dir)
     elif clear_db:
         connection.execute("UPDATE lessons SET transcript='' WHERE id=?", (lesson_id,))
     else:
@@ -868,6 +928,9 @@ def delete_lesson_subtitle_track(
     updated_tracks = detect_lesson_subtitle_tracks(l_fresh, course_dir=course_dir, shadow_dir=shadow_dir)
     return {
         "deleted": deleted_files,
+        "hidden_external": hidden_external,
+        "hidden_in_db": bool(hidden_external),
+        "hidden_external_count": count_hidden_external_subtitles(l_fresh),
         "cleared_db": bool(clear_db or not updated_tracks),
         "tracks": updated_tracks,
         "has_timed_transcript": bool(
@@ -888,7 +951,7 @@ def delete_subtitles_bulk(
     media_dir: Path | None = None,
     shadow_dirs: dict[int, Path | None] | None = None,
 ) -> dict:
-    """Safely delete Acervo subtitle files in bulk (external source files remain untouched)."""
+    """Safely delete Acervo subtitle files in bulk, hiding external torrent tracks in DB only."""
     from fs_sync import infer_course_source_folder, write_course_manifest
 
     if lesson_ids:
@@ -920,7 +983,7 @@ def delete_subtitles_bulk(
     course_dirs: dict[int, Path | None] = {}
     affected_courses: set[int] = set()
     deleted_files: list[str] = []
-    protected_external: list[str] = []
+    hidden_external: list[str] = []
     affected_lessons = 0
 
     for lrow in rows:
@@ -930,7 +993,9 @@ def delete_subtitles_bulk(
         cdir = course_dirs[cid]
         sdir = (shadow_dirs or {}).get(cid)
         tracks = detect_lesson_subtitle_tracks(lrow, course_dir=cdir, shadow_dir=sdir)
-        lesson_deleted = False
+        lesson_changed = False
+        hidden_keys = _get_hidden_subtitle_keys(lrow)
+        hidden_dirty = False
 
         for tr in tracks:
             tr_lang = _normalize_lang_code(tr.get("lang") or "")
@@ -939,13 +1004,19 @@ def delete_subtitles_bulk(
             if not (delete_all or (tr_lang in target_langs)):
                 continue
             if tr.get("external"):
-                protected_external.append(tr["name"])
+                hidden_keys.add(norm_path_key(tr["path"]))
+                hidden_external.append(tr["name"])
+                hidden_dirty = True
+                lesson_changed = True
                 continue
             fpath = Path(tr["path"])
             if os.path.isfile(win_long_path(fpath)):
                 os.unlink(win_long_path(fpath))
                 deleted_files.append(tr["name"])
-                lesson_deleted = True
+                lesson_changed = True
+
+        if hidden_dirty:
+            _save_hidden_subtitle_keys(connection, int(lrow["id"]), hidden_keys)
 
         has_db_transcript = bool((lrow["transcript"] or "").strip())
         should_clear_db_only = False
@@ -957,8 +1028,9 @@ def delete_subtitles_bulk(
                 if db_lang in target_langs:
                     should_clear_db_only = True
 
-        if lesson_deleted or should_clear_db_only:
-            _resync_lesson_transcript(connection, lrow, cdir, sdir)
+        if lesson_changed or should_clear_db_only:
+            l_mid = connection.execute("SELECT * FROM lessons WHERE id=?", (lrow["id"],)).fetchone()
+            _resync_lesson_transcript(connection, l_mid, cdir, sdir)
             affected_lessons += 1
             affected_courses.add(cid)
 
@@ -969,10 +1041,74 @@ def delete_subtitles_bulk(
     return {
         "deleted_count": len(deleted_files),
         "deleted_files": deleted_files[:50],
-        "protected_external_count": len(protected_external),
-        "protected_external": protected_external[:20],
+        "hidden_external_count": len(hidden_external),
+        "hidden_external": hidden_external[:50],
+        "protected_external_count": len(hidden_external),
+        "protected_external": hidden_external[:20],
         "affected_lessons": affected_lessons,
         "languages_filtered": sorted(target_langs) if target_langs else ["all"],
+    }
+
+
+def restore_external_subtitles(
+    connection,
+    *,
+    lesson_id: int | None = None,
+    lesson_ids: list[int] | None = None,
+    course_id: int | None = None,
+    media_dir: Path | None = None,
+    shadow_dirs: dict[int, Path | None] | None = None,
+) -> dict:
+    """Restore (unhide) external subtitle tracks in the DB so they are auto-detected again."""
+    from fs_sync import infer_course_source_folder, write_course_manifest
+
+    if lesson_ids:
+        placeholders = ",".join("?" for _ in lesson_ids)
+        rows = connection.execute(
+            f"SELECT * FROM lessons WHERE id IN ({placeholders})",
+            tuple(int(i) for i in lesson_ids),
+        ).fetchall()
+    elif lesson_id is not None:
+        rows = connection.execute("SELECT * FROM lessons WHERE id=?", (int(lesson_id),)).fetchall()
+    elif course_id is not None:
+        rows = connection.execute("SELECT * FROM lessons WHERE course=?", (int(course_id),)).fetchall()
+    else:
+        raise ValueError("Informe aula(s) ou curso para recuperar legendas externas.")
+
+    course_dirs: dict[int, Path | None] = {}
+    affected_courses: set[int] = set()
+    restored_count = 0
+    affected_lessons = 0
+    last_tracks: list[dict] = []
+
+    for lrow in rows:
+        cid = int(lrow["course"])
+        if cid not in course_dirs:
+            course_dirs[cid] = infer_course_source_folder(connection, cid, media_dir) if media_dir else None
+        cdir = course_dirs[cid]
+        sdir = (shadow_dirs or {}).get(cid)
+        hidden_keys = _get_hidden_subtitle_keys(lrow)
+        if not hidden_keys:
+            if lesson_id is not None and len(rows) == 1:
+                last_tracks = detect_lesson_subtitle_tracks(lrow, course_dir=cdir, shadow_dir=sdir)
+            continue
+        _save_hidden_subtitle_keys(connection, int(lrow["id"]), set())
+        restored_count += len(hidden_keys)
+        affected_lessons += 1
+        affected_courses.add(cid)
+        l_fresh = connection.execute("SELECT * FROM lessons WHERE id=?", (lrow["id"],)).fetchone()
+        _resync_lesson_transcript(connection, l_fresh, cdir, sdir)
+        if lesson_id is not None and len(rows) == 1:
+            last_tracks = detect_lesson_subtitle_tracks(l_fresh, course_dir=cdir, shadow_dir=sdir)
+
+    if media_dir:
+        for cid in affected_courses:
+            write_course_manifest(connection, cid, media_dir=media_dir)
+
+    return {
+        "restored_count": restored_count,
+        "affected_lessons": affected_lessons,
+        "tracks": last_tracks if (lesson_id is not None and len(rows) == 1) else [],
     }
 
 

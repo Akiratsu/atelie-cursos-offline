@@ -105,6 +105,7 @@ def migrate_catalog(db):
             "tasks_json": "TEXT NOT NULL DEFAULT '[]'",
             "topic": "TEXT NOT NULL DEFAULT ''",
             "aula_uid": "TEXT NOT NULL DEFAULT ''",
+            "hidden_subtitles_json": "TEXT NOT NULL DEFAULT '[]'",
         },
         "study": {
             "task_answers": "TEXT NOT NULL DEFAULT '{}'",

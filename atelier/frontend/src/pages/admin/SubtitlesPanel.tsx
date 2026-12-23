@@ -487,16 +487,21 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
       const res = await apiFetch<{
         ok: boolean;
         deleted_count: number;
+        hidden_external_count?: number;
         affected_lessons: number;
       }>('/api/admin/subtitles/delete-bulk', {
         method: 'POST',
         body: JSON.stringify(body),
       });
-      if (res.deleted_count === 0 && res.affected_lessons === 0) {
+      const hiddenCount = res.hidden_external_count || 0;
+      if (res.deleted_count === 0 && hiddenCount === 0 && res.affected_lessons === 0) {
         notify('Nenhuma legenda correspondente encontrada para excluir.', 'info');
       } else {
+        const parts: string[] = [];
+        if (res.deleted_count > 0) parts.push(`${res.deleted_count} arquivo(s) removido(s) do Acervo`);
+        if (hiddenCount > 0) parts.push(`${hiddenCount} legenda(s) externa(s) ocultada(s) no banco (pasta original intacta)`);
         notify(
-          `${res.deleted_count} arquivo(s) de legenda removido(s) em ${res.affected_lessons} aula(s).`,
+          `${parts.length > 0 ? parts.join(' e ') : 'Legendas atualizadas'} em ${res.affected_lessons} aula(s).`,
           'success',
         );
       }
@@ -760,17 +765,52 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     }
   };
 
-  const handleDeleteTrack = async (lessonId: number, trackPath: string, trackName: string) => {
+  const handleDeleteTrack = async (lessonId: number, trackPath: string, trackName: string, isExternal?: boolean) => {
     try {
-      await apiFetch(`/api/admin/subtitles/lesson/${lessonId}/track`, {
+      const res = await apiFetch<{
+        ok: boolean;
+        hidden_in_db?: boolean;
+      }>(`/api/admin/subtitles/lesson/${lessonId}/track`, {
         method: 'DELETE',
         body: JSON.stringify({ track_path: trackPath, track_name: trackName }),
       });
-      notify(`Legenda "${trackName}" excluída.`, 'success');
+      if (res.hidden_in_db || isExternal) {
+        notify(
+          `Legenda externa "${trackName}" ocultada no banco (arquivo original fora do Acervo NÃO foi modificado).`,
+          'success',
+        );
+      } else {
+        notify(`Legenda "${trackName}" excluída do Acervo.`, 'success');
+      }
       if (selectedCourseId) await loadCourseTree(selectedCourseId);
       onCatalogChanged();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Erro ao excluir legenda.', 'error');
+    }
+  };
+
+  const handleRestoreExternalSubtitles = async (payload: { lesson_id?: number; lesson_ids?: number[]; course_id?: number }, label: string) => {
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        restored_count: number;
+        affected_lessons: number;
+      }>('/api/admin/subtitles/restore-external', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (res.restored_count > 0) {
+        notify(
+          `${res.restored_count} legenda(s) externa(s) recuperada(s) em ${res.affected_lessons} aula(s) (${label}).`,
+          'success',
+        );
+      } else {
+        notify('Nenhuma legenda externa oculta para recuperar.', 'info');
+      }
+      if (selectedCourseId) await loadCourseTree(selectedCourseId);
+      onCatalogChanged();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Erro ao recuperar legendas externas.', 'error');
     }
   };
 
@@ -818,7 +858,8 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     const none = courseLessons.filter((l) => l.status_badge === 'none').length;
     const original = courseLessons.filter((l) => l.status_badge === 'original').length;
     const translated = courseLessons.filter((l) => l.status_badge === 'translated').length;
-    return { total, none, original, translated };
+    const hiddenExternal = courseLessons.reduce((acc, l) => acc + (l.hidden_external_count || 0), 0);
+    return { total, none, original, translated, hiddenExternal };
   }, [courseLessons]);
 
   const presentCourseLangs = useMemo(() => {
@@ -2026,7 +2067,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
         )}
 
         {/* Bulk / Selective Subtitle Deletion Bar */}
-        {selectedCourseId > 0 && (presentCourseLangs.length > 0 || courseStats.original > 0 || courseStats.translated > 0) && (
+        {selectedCourseId > 0 && (presentCourseLangs.length > 0 || courseStats.original > 0 || courseStats.translated > 0 || courseStats.hiddenExternal > 0) && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/25 bg-red-500/5 px-3.5 py-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <Trash2 className="h-3.5 w-3.5 text-[var(--danger)]" />
@@ -2044,6 +2085,22 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                   </option>
                 ))}
               </select>
+              {courseStats.hiddenExternal > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleRestoreExternalSubtitles(
+                      { course_id: selectedCourseId },
+                      'curso inteiro',
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-500 hover:bg-emerald-500/20"
+                  title="Reexibe e auto-detecta todas as legendas .srt/.vtt/.idx originais ocultadas fora do Acervo (arquivos nunca foram alterados)"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Auto-detectar / Recuperar externas ({courseStats.hiddenExternal})
+                </button>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {selectedIdsArray.length > 0 && (
@@ -2095,7 +2152,10 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-500/50 bg-red-500/12 px-4 py-3 text-xs">
             <span className="inline-flex items-center gap-2 font-semibold text-[var(--ink)]">
               <AlertCircle className="h-4 w-4 shrink-0 text-[var(--danger)]" />
-              Confirmar exclusão permanente de {pendingDeleteConfirm.label}?
+              Confirmar exclusão de {pendingDeleteConfirm.label}?{' '}
+              <span className="font-normal text-[var(--muted)]">
+                (Arquivos no Acervo são removidos; legendas externas/torrent são apenas ocultadas no banco e podem ser recuperadas.)
+              </span>
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -2368,17 +2428,21 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                                         {tr.external ? ' · EXT' : ''}
                                       </button>
                                     )}
-                                    {!tr.external && (
-                                      <button
-                                        type="button"
-                                        title={`Excluir legenda ${tr.name}`}
-                                        aria-label={`Excluir legenda ${tr.name}`}
-                                        onClick={() => void handleDeleteTrack(lesson.id, tr.path, tr.name)}
-                                        className="rounded p-0.5 text-[var(--muted)] hover:bg-red-500/20 hover:text-[var(--danger)]"
-                                      >
-                                        <Trash2 className="h-2.5 w-2.5" />
-                                      </button>
-                                    )}
+                                    <button
+                                      type="button"
+                                      title={
+                                        tr.external
+                                          ? `Ocultar "${tr.name}" no Ateliê (somente no banco — arquivo original fora do Acervo/torrent NÃO será alterado)`
+                                          : `Excluir arquivo "${tr.name}" do Acervo`
+                                      }
+                                      aria-label={
+                                        tr.external ? `Ocultar legenda externa ${tr.name}` : `Excluir legenda ${tr.name}`
+                                      }
+                                      onClick={() => void handleDeleteTrack(lesson.id, tr.path, tr.name, tr.external)}
+                                      className="rounded p-0.5 text-[var(--muted)] hover:bg-red-500/20 hover:text-[var(--danger)]"
+                                    >
+                                      <Trash2 className="h-2.5 w-2.5" />
+                                    </button>
                                   </span>
                                 );
                               })}
@@ -2395,6 +2459,22 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                                     <Trash2 className="h-2.5 w-2.5" />
                                   </button>
                                 </span>
+                              )}
+                              {(lesson.hidden_external_count || 0) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleRestoreExternalSubtitles(
+                                      { lesson_id: lesson.id },
+                                      lesson.title,
+                                    )
+                                  }
+                                  title="Auto-detectar e recuperar legendas externas ocultadas desta aula (arquivos originais intactos)"
+                                  className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-500 hover:bg-emerald-500/20"
+                                >
+                                  <RefreshCw className="h-2.5 w-2.5" />
+                                  Recuperar externas ({lesson.hidden_external_count})
+                                </button>
                               )}
                             </div>
                           </div>

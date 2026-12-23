@@ -2441,13 +2441,38 @@ class SubtitleStudioFlow(unittest.TestCase):
             self.assertEqual(rt_res.status_code, 200)
             self.assertTrue(rt_res.get_json()["copied_to_acervo"])
 
-            # Delete external -> protected (400)
+            # Delete external -> hides in DB only (200), NEVER deletes/modifies file in external torrent folder!
             del_res = client.delete(
                 f"/api/admin/subtitles/lesson/{lid}/track",
                 json={"track_path": ext_srt_track["path"]},
                 headers=headers,
             )
-            self.assertEqual(del_res.status_code, 400)
+            self.assertEqual(del_res.status_code, 200)
+            del_body = del_res.get_json()
+            self.assertTrue(del_body["hidden_in_db"])
+            self.assertEqual(del_body["deleted"], [])
+            self.assertEqual(del_body["hidden_external"], [ext_srt_track["name"]])
+            self.assertTrue(Path(ext_srt_track["path"]).is_file())
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in sorted(ext_course.iterdir())},
+                snap_before,
+            )
+            # Hidden track must NOT appear in Admin tree
+            tree_hidden = client.get(f"/api/admin/subtitles/course/{cid}", headers=headers).get_json()
+            self.assertEqual(tree_hidden["course"]["hidden_external_count"], 1)
+            self.assertFalse(any(t["path"] == ext_srt_track["path"] for t in tree_hidden["lessons"][0]["tracks"]))
+
+            # Restore external -> auto-detects hidden external track right back!
+            rest_res = client.post(
+                "/api/admin/subtitles/restore-external",
+                json={"lesson_id": lid},
+                headers=headers,
+            )
+            self.assertEqual(rest_res.status_code, 200)
+            self.assertEqual(rest_res.get_json()["restored_count"], 1)
+            tree_restored = client.get(f"/api/admin/subtitles/course/{cid}", headers=headers).get_json()
+            self.assertEqual(tree_restored["course"]["hidden_external_count"], 0)
+            self.assertTrue(any(t["path"] == ext_srt_track["path"] for t in tree_restored["lessons"][0]["tracks"]))
 
             # Translate bitmap .idx directly -> auto-triggers VobSub OCR decoder (fails gracefully on stub .sub)
             idx_tr = client.post(

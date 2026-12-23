@@ -115,12 +115,14 @@ from subtitle_translator import (
     OPENAI_MODELS,
     SUPPORTED_LANGUAGES,
     build_student_subtitle_tracks,
+    count_hidden_external_subtitles,
     delete_lesson_subtitle_track,
     delete_subtitles_bulk,
     detect_lesson_subtitle_tracks,
     install_argos_package,
     list_argos_available_packages,
     list_argos_installed_packages,
+    restore_external_subtitles,
     retag_lesson_subtitle_track,
     retag_subtitles_bulk,
     save_lesson_subtitle_track_file,
@@ -4712,6 +4714,7 @@ def api_subtitle_course_tree(course_id):
 
     lessons_out = []
     any_external = course_is_ext
+    total_hidden_external = 0
     for l in lessons:
         vpath = (l["video"] or "").strip()
         video_exists = bool(vpath and fs_is_file(vpath))
@@ -4719,6 +4722,8 @@ def api_subtitle_course_tree(course_id):
         if l_shadow is not None:
             any_external = True
         tracks = detect_lesson_subtitle_tracks(l, course_dir=course_dir, shadow_dir=l_shadow)
+        hidden_cnt = count_hidden_external_subtitles(l)
+        total_hidden_external += hidden_cnt
         timed_tracks = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
         idx_tracks = [t for t in tracks if t["ext"] == ".idx"]
         playable_idx = [t for t in idx_tracks if t.get("has_paired_sub")]
@@ -4742,6 +4747,7 @@ def api_subtitle_course_tree(course_id):
                 "has_timed_transcript": has_timed_db or bool(timed_tracks) or bool(playable_idx),
                 "has_idx_subtitle": bool(idx_tracks),
                 "is_external": bool(l_shadow is not None),
+                "hidden_external_count": hidden_cnt,
                 "tracks": tracks,
                 "languages": langs,
                 "status_badge": badge,
@@ -4754,6 +4760,7 @@ def api_subtitle_course_tree(course_id):
             "title": course_row["title"],
             "is_external": any_external,
             "shadow_dir": str(course_shadow_dir) if course_shadow_dir else "",
+            "hidden_external_count": total_hidden_external,
         },
         modules=[{"id": m["id"], "title": m["title"], "position": m["position"]} for m in modules],
         lessons=lessons_out,
@@ -4872,6 +4879,55 @@ def api_subtitle_delete_bulk():
                 lang_filter=lang_filter,
                 langs=langs,
                 clear_db=clear_db,
+                media_dir=MEDIA,
+                shadow_dirs=shadow_dirs,
+            )
+        return jsonify(ok=True, **res)
+    except (OSError, ValueError) as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@api_bp.post("/admin/subtitles/restore-external")
+@api_root_only
+def api_subtitle_restore_external():
+    data = _payload()
+    lesson_id = _int_or_none(data.get("lesson_id"))
+    course_id = _int_or_none(data.get("course_id"))
+    raw_lesson_ids = data.get("lesson_ids")
+    lesson_ids = [
+        int(x) for x in raw_lesson_ids
+        if isinstance(raw_lesson_ids, list) and str(x).strip().isdigit()
+    ] if isinstance(raw_lesson_ids, list) else []
+
+    if not lesson_id and not lesson_ids and not course_id:
+        return jsonify(error="Informe aula(s) ou curso para recuperar legendas externas."), 400
+    if lesson_id:
+        get("lessons", lesson_id)
+    elif course_id and not lesson_ids:
+        get("courses", course_id)
+
+    try:
+        with db() as connection:
+            shadow_dirs = {}
+            target_rows = (
+                connection.execute(
+                    f"SELECT * FROM lessons WHERE id IN ({','.join('?' for _ in lesson_ids)})",
+                    tuple(lesson_ids),
+                ).fetchall()
+                if lesson_ids
+                else connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchall()
+                if lesson_id
+                else connection.execute("SELECT * FROM lessons WHERE course=?", (course_id,)).fetchall()
+            )
+            for tr in target_rows:
+                cid = int(tr["course"])
+                if cid not in shadow_dirs:
+                    shadow_dirs[cid] = _lesson_shadow_dir(connection, tr, create=False)
+            res = restore_external_subtitles(
+                connection,
+                lesson_id=lesson_id if not lesson_ids else None,
+                lesson_ids=lesson_ids or None,
+                course_id=course_id if not (lesson_ids or lesson_id) else None,
                 media_dir=MEDIA,
                 shadow_dirs=shadow_dirs,
             )

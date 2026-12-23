@@ -435,6 +435,7 @@ export interface SubtitleLessonStatus {
   has_timed_transcript: boolean;
   has_idx_subtitle?: boolean;
   is_external?: boolean;
+  hidden_external_count?: number;
   tracks: SubtitleTrackFile[];
   languages: string[];
   status_badge: 'none' | 'original' | 'translated';
