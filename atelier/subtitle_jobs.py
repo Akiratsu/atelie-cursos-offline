@@ -182,7 +182,12 @@ def _process_single_job(
     def _update_progress(pct: float) -> None:
         try:
             rounded = round(float(pct), 1)
-            status_label = f"Processando ({int(round(rounded))}%)"
+            if job_row["kind"] == "translate":
+                s_lbl = (job_row["source_lang"] or "auto").upper()
+                t_lbl = (job_row["target_lang"] or "pt").upper()
+                status_label = f"Traduzindo {s_lbl} → {t_lbl} ({int(round(rounded))}%)"
+            else:
+                status_label = f"Gerando legenda ({int(round(rounded))}%)"
             with conn:
                 conn.execute(
                     "UPDATE subtitle_jobs SET progress=?, detail=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -232,11 +237,12 @@ def _process_single_job(
                 "UPDATE lessons SET transcript=? WHERE id=?",
                 (result["content"], lesson_row["id"]),
             )
+        resolved_src = str(result.get("source_lang") or job_row["source_lang"] or "").strip().lower()
         conn.execute(
             """UPDATE subtitle_jobs
-               SET status='done', progress=100, output_file=?, detail=?, updated_at=CURRENT_TIMESTAMP
+               SET status='done', progress=100, source_lang=?, output_file=?, detail=?, updated_at=CURRENT_TIMESTAMP
                WHERE id=?""",
-            (result.get("srt_path", ""), result.get("detail", "Concluído"), job_id),
+            (resolved_src, result.get("srt_path", ""), result.get("detail", "Concluído"), job_id),
         )
         write_course_manifest(conn, job_row["course_id"], media_dir=media_dir)
 

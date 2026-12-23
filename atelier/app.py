@@ -187,7 +187,7 @@ def lesson_subtitles_vtt(identifier):
     shadow_dir = get_external_course_shadow_dir(conn, row["course"], DATA, MEDIA, create=False) if is_ext else None
     disk_tracks = [
         t for t in detect_lesson_subtitle_tracks(row, course_dir=course_dir, shadow_dir=shadow_dir)
-        if t["ext"] in {".vtt", ".srt"}
+        if t["ext"] in {".vtt", ".srt"} or (t["ext"] == ".idx" and t.get("has_paired_sub"))
     ]
     matched = None
     if req_track:
@@ -201,19 +201,37 @@ def lesson_subtitles_vtt(identifier):
             None,
         )
 
+    def _read_track_content(tr_item: dict) -> str:
+        t_path = tr_item["path"]
+        if tr_item["ext"] == ".idx":
+            from vobsub import extract_vobsub_to_srt
+
+            out_dir = (
+                get_external_course_shadow_dir(conn, row["course"], DATA, MEDIA, create=True)
+                if is_ext
+                else None
+            )
+            srt_txt, _cache_p, _lg = extract_vobsub_to_srt(
+                t_path,
+                output_dir=out_dir,
+                lang_hint=tr_item.get("lang") or "",
+                use_cache=True,
+            )
+            return srt_txt
+        with open(win_long_path(t_path), "rb") as stream:
+            return read_transcript(stream)
+
     if matched and os.path.isfile(win_long_path(matched["path"])):
         try:
-            with open(win_long_path(matched["path"]), "rb") as stream:
-                raw_sub = read_transcript(stream)
-        except (OSError, ValueError):
+            raw_sub = _read_track_content(matched)
+        except (OSError, ValueError, RuntimeError):
             raw_sub = ""
     elif not req_track and not req_lang:
         raw_sub = row["transcript"] or ""
         if not re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", raw_sub) and disk_tracks:
             try:
-                with open(win_long_path(disk_tracks[0]["path"]), "rb") as stream:
-                    raw_sub = read_transcript(stream)
-            except (OSError, ValueError):
+                raw_sub = _read_track_content(disk_tracks[0])
+            except (OSError, ValueError, RuntimeError):
                 pass
 
     vtt_text = _transcript_to_webvtt(raw_sub)

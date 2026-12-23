@@ -2006,6 +2006,7 @@ class SubtitleStudioFlow(unittest.TestCase):
                 return txt
 
         with (
+            patch.object(st, "_google_translate_array_endpoint", lambda texts, src, tgt, **kw: list(texts)),
             patch.object(st, "_google_translate_single_endpoint", lambda txt, src, tgt, **kw: txt),
             patch("deep_translator.GoogleTranslator", EchoGT),
         ):
@@ -2129,12 +2130,12 @@ class SubtitleStudioFlow(unittest.TestCase):
             tree1 = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
             self.assertEqual([l["status_badge"] for l in tree1["lessons"]], ["original", "original"])
 
-            # Batch translate formation to PT via google_free (mocked LonaRPG batch engine)
+            # Batch translate formation to PT via google_free (mocked translate_a/t array endpoint)
             import subtitle_translator as st_mod
             with patch.object(
                 st_mod,
-                "_lonarpg_translate_batch_deep_translator",
-                lambda batch, src, tgt, **kw: ([f"PT: {t}" for t in batch], "", False),
+                "_google_translate_array_endpoint",
+                lambda texts, src, tgt, **kw: [f"PT: {t}" for t in texts],
             ):
                 tr_res = client.post(
                     "/api/admin/subtitles/enqueue",
@@ -2160,8 +2161,8 @@ class SubtitleStudioFlow(unittest.TestCase):
             # Live smoke test endpoint (mocked)
             with patch.object(
                 st_mod,
-                "_lonarpg_translate_batch_deep_translator",
-                lambda batch, src, tgt, **kw: (["Olá mundo" for _ in batch], "", False),
+                "_google_translate_array_endpoint",
+                lambda texts, src, tgt, **kw: ["Olá mundo" for _ in texts],
             ):
                 tt_res = client.post(
                     "/api/admin/subtitles/test-translator",
@@ -2297,11 +2298,11 @@ class SubtitleStudioFlow(unittest.TestCase):
             self.assertTrue(idx_track["has_paired_sub"])
             self.assertTrue(idx_track["external"])
 
-            # Translate -> saved in Acervo/_Externos
+            # Translate -> saved in Acervo/_Externos (mocked native array endpoint translate_a/t)
             with patch.object(
                 st_mod,
-                "_lonarpg_translate_batch_deep_translator",
-                lambda b, s, t, **kw: (["Olá da pasta externa!"] * len(b), "", False),
+                "_google_translate_array_endpoint",
+                lambda texts, src, tgt, **kw: [f"Olá da pasta externa!" for _ in texts],
             ):
                 tr_res = client.post(
                     "/api/admin/subtitles/enqueue",
@@ -2343,7 +2344,7 @@ class SubtitleStudioFlow(unittest.TestCase):
             )
             self.assertEqual(del_res.status_code, 400)
 
-            # Translate bitmap .idx -> explicit VobSub error
+            # Translate bitmap .idx directly -> auto-triggers VobSub OCR decoder (fails gracefully on stub .sub)
             idx_tr = client.post(
                 "/api/admin/subtitles/enqueue",
                 json={
@@ -2360,7 +2361,31 @@ class SubtitleStudioFlow(unittest.TestCase):
             self.assertEqual(idx_tr.status_code, 201)
             job0 = client.get("/api/admin/subtitles/queue", headers=headers).get_json()["jobs"][0]
             self.assertEqual(job0["status"], "error")
-            self.assertIn("VobSub", job0["detail"])
+            self.assertIn("decodificar", job0["detail"].lower())
+
+            # Strict source_lang guard: requesting 'ja' when only EN/KO/ES/FR exist MUST NOT silently pick another language!
+            miss_tr = client.post(
+                "/api/admin/subtitles/enqueue",
+                json={
+                    "kind": "translate",
+                    "lesson_id": lid,
+                    "provider": "google_free",
+                    "source_lang": "ja",
+                    "target_lang": "pt",
+                    "skip_existing": False,
+                    "sync": True,
+                },
+                headers=headers,
+            )
+            self.assertEqual(miss_tr.status_code, 201)
+            job_miss = client.get("/api/admin/subtitles/queue", headers=headers).get_json()["jobs"][0]
+            self.assertEqual(job_miss["status"], "error")
+            self.assertIn("JA", job_miss["detail"])
+
+            # Student subtitle tracks MUST include playable .idx track alongside .srt!
+            lesson_api = client.get(f"/api/student/lessons/{lid}", headers=headers).get_json()
+            stu_tracks = lesson_api["lesson"]["subtitle_tracks"]
+            self.assertTrue(any(t["ext"] == ".idx" and "(IDX)" in t["label"] for t in stu_tracks), stu_tracks)
 
             # External folder MUST remain 100% untouched
             snap_after = {p.name: p.read_bytes() for p in sorted(ext_course.iterdir())}

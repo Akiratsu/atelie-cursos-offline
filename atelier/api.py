@@ -4699,6 +4699,7 @@ def api_subtitle_course_tree(course_id):
         tracks = detect_lesson_subtitle_tracks(l, course_dir=course_dir, shadow_dir=l_shadow)
         timed_tracks = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
         idx_tracks = [t for t in tracks if t["ext"] == ".idx"]
+        playable_idx = [t for t in idx_tracks if t.get("has_paired_sub")]
         has_timed_db = bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", l["transcript"] or ""))
         langs = sorted({t["lang"] for t in [*timed_tracks, *idx_tracks] if t["lang"]})
         if len(timed_tracks) >= 2 or any(lg == "pt" for lg in (t["lang"] for t in timed_tracks)) and len(timed_tracks) >= 1:
@@ -4716,7 +4717,7 @@ def api_subtitle_course_tree(course_id):
                 "has_video": bool(vpath),
                 "video_exists": video_exists,
                 "video_name": Path(vpath).name if vpath else "",
-                "has_timed_transcript": has_timed_db or bool(timed_tracks),
+                "has_timed_transcript": has_timed_db or bool(timed_tracks) or bool(playable_idx),
                 "has_idx_subtitle": bool(idx_tracks),
                 "is_external": bool(l_shadow is not None),
                 "tracks": tracks,
@@ -5030,6 +5031,7 @@ def api_subtitle_enqueue():
         sdir = shadow_dirs[cid]
         tracks = detect_lesson_subtitle_tracks(l, course_dir=cdir, shadow_dir=sdir)
         timed_tracks = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
+        playable_idx = [t for t in tracks if t["ext"] == ".idx" and t.get("has_paired_sub")]
         has_timed_db = bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", l["transcript"] or ""))
 
         if kind == "generate":
@@ -5050,7 +5052,7 @@ def api_subtitle_enqueue():
                 }
             )
         else:
-            if not timed_tracks and not has_timed_db and not source_file:
+            if not timed_tracks and not playable_idx and not has_timed_db and not source_file:
                 skipped += 1
                 continue
             for tgt in target_langs:

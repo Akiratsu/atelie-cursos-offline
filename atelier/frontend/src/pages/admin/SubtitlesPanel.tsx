@@ -923,7 +923,11 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
               <div className="text-xs">
                 <p className="font-bold text-[var(--ink)]">
                   {queue.active_job
-                    ? `Processando: ${queue.active_job.lesson_title} (${queue.active_job.kind === 'generate' ? 'Gerar SRT' : `Traduzir → ${queue.active_job.target_lang.toUpperCase()}`})`
+                    ? `Processando: ${queue.active_job.lesson_title} (${
+                        queue.active_job.kind === 'generate'
+                          ? 'Gerar SRT'
+                          : `Traduzir ${(queue.active_job.source_lang || 'auto').toUpperCase()} → ${queue.active_job.target_lang.toUpperCase()}`
+                      })`
                     : queue.paused
                       ? 'Fila pausada'
                       : 'Fila de Legendas & Tradução'}
@@ -1012,7 +1016,11 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                     className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--bg)] px-3 py-1.5 text-[11px]"
                   >
                     <span className="min-w-0 truncate font-medium text-[var(--ink)]">
-                      [{job.kind === 'generate' ? 'Gerar' : `Traduzir→${job.target_lang}`}] {job.lesson_title}
+                      [
+                      {job.kind === 'generate'
+                        ? 'Gerar'
+                        : `Traduzir ${(job.source_lang || 'auto').toUpperCase()} → ${job.target_lang.toUpperCase()}`}
+                      ] {job.lesson_title}
                     </span>
                     <div className="flex items-center gap-2">
                       <span

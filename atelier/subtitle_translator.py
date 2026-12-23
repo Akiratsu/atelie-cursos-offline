@@ -531,6 +531,8 @@ def _collect_shadow_matches(video_stem: str, shadow_dir: Path | None) -> list[Pa
                 ext = fp.suffix.lower()
                 if ext not in valid_exts:
                     continue
+                if fn.lower().endswith(".idx.srt"):
+                    continue  # Internal VobSub OCR cache file (shown via its .idx track)
                 fstem_cf = fp.stem.casefold()
                 if fstem_cf == stem_cf:
                     hits.append(fp)
@@ -588,6 +590,8 @@ def detect_lesson_subtitle_tracks(
 
     tracks: list[dict] = []
     for fabs, is_ext in candidates:
+        if fabs.name.lower().endswith(".idx.srt"):
+            continue  # Hide internal VobSub OCR cache from duplicate track list
         ext = fabs.suffix.lower()
         idx_meta = parse_idx_metadata(fabs) if ext == ".idx" else None
         lang = _infer_lang_from_filename(fabs, vp.stem)
@@ -628,7 +632,7 @@ def build_student_subtitle_tracks(
     disk_tracks = [
         t
         for t in detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir, shadow_dir=shadow_dir)
-        if t["ext"] in {".vtt", ".srt"}
+        if t["ext"] in {".vtt", ".srt"} or (t["ext"] == ".idx" and t.get("has_paired_sub"))
     ]
     if not disk_tracks:
         raw_txt = (lesson_row["transcript"] or "").strip()
@@ -650,7 +654,7 @@ def build_student_subtitle_tracks(
     def _sort_key(item: dict):
         lg = (item["lang"] or "").lower()
         prio = 0 if lg == "pt" else (1 if lg == "en" else (2 if lg else 3))
-        ext_prio = 0 if item["ext"] == ".vtt" else 1
+        ext_prio = 0 if item["ext"] == ".vtt" else (1 if item["ext"] == ".srt" else 2)
         shadow_prio = 0 if not item.get("external") else 1
         return (prio, lg, shadow_prio, ext_prio, item["name"].casefold())
 
@@ -666,7 +670,13 @@ def build_student_subtitle_tracks(
     for idx, t in enumerate(ordered):
         lg = (t["lang"] or "").lower()
         base_label = LANG_DISPLAY_NAMES.get(lg, lg.upper() if lg else "Padrão")
-        label = f"{base_label} ({t['ext'].lstrip('.').upper()})" if lang_counts.get(lg, 0) > 1 else base_label
+        ext_lbl = t["ext"].lstrip(".").upper()
+        if t["ext"] == ".idx":
+            label = f"{base_label} (IDX)"
+        elif lang_counts.get(lg, 0) > 1:
+            label = f"{base_label} ({ext_lbl})"
+        else:
+            label = base_label
         track_id = t["name"]
         if track_id in seen_ids:
             track_id = f"{idx}-{t['name']}"
@@ -1509,6 +1519,54 @@ def _try_joined_deep_translator(
     return None, last_err, hit_429
 
 
+def _google_translate_array_endpoint(
+    texts: list[str],
+    src: str,
+    tgt: str,
+    *,
+    client: str = "dict-chrome-ex",
+    timeout: int = 25,
+) -> list[str]:
+    """Call Google Chrome's native array batch endpoint (translate_a/t).
+
+    Sends repeated ``q=...`` form fields and receives a clean 1:1 JSON array — zero
+    delimiter corruption and ~20-50x faster than single-cue scraping.
+    """
+    query = urlencode({"client": client, "sl": src or "auto", "tl": tgt})
+    url = f"https://translate.googleapis.com/translate_a/t?{query}"
+    body_bytes = urlencode([("q", t) for t in texts]).encode("utf-8")
+    req = Request(
+        url,
+        data=body_bytes,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+            "Accept": "application/json, text/plain, */*",
+        },
+        method="POST",
+    )
+    with urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        raise RuntimeError("Resposta inesperada de translate_a/t.")
+    # When sl=auto, Google may return [["translated", "detected_lang"], ...]
+    out: list[str] = []
+    for item in parsed:
+        if isinstance(item, str):
+            out.append(html.unescape(item))
+        elif isinstance(item, list) and item and isinstance(item[0], str):
+            out.append(html.unescape(item[0]))
+        else:
+            raise RuntimeError("Formato inesperado de item em translate_a/t.")
+    if len(out) != len(texts):
+        raise RuntimeError(f"Contagem divergente em translate_a/t ({len(out)} != {len(texts)}).")
+    return out
+
+
 def _translate_batch_google_free(
     texts: list[str],
     source_lang: str,
@@ -1516,13 +1574,14 @@ def _translate_batch_google_free(
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> list[str]:
-    """Fast Google Translate free engine (~10-15x faster via joined blocks) with safe fallbacks.
+    """Fast Google Translate free engine with safe multi-layer fallback.
 
     Order per batch (up to 35 cues / 4200 chars):
-      1. Joined block via ``deep_translator.GoogleTranslator.translate()`` (1 HTTP req)
-      2. Joined block via Google JSON POST ``gtx`` / ``dict-chrome-ex`` (1 HTTP req)
-      3. Per-cue fallback via LonaRPG ``deep_translator.GoogleTranslator.translate_batch()``
-      4. Per-cue fallback via GTX / dict-chrome-ex / locale-safe MyMemory
+      1. Google Chrome native array batch API ``translate_a/t`` (dict-chrome-ex, then gtx) — exact 1:1 array!
+      2. Joined block via Google JSON POST ``gtx`` / ``dict-chrome-ex``
+      3. Joined block via ``deep_translator.GoogleTranslator.translate()``
+      4. Per-cue fallback via LonaRPG ``deep_translator.GoogleTranslator.translate_batch()``
+      5. Per-cue fallback via GTX / dict-chrome-ex / locale-safe MyMemory
     """
     if not texts:
         return []
@@ -1554,7 +1613,7 @@ def _translate_batch_google_free(
         batch_indices: list[int] = []
         char_acc = 0
         while idx < len(texts) and len(batch_indices) < _GOOGLE_BATCH_SIZE:
-            tlen = len(shielded_all[idx]) + len(_DELIM_MARKER) + 2
+            tlen = len(shielded_all[idx]) + 8
             if batch_indices and char_acc + tlen > _GOOGLE_MAX_BATCH_CHARS:
                 break
             batch_indices.append(idx)
@@ -1567,8 +1626,34 @@ def _translate_batch_google_free(
         batch_err = ""
         fb_err = ""
 
-        # 1. Fastest path: single HTTP POST via Google GTX / dict-chrome-ex joined block (~20-35 cues/s)
-        if len(batch_texts) > 1:
+        # 1. Fastest & cleanest path: native array batch API translate_a/t (exact 1:1, no delimiters!)
+        for client in ("dict-chrome-ex", "gtx"):
+            for attempt in range(2):
+                if cancel_check and cancel_check():
+                    raise InterruptedError("Tradução cancelada pelo administrador.")
+                try:
+                    arr = _google_translate_array_endpoint(batch_texts, src or "auto", tgt, client=client)
+                    if arr and len(arr) == len(batch_texts):
+                        translated_batch = [p.strip() if p and p.strip() else batch_texts[i] for i, p in enumerate(arr)]
+                        break
+                except InterruptedError:
+                    raise
+                except HTTPError as exc:
+                    batch_err = f"translate_a/t ({client}): HTTP {exc.code}"
+                    if exc.code in {429, 500, 502, 503, 504}:
+                        pause_secs = min(5.0, pause_secs + 1.2)
+                        if attempt < 1:
+                            time.sleep(2.0 * (attempt + 1))
+                            continue
+                    break
+                except Exception as exc:
+                    batch_err = f"translate_a/t ({client}): {exc}"
+                    break
+            if translated_batch is not None:
+                break
+
+        # 2. Fast secondary path: single HTTP POST via Google GTX / dict-chrome-ex joined block
+        if translated_batch is None and len(batch_texts) > 1:
             fb_joined, fb_err = _translate_fallback_endpoints(
                 joined, src or "auto", tgt, cancel_check=cancel_check
             )
@@ -1577,7 +1662,7 @@ def _translate_batch_google_free(
                 if len(parts) == len(batch_texts):
                     translated_batch = [p if p else batch_texts[i] for i, p in enumerate(parts)]
 
-        # 2. Fast secondary path: single HTTP request via deep_translator joined block
+        # 3. Fast third path: single HTTP request via deep_translator joined block
         if translated_batch is None and len(batch_texts) > 1:
             dt_parts, dt_err, hit_429 = _try_joined_deep_translator(
                 joined, len(batch_texts), src or "auto", tgt, cancel_check=cancel_check
@@ -1586,10 +1671,10 @@ def _translate_batch_google_free(
                 pause_secs = min(5.0, pause_secs + 1.5)
             if dt_parts is not None:
                 translated_batch = [p if p else batch_texts[i] for i, p in enumerate(dt_parts)]
-            else:
+            elif dt_err:
                 batch_err = dt_err
 
-        # 3. Reliable fallback: LonaRPG translate_batch() (per-cue loop inside deep_translator)
+        # 4. Reliable fallback: LonaRPG translate_batch() (per-cue loop inside deep_translator)
         if translated_batch is None:
             dt_batch, dt_batch_err, hit_429 = _lonarpg_translate_batch_deep_translator(
                 batch_texts, src or "auto", tgt, cancel_check=cancel_check
@@ -1601,7 +1686,7 @@ def _translate_batch_google_free(
             elif dt_batch_err:
                 batch_err = dt_batch_err
 
-        # 4. Last resort: per-cue GTX / dict-chrome-ex / locale-safe MyMemory
+        # 5. Last resort: per-cue GTX / dict-chrome-ex / locale-safe MyMemory
         if translated_batch is None:
             translated_batch = []
             for s_txt in batch_texts:
@@ -2286,52 +2371,95 @@ def translate_lesson_srt(
     chosen_src_path: Path | None = None
     raw_content = ""
     all_tracks = detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir, shadow_dir=shadow_dir)
+    effective_out_dir = output_dir if output_dir is not None else shadow_dir
+    clean_src_req = _normalize_lang_code(source_lang)
+    used_idx_ocr = False
 
     if source_file and os.path.isfile(win_long_path(source_file)):
         cand = Path(os.path.abspath(strip_win_long_prefix(source_file)))
-        if cand.suffix.lower() == ".idx":
-            raise ValueError(
-                f"O arquivo '{cand.name}' é uma legenda de imagem VobSub (.idx/.sub) e não pode ser traduzido "
-                "como texto diretamente. Gere uma legenda .srt pelo AutoSubs/Whisper ou envie um arquivo .srt."
-            )
         chosen_src_path = cand
     elif vp and os.path.isfile(win_long_path(vp)):
-        clean_src_req = _normalize_lang_code(source_lang)
         timed = [t for t in all_tracks if t["ext"] in {".srt", ".vtt"}]
-        preferred = []
+        idx_tracks = [t for t in all_tracks if t["ext"] == ".idx" and t.get("has_paired_sub")]
         if clean_src_req and clean_src_req != "auto":
-            preferred = [t for t in timed if t["lang"] == clean_src_req]
-        if not preferred:
+            # STRICT source_lang match: check text tracks first, then VobSub .idx — NEVER silently grab another language!
+            exact_text = [t for t in timed if t["lang"] == clean_src_req]
+            if exact_text:
+                exact_text.sort(key=lambda t: (0 if not t.get("external") else 1, 0 if t["ext"] == ".vtt" else 1, t["name"].casefold()))
+                chosen_src_path = Path(exact_text[0]["path"])
+            else:
+                exact_idx = [t for t in idx_tracks if t["lang"] == clean_src_req]
+                if exact_idx:
+                    chosen_src_path = Path(exact_idx[0]["path"])
+                else:
+                    avail = ", ".join(
+                        sorted({f"{(t['lang'] or '?').upper()} ({t['ext']})" for t in [*timed, *idx_tracks]})
+                    ) or "nenhuma"
+                    raise ValueError(
+                        f"Não foi encontrada legenda no idioma de origem '{clean_src_req.upper()}' para esta aula "
+                        f"(disponíveis: {avail}). Selecione 'Automático' ou o idioma correto."
+                    )
+        else:
             non_target = [t for t in timed if t["lang"] != clean_target.lower()]
             non_target.sort(
                 key=lambda t: (0 if t["lang"] else 1, 0 if not t.get("external") else 1, t["name"].casefold())
             )
-            preferred = non_target or timed
-        if preferred:
-            chosen_src_path = Path(preferred[0]["path"])
+            if non_target:
+                chosen_src_path = Path(non_target[0]["path"])
+            else:
+                non_target_idx = [t for t in idx_tracks if t["lang"] != clean_target.lower()]
+                if non_target_idx:
+                    chosen_src_path = Path(non_target_idx[0]["path"])
+                elif timed:
+                    chosen_src_path = Path(timed[0]["path"])
+                elif idx_tracks:
+                    chosen_src_path = Path(idx_tracks[0]["path"])
 
     if chosen_src_path and os.path.isfile(win_long_path(chosen_src_path)):
-        with open(win_long_path(chosen_src_path), "r", encoding="utf-8-sig", errors="replace") as fh:
-            raw_content = fh.read()
-        if (not source_lang or source_lang == "auto") and vp:
-            inferred = _infer_lang_from_filename(chosen_src_path, vp.stem)
-            if inferred:
-                source_lang = inferred
+        if chosen_src_path.suffix.lower() == ".idx":
+            from vobsub import extract_vobsub_to_srt
+
+            raw_content, _cache_srt, idx_lang = extract_vobsub_to_srt(
+                chosen_src_path,
+                output_dir=effective_out_dir,
+                lang_hint="" if clean_src_req == "auto" else clean_src_req,
+                use_cache=True,
+                cancel_check=cancel_check,
+                progress_cb=(lambda p: progress_cb(min(30.0, p * 0.3))) if progress_cb else None,
+            )
+            used_idx_ocr = True
+            if idx_lang:
+                source_lang = idx_lang
+        else:
+            with open(win_long_path(chosen_src_path), "r", encoding="utf-8-sig", errors="replace") as fh:
+                raw_content = fh.read()
+            if (not source_lang or source_lang == "auto") and vp:
+                inferred = _infer_lang_from_filename(chosen_src_path, vp.stem)
+                if inferred:
+                    source_lang = inferred
     elif (lesson_row["transcript"] or "").strip():
         raw_content = lesson_row["transcript"]
 
     if not raw_content.strip():
-        if any(t["ext"] == ".idx" for t in all_tracks):
-            raise ValueError(
-                "Esta aula possui apenas legenda de imagem VobSub (.idx/.sub). "
-                "Gere uma legenda .srt via AutoSubs/Whisper ou envie um .srt para traduzir."
-            )
         raise ValueError("Esta aula não possui legenda/transcrição de origem para traduzir.")
 
-    if not source_lang or source_lang == "auto":
-        detected = detect_text_language(raw_content)
-        if detected:
-            source_lang = detected
+    detected_actual = detect_text_language(raw_content)
+    if (not source_lang or source_lang == "auto") and detected_actual:
+        source_lang = detected_actual
+    elif detected_actual and _normalize_lang_code(source_lang) != detected_actual:
+        # Guard against mislabeled filename tags (e.g. .srt actually containing Korean text)
+        source_lang = detected_actual
+
+    src_label = (source_lang or "auto").upper()
+    tgt_label = clean_target.upper()
+
+    def _scaled_progress(pct: float) -> None:
+        if not progress_cb:
+            return
+        if used_idx_ocr:
+            progress_cb(min(98.0, 30.0 + pct * 0.68))
+        else:
+            progress_cb(pct)
 
     translated_srt, cues_count = translate_srt_content(
         raw_content,
@@ -2344,11 +2472,10 @@ def translate_lesson_srt(
         deepseek_api_key=deepseek_api_key,
         deepseek_model=deepseek_model,
         cancel_check=cancel_check,
-        progress_cb=progress_cb,
+        progress_cb=_scaled_progress,
     )
 
     out_path_str = ""
-    effective_out_dir = output_dir if output_dir is not None else shadow_dir
     if effective_out_dir is not None and str(effective_out_dir).strip():
         target_dir = Path(os.path.abspath(strip_win_long_prefix(str(effective_out_dir))))
         os.makedirs(win_long_path(target_dir), exist_ok=True)
@@ -2369,13 +2496,16 @@ def translate_lesson_srt(
             fh.write(translated_srt)
         out_path_str = str(out_path)
 
-    detail = f"Traduzida ({source_lang or 'auto'} -> {clean_target}) via {provider} ({cues_count} legendas)"
+    src_note = f"{src_label} (IDX/OCR)" if used_idx_ocr else src_label
+    detail = f"Traduzida ({src_note} → {tgt_label}) via {provider} ({cues_count} legendas)"
     if effective_out_dir is not None:
         detail += " • salva no Acervo (pasta externa intacta)"
     return {
         "srt_path": out_path_str,
+        "source_lang": (source_lang or "auto").lower(),
         "target_lang": clean_target,
         "provider": provider,
+        "used_idx_ocr": used_idx_ocr,
         "content": translated_srt,
         "cues_count": cues_count,
         "detail": detail,
