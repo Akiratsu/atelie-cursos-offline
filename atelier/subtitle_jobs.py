@@ -181,10 +181,12 @@ def _process_single_job(
 
     def _update_progress(pct: float) -> None:
         try:
+            rounded = round(float(pct), 1)
+            status_label = f"Processando ({int(round(rounded))}%)"
             with conn:
                 conn.execute(
-                    "UPDATE subtitle_jobs SET progress=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (round(float(pct), 1), job_id),
+                    "UPDATE subtitle_jobs SET progress=?, detail=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (rounded, status_label, job_id),
                 )
         except sqlite3.Error:
             pass
@@ -282,7 +284,7 @@ def _worker_loop() -> None:
                     if job_row is not None:
                         with conn:
                             conn.execute(
-                                "UPDATE subtitle_jobs SET status='running', progress=5, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                "UPDATE subtitle_jobs SET status='running', progress=5, detail='Processando...', updated_at=CURRENT_TIMESTAMP WHERE id=?",
                                 (job_row["id"],),
                             )
                         t0 = time.monotonic()
@@ -352,7 +354,7 @@ def enqueue_subtitle_jobs(
             jrow = connection.execute("SELECT * FROM subtitle_jobs WHERE id=?", (jid,)).fetchone()
             if not jrow:
                 continue
-            connection.execute("UPDATE subtitle_jobs SET status='running', progress=5 WHERE id=?", (jid,))
+            connection.execute("UPDATE subtitle_jobs SET status='running', progress=5, detail='Processando...' WHERE id=?", (jid,))
             try:
                 _process_single_job(connection, jrow, media_dir, data_dir=data_dir)
             except Exception as exc:
