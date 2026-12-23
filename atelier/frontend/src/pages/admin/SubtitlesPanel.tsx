@@ -156,7 +156,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     [catalog.formations],
   );
   const [selectedFormationId, setSelectedFormationId] = useState<number>(() =>
-    typeof initialUi.selectedFormationId === 'number' && initialUi.selectedFormationId > 0
+    typeof initialUi.selectedFormationId === 'number' && initialUi.selectedFormationId >= 0
       ? initialUi.selectedFormationId
       : 0,
   );
@@ -280,7 +280,14 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
 
   useEffect(() => {
     if (activeFormations.length === 0) return;
-    if (!selectedFormationId || !activeFormations.some((f) => f.id === selectedFormationId)) {
+    const hasSavedSelection = typeof initialUiRef.current?.selectedFormationId === 'number';
+    if (selectedFormationId === 0) {
+      if (!hasSavedSelection) {
+        setSelectedFormationId(activeFormations[0].id);
+      }
+      return;
+    }
+    if (!activeFormations.some((f) => f.id === selectedFormationId)) {
       // Only auto-fallback if the persisted formation is missing/archived
       setSelectedFormationId(activeFormations[0].id);
     }
