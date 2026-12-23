@@ -1767,8 +1767,8 @@ def _translate_batch_argos_offline(
 
 
 # ---------------------------------------------------------------------------
-# Provider 4 & 5: OpenAI GPT & DeepSeek (ported from LonaRPG-Translate-main!)
-# Works for ANY source -> target language pair with shield_v5 tag separation.
+# Provider 4 & 5: OpenAI GPT & DeepSeek (direct batch integration)
+# Works for ANY source -> target language pair without RPG-specific shielding.
 # ---------------------------------------------------------------------------
 
 
@@ -1783,20 +1783,18 @@ def _build_llm_system_prompt(source_lang: str, target_lang: str) -> str:
     src_lbl = _llm_lang_label(source_lang)
     tgt_lbl = _llm_lang_label(target_lang)
     src_clause = (
-        "Identifique automaticamente o idioma de origem de cada segmento"
+        "Identifique automaticamente o idioma de origem"
         if (not source_lang or source_lang == "auto")
         else f"O idioma de origem é {src_lbl}"
     )
     return (
-        f"Você é um tradutor profissional especializado em legendas de cursos e aulas.\n"
+        f"Você é um tradutor profissional de legendas de cursos e aulas.\n"
         f"{src_clause} e traduza com naturalidade e precisão técnica para {tgt_lbl}.\n\n"
-        "REGRAS OBRIGATÓRIAS:\n"
-        "1. Você receberá listas JSON numeradas no formato [N] [\"seg1\",\"seg2\",...]\n"
-        "2. Responda APENAS com as listas traduzidas no mesmo formato [N] [\"trad1\",\"trad2\",...], uma por linha\n"
-        "3. Mantenha EXATAMENTE o mesmo número de itens e a mesma ordem em cada lista\n"
-        "4. Preserve nomes próprios, termos técnicos, comandos de código e pontuação especial\n"
-        "5. NÃO adicione explicações, comentários, cabeçalhos ou markdown fora das linhas [N] [...]\n"
-        "6. Mantenha concisão natural adequada para leitura em legenda de vídeo."
+        "REGRAS:\n"
+        "1. Você receberá uma lista JSON de legendas: [\"legenda 1\", \"legenda 2\", ...]\n"
+        "2. Responda APENAS com uma lista JSON traduzida com EXATAMENTE o mesmo número de itens e na mesma ordem.\n"
+        "3. Preserve quebras de linha, nomes próprios, termos técnicos e eventuais tags de legenda (ex.: <i>, </i>, {\\an8}).\n"
+        "4. Não adicione explicações, comentários ou markdown fora do JSON."
     )
 
 
@@ -1820,46 +1818,35 @@ def _format_llm_http_error(provider_label: str, status_code: int, err_body: str)
     return f"{provider_label} HTTP {status_code}: {msg}"
 
 
-def _parse_llm_batch_response(content: str, expected_count: int) -> dict[int, list[str]]:
-    """Parse LonaRPG ``[N] ["trad1","trad2",...]`` lines, tolerating optional markdown code fences."""
+def _parse_llm_batch_response(content: str, expected_count: int) -> list[str] | None:
+    """Parse a flat JSON array of translated strings (tolerating optional markdown fences)."""
     cleaned = (content or "").strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
         cleaned = re.sub(r"\n?```\s*$", "", cleaned).strip()
 
-    parsed: dict[int, list[str]] = {}
-    for line in cleaned.splitlines():
-        s = line.strip()
-        m = re.match(r"^\[(\d+)\]\s*(\[.*\])\s*$", s)
-        if not m:
-            continue
-        idx = int(m.group(1))
-        if 0 <= idx < expected_count:
-            try:
-                arr = json.loads(m.group(2))
-                if isinstance(arr, list):
-                    parsed[idx] = [str(x) if x is not None else "" for x in arr]
-            except (ValueError, TypeError):
-                continue
+    try:
+        arr = json.loads(cleaned)
+        if isinstance(arr, list) and len(arr) == expected_count:
+            return [str(x) if x is not None else "" for x in arr]
+    except (ValueError, TypeError):
+        pass
 
-    # Fallback: single JSON list of lists or flat list when expected_count == 1
-    if not parsed and expected_count >= 1:
+    # Fallback: try extracting the JSON array if extra prose slipped around it
+    m = re.search(r"\[.*\]", cleaned, re.DOTALL)
+    if m:
         try:
-            raw_json = json.loads(cleaned)
-            if isinstance(raw_json, list):
-                if expected_count == 1 and all(not isinstance(x, list) for x in raw_json):
-                    parsed[0] = [str(x) if x is not None else "" for x in raw_json]
-                elif len(raw_json) == expected_count and all(isinstance(x, list) for x in raw_json):
-                    for idx, arr in enumerate(raw_json):
-                        parsed[idx] = [str(x) if x is not None else "" for x in arr]
+            arr = json.loads(m.group(0))
+            if isinstance(arr, list) and len(arr) == expected_count:
+                return [str(x) if x is not None else "" for x in arr]
         except (ValueError, TypeError):
             pass
 
-    return parsed
+    return None
 
 
 def _call_llm_chat_completions(
-    batch_segments: list[list[str]],
+    batch_texts: list[str],
     *,
     provider_label: str,
     base_url: str,
@@ -1869,18 +1856,16 @@ def _call_llm_chat_completions(
     target_lang: str,
     timeout: int = 90,
     cancel_check: Callable[[], bool] | None = None,
-) -> dict[int, list[str]]:
+) -> list[str] | None:
     """Call an OpenAI-compatible chat/completions endpoint (OpenAI GPT or DeepSeek)."""
     sys_prompt = _build_llm_system_prompt(source_lang, target_lang)
-    items = [f"[{i}] {json.dumps(segs, ensure_ascii=False)}" for i, segs in enumerate(batch_segments)]
-    user_msg = (
-        f"Traduza cada lista numerada abaixo para {_llm_lang_label(target_lang)}.\n"
-        "Responda APENAS no formato [N] [\"trad1\",\"trad2\",...] — "
-        "mesma quantidade de elementos, mesma ordem, um por linha.\n\n"
-        + "\n\n".join(items)
-    )
+    user_msg = json.dumps(batch_texts, ensure_ascii=False)
 
-    is_reasoner = "reasoner" in (model or "").lower() or (model or "").lower().startswith("o1") or (model or "").lower().startswith("o3")
+    is_reasoner = (
+        "reasoner" in (model or "").lower()
+        or (model or "").lower().startswith("o1")
+        or (model or "").lower().startswith("o3")
+    )
     payload: dict = {
         "model": model,
         "messages": [
@@ -1916,7 +1901,7 @@ def _call_llm_chat_completions(
             content = str((choices[0].get("message") or {}).get("content") or "").strip()
             if not content:
                 raise RuntimeError(f"Conteúdo vazio retornado pela API {provider_label}.")
-            return _parse_llm_batch_response(content, len(batch_segments))
+            return _parse_llm_batch_response(content, len(batch_texts))
         except InterruptedError:
             raise
         except HTTPError as exc:
@@ -1959,7 +1944,7 @@ def _translate_batch_llm(
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> list[str]:
-    """Translate SRT cues via OpenAI GPT or DeepSeek using LonaRPG shield_v5 tag separation."""
+    """Translate SRT cues directly in batches via OpenAI GPT or DeepSeek."""
     if not texts:
         return []
 
@@ -1977,24 +1962,8 @@ def _translate_batch_llm(
     if not tgt or tgt == "auto":
         raise ValueError("Selecione um idioma de destino válido para traduzir.")
 
-    # True LonaRPG shield_v5 segmentation: inline tags NEVER enter the LLM!
-    segmented: list[list[tuple[bool, str]]] = []
-    translatable_lists: list[list[str]] = []
-    translatable_pos: list[list[int]] = []
-    for txt in texts:
-        parts = _split_inline_tags(txt)
-        segmented.append(parts)
-        segs: list[str] = []
-        pos_list: list[int] = []
-        for pidx, (is_tag, chunk) in enumerate(parts):
-            if not is_tag and chunk.strip():
-                segs.append(chunk.strip())
-                pos_list.append(pidx)
-        translatable_lists.append(segs)
-        translatable_pos.append(pos_list)
-
     results = list(texts)
-    work_indices = [i for i, segs in enumerate(translatable_lists) if segs]
+    work_indices = [i for i, t in enumerate(texts) if t and t.strip()]
     total = max(1, len(work_indices))
     cursor = 0
 
@@ -2003,21 +1972,21 @@ def _translate_batch_llm(
             raise InterruptedError("Tradução cancelada pelo administrador.")
 
         batch_orig_idxs: list[int] = []
-        batch_segs: list[list[str]] = []
+        batch_texts: list[str] = []
         char_acc = 0
         while cursor < len(work_indices) and len(batch_orig_idxs) < _LLM_BATCH_SIZE:
             orig_i = work_indices[cursor]
-            segs = translatable_lists[orig_i]
-            cost = sum(len(s) for s in segs) + 8
+            txt = texts[orig_i]
+            cost = len(txt) + 6
             if batch_orig_idxs and char_acc + cost > _LLM_MAX_BATCH_CHARS:
                 break
             batch_orig_idxs.append(orig_i)
-            batch_segs.append(segs)
+            batch_texts.append(txt)
             char_acc += cost
             cursor += 1
 
-        parsed_map = _call_llm_chat_completions(
-            batch_segs,
+        translated_batch = _call_llm_chat_completions(
+            batch_texts,
             provider_label=provider_label,
             base_url=eff_url,
             api_key=clean_key,
@@ -2027,14 +1996,14 @@ def _translate_batch_llm(
             cancel_check=cancel_check,
         )
 
-        for local_i, orig_i in enumerate(batch_orig_idxs):
-            expected_segs = translatable_lists[orig_i]
-            translated_segs = parsed_map.get(local_i)
-
-            # Retry individually if the batch omitted this cue or changed segment count
-            if not translated_segs or len(translated_segs) != len(expected_segs):
-                single_map = _call_llm_chat_completions(
-                    [expected_segs],
+        if translated_batch is not None:
+            for orig_i, rep in zip(batch_orig_idxs, translated_batch):
+                results[orig_i] = rep.strip() or texts[orig_i]
+        else:
+            # If the batch JSON didn't match length, retry each cue individually
+            for orig_i, txt in zip(batch_orig_idxs, batch_texts):
+                single = _call_llm_chat_completions(
+                    [txt],
                     provider_label=provider_label,
                     base_url=eff_url,
                     api_key=clean_key,
@@ -2043,22 +2012,11 @@ def _translate_batch_llm(
                     target_lang=tgt,
                     cancel_check=cancel_check,
                 )
-                translated_segs = single_map.get(0)
-
-            if not translated_segs:
-                raise RuntimeError(
-                    f"A API {provider_label} retornou resposta incompleta para a legenda #{orig_i + 1}."
-                )
-
-            # Reassemble exact original whitespace & tags (shield_v5)
-            parts_copy = list(segmented[orig_i])
-            for seg_i, pidx in enumerate(translatable_pos[orig_i]):
-                orig_raw = parts_copy[pidx][1]
-                lead = orig_raw[: len(orig_raw) - len(orig_raw.lstrip())]
-                trail = orig_raw[len(orig_raw.rstrip()) :]
-                rep = translated_segs[seg_i].strip() if seg_i < len(translated_segs) and translated_segs[seg_i].strip() else orig_raw.strip()
-                parts_copy[pidx] = (False, f"{lead}{rep}{trail}")
-            results[orig_i] = "".join(ch for _, ch in parts_copy)
+                if not single:
+                    raise RuntimeError(
+                        f"A API {provider_label} retornou resposta incompleta para a legenda #{orig_i + 1}."
+                    )
+                results[orig_i] = single[0].strip() or txt
 
         if progress_cb:
             progress_cb(min(95.0, (cursor / total) * 90.0))

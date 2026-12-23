@@ -2425,17 +2425,13 @@ class SubtitleStudioFlow(unittest.TestCase):
             def fake_urlopen(req, timeout=90):
                 payload = json.loads(req.data.decode("utf-8"))
                 captured.append((req.full_url, payload))
-                # Return markdown-wrapped LonaRPG [N] ["..."] batch format to verify resilient parsing
+                sent = json.loads(payload["messages"][1]["content"])
+                if len(sent) == 1:
+                    body = ["Olá teste!"]
+                else:
+                    body = ["<i>Olá, aula de hoje!</i>", "{\\an8}Equilíbrio é essencial."]
                 return FakeResp(
-                    {
-                        "choices": [
-                            {
-                                "message": {
-                                    "content": '```text\n[0] ["Olá, aula de hoje!"]\n[1] ["Equilíbrio é essencial."]\n```'
-                                }
-                            }
-                        ]
-                    }
+                    {"choices": [{"message": {"content": "```json\n" + json.dumps(body, ensure_ascii=False) + "\n```"}}]}
                 )
 
             ko_srt = (
@@ -2466,7 +2462,10 @@ class SubtitleStudioFlow(unittest.TestCase):
             self.assertEqual(captured[0][0], st_mod.OPENAI_BASE_URL)
             self.assertIn("Coreano", captured[0][1]["messages"][0]["content"])
             self.assertIn("Português Brasileiro", captured[0][1]["messages"][0]["content"])
-            self.assertNotIn("<i>", captured[0][1]["messages"][1]["content"])
+            self.assertEqual(
+                json.loads(captured[0][1]["messages"][1]["content"]),
+                ["<i>안녕하세요!</i>", "{\\an8}균형이 중요합니다."],
+            )
 
             self.assertEqual(captured[1][0], st_mod.DEEPSEEK_BASE_URL)
             self.assertIn("Japonês", captured[1][1]["messages"][0]["content"])
