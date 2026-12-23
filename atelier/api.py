@@ -4966,16 +4966,35 @@ def api_subtitle_enqueue():
     lesson_id = _int_or_none(data.get("lesson_id"))
     course_id = _int_or_none(data.get("course_id"))
     formation_id = _int_or_none(data.get("formation_id"))
+    has_lesson_ids_param = "lesson_ids" in data and data.get("lesson_ids") is not None
+    has_course_ids_param = "course_ids" in data and data.get("course_ids") is not None
     raw_lesson_ids = data.get("lesson_ids")
     raw_course_ids = data.get("course_ids")
-    lesson_ids = [
-        int(x) for x in raw_lesson_ids
-        if isinstance(raw_lesson_ids, list) and str(x).isdigit()
-    ] if isinstance(raw_lesson_ids, list) else []
-    course_ids = [
-        int(x) for x in raw_course_ids
-        if isinstance(raw_course_ids, list) and str(x).isdigit()
-    ] if isinstance(raw_course_ids, list) else []
+
+    def _parse_int_list(raw_val) -> list[int]:
+        if not isinstance(raw_val, list):
+            return []
+        seen: set[int] = set()
+        out: list[int] = []
+        for x in raw_val:
+            if isinstance(x, bool):
+                continue
+            sx = str(x).strip()
+            if sx.isdigit():
+                iv = int(sx)
+                if iv > 0 and iv not in seen:
+                    seen.add(iv)
+                    out.append(iv)
+        return out
+
+    lesson_ids = _parse_int_list(raw_lesson_ids)
+    course_ids = _parse_int_list(raw_course_ids)
+
+    # Never silently fall back to course/formation when explicit lesson_ids or course_ids was passed empty.
+    if has_lesson_ids_param and not lesson_ids and not lesson_id:
+        return jsonify(error="Nenhuma aula válida selecionada em 'lesson_ids'."), 400
+    if has_course_ids_param and not course_ids and not (lesson_ids or lesson_id or course_id):
+        return jsonify(error="Nenhum curso válido selecionado em 'course_ids'."), 400
     skip_existing = bool(data.get("skip_existing", True))
     model = _field(data, "model")
     provider = _field(data, "provider")
@@ -5110,7 +5129,24 @@ def api_subtitle_enqueue():
             MEDIA,
             run_sync_if_testing=run_sync,
         )
-    return jsonify(ok=True, enqueued=len(job_ids), skipped=skipped, job_ids=job_ids), 201
+    scope_used = (
+        "lessons"
+        if (lesson_ids or lesson_id)
+        else "courses"
+        if (course_ids or course_id)
+        else "formation"
+    )
+    return (
+        jsonify(
+            ok=True,
+            enqueued=len(job_ids),
+            skipped=skipped,
+            job_ids=job_ids,
+            scope=scope_used,
+            lesson_ids_queued=[j["lesson_id"] for j in jobs_spec],
+        ),
+        201,
+    )
 
 
 @api_bp.get("/admin/subtitles/queue")

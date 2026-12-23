@@ -727,11 +727,21 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
   const enqueue = async (payload: Record<string, unknown>, label: string) => {
     setEnqueuing(true);
     try {
-      const res = await apiFetch<{ enqueued: number; skipped: number; message?: string }>(
+      // Strictly isolate scope: if lesson_id or lesson_ids is specified, never send course_id / formation_id.
+      const cleanPayload: Record<string, unknown> = { ...payload };
+      if (cleanPayload.lesson_id || (Array.isArray(cleanPayload.lesson_ids) && cleanPayload.lesson_ids.length > 0)) {
+        delete cleanPayload.course_id;
+        delete cleanPayload.course_ids;
+        delete cleanPayload.formation_id;
+      }
+      if (Array.isArray(cleanPayload.lesson_ids)) {
+        cleanPayload.lesson_ids = Array.from(new Set(cleanPayload.lesson_ids));
+      }
+      const res = await apiFetch<{ enqueued: number; skipped: number; message?: string; scope?: string }>(
         '/api/admin/subtitles/enqueue',
         {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify(cleanPayload),
         },
       );
       if (res.enqueued === 0) {
@@ -1829,70 +1839,119 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
           </div>
 
           <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={enqueuing || !selectedCourseId}
-              onClick={() =>
-                void enqueue(
-                  {
-                    kind: 'generate',
-                    course_id: selectedCourseId,
-                    model,
-                    source_lang: settings.autosubs_lang || 'auto',
-                    skip_existing: skipExisting,
-                  },
-                  'o curso selecionado',
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
-            >
-              <Wand2 className="h-3.5 w-3.5" />
-              Gerar Sem Legenda (Curso)
-            </button>
-            <button
-              type="button"
-              disabled={enqueuing || !selectedCourseId}
-              onClick={() =>
-                void enqueue(
-                  {
-                    kind: 'translate',
-                    course_id: selectedCourseId,
-                    provider,
-                    source_lang: sourceLang,
-                    target_lang: targetLang,
-                    target_langs: activeTargetLangs,
-                    skip_existing: skipExisting,
-                  },
-                  `traduzir curso para ${activeTargetLabel}`,
-                )
-              }
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-            >
-              <Languages className="h-3.5 w-3.5" />
-              Traduzir Curso (→ {activeTargetLabel})
-            </button>
-            {selectedFormationId > 0 && (
-              <button
-                type="button"
-                disabled={enqueuing}
-                onClick={() =>
-                  void enqueue(
-                    {
-                      kind: 'translate',
-                      formation_id: selectedFormationId,
-                      provider,
-                      source_lang: sourceLang,
-                      target_lang: targetLang,
-                      target_langs: activeTargetLangs,
-                      skip_existing: skipExisting,
-                    },
-                    `traduzir formação inteira para ${activeTargetLabel}`,
-                  )
-                }
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50"
-              >
-                Traduzir Formação Inteira
-              </button>
+            {selectedIdsArray.length > 0 ? (
+              <>
+                <button
+                  type="button"
+                  disabled={enqueuing}
+                  onClick={() =>
+                    void enqueue(
+                      {
+                        kind: 'generate',
+                        lesson_ids: selectedIdsArray,
+                        model,
+                        source_lang: settings.autosubs_lang || 'auto',
+                        skip_existing: skipExisting,
+                      },
+                      `${selectedIdsArray.length} ${selectedIdsArray.length === 1 ? 'aula selecionada' : 'aulas selecionadas'}`,
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  Gerar Selecionadas ({selectedIdsArray.length})
+                </button>
+                <button
+                  type="button"
+                  disabled={enqueuing}
+                  onClick={() =>
+                    void enqueue(
+                      {
+                        kind: 'translate',
+                        lesson_ids: selectedIdsArray,
+                        provider,
+                        source_lang: sourceLang,
+                        target_lang: targetLang,
+                        target_langs: activeTargetLangs,
+                        skip_existing: skipExisting,
+                      },
+                      `${selectedIdsArray.length} ${selectedIdsArray.length === 1 ? 'aula selecionada' : 'aulas selecionadas'} → ${activeTargetLabel}`,
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-bold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  <Languages className="h-3.5 w-3.5" />
+                  Traduzir Selecionadas ({selectedIdsArray.length} → {activeTargetLabel})
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={enqueuing || !selectedCourseId}
+                  onClick={() =>
+                    void enqueue(
+                      {
+                        kind: 'generate',
+                        course_id: selectedCourseId,
+                        model,
+                        source_lang: settings.autosubs_lang || 'auto',
+                        skip_existing: skipExisting,
+                      },
+                      'todo o curso selecionado',
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  Gerar Sem Legenda (Curso inteiro)
+                </button>
+                <button
+                  type="button"
+                  disabled={enqueuing || !selectedCourseId}
+                  onClick={() =>
+                    void enqueue(
+                      {
+                        kind: 'translate',
+                        course_id: selectedCourseId,
+                        provider,
+                        source_lang: sourceLang,
+                        target_lang: targetLang,
+                        target_langs: activeTargetLangs,
+                        skip_existing: skipExisting,
+                      },
+                      `traduzir curso inteiro para ${activeTargetLabel}`,
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  <Languages className="h-3.5 w-3.5" />
+                  Traduzir Curso Inteiro (→ {activeTargetLabel})
+                </button>
+                {selectedFormationId > 0 && (
+                  <button
+                    type="button"
+                    disabled={enqueuing}
+                    onClick={() =>
+                      void enqueue(
+                        {
+                          kind: 'translate',
+                          formation_id: selectedFormationId,
+                          provider,
+                          source_lang: sourceLang,
+                          target_lang: targetLang,
+                          target_langs: activeTargetLangs,
+                          skip_existing: skipExisting,
+                        },
+                        `traduzir formação inteira para ${activeTargetLabel}`,
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] disabled:opacity-50"
+                  >
+                    Traduzir Formação Inteira
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -2108,9 +2167,9 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
           </div>
         </div>
 
-        {/* Sticky BULK Action Bar (visible whenever 1+ lessons are checked) */}
+        {/* BULK Action Bar (visible whenever 1+ lessons are checked; avoids overlapping sticky Queue Monitor) */}
         {selectedIdsArray.length > 0 && (
-          <div className="sticky top-[4.5rem] z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)]/95 px-4 py-3 shadow-xl backdrop-blur-md">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-[var(--accent)] bg-[var(--accent-soft)]/95 px-4 py-3 shadow-md">
             <div className="flex items-center gap-2 text-xs font-bold text-[var(--ink)]">
               <CheckSquare className="h-4 w-4 text-[var(--accent)]" />
               <span>

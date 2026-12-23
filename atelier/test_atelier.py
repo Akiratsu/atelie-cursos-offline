@@ -2196,8 +2196,47 @@ class SubtitleStudioFlow(unittest.TestCase):
             tree1 = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
             self.assertEqual([l["status_badge"] for l in tree1["lessons"]], ["original", "original"])
 
-            # Batch translate formation to PT via google_free (mocked translate_a/t array endpoint)
+            # Strict selection scoping checks:
+            # 1) Passing empty lesson_ids with course_id MUST NOT fall back to entire course.
+            bad_sel = client.post(
+                "/api/admin/subtitles/enqueue",
+                json={"kind": "translate", "lesson_ids": [], "course_id": course_id, "target_lang": "pt"},
+                headers=headers,
+            )
+            self.assertEqual(bad_sel.status_code, 400)
+
+            # 2) Passing 1 lesson_id (even alongside course_id) MUST enqueue ONLY that 1 lesson.
             import subtitle_translator as st_mod
+            with patch.object(
+                st_mod,
+                "_google_translate_array_endpoint",
+                lambda texts, src, tgt, **kw: [f"ES: {t}" for t in texts],
+            ):
+                one_sel = client.post(
+                    "/api/admin/subtitles/enqueue",
+                    json={
+                        "kind": "translate",
+                        "lesson_id": lesson1_id,
+                        "course_id": course_id,
+                        "provider": "google_free",
+                        "source_lang": "en",
+                        "target_lang": "es",
+                        "skip_existing": False,
+                        "sync": True,
+                    },
+                    headers=headers,
+                )
+            self.assertEqual(one_sel.status_code, 201)
+            one_body = one_sel.get_json()
+            self.assertEqual(one_body["scope"], "lessons")
+            self.assertEqual(one_body["enqueued"], 1)
+            self.assertEqual(one_body["lesson_ids_queued"], [lesson1_id])
+            tree_after_one = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
+            self.assertEqual([l["status_badge"] for l in tree_after_one["lessons"]], ["translated", "original"])
+            self.assertTrue((mod_dir / "01 - Intro.es.srt").is_file())
+            self.assertFalse((mod_dir / "02 - Prática.es.srt").is_file())
+
+            # Batch translate formation to PT via google_free (mocked translate_a/t array endpoint)
             with patch.object(
                 st_mod,
                 "_google_translate_array_endpoint",
