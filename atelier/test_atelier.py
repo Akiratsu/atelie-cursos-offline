@@ -2372,6 +2372,132 @@ class SubtitleStudioFlow(unittest.TestCase):
             self.assertTrue(any(n.endswith(".fr.srt") for n in shadow_files))
             self.assertIn("_curso_meta.json", shadow_files)
 
+    def test_openai_gpt_and_deepseek_providers_any_language_pair(self):
+        from unittest.mock import patch
+        import subtitle_translator as st_mod
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "dados"
+            data.mkdir(parents=True, exist_ok=True)
+            _, client, headers = self._boot_client(data)
+
+            # Settings persist GPT & DeepSeek keys masked (never leaked raw)
+            patch_res = client.patch(
+                "/api/admin/subtitles/settings",
+                json={
+                    "subtitle_translate_provider": "openai_gpt",
+                    "openai_api_key": "sk-test-openai-9876",
+                    "openai_model": "gpt-4o",
+                    "deepseek_api_key": "sk-test-deep-5432",
+                    "deepseek_model": "deepseek-reasoner",
+                },
+                headers=headers,
+            )
+            self.assertEqual(patch_res.status_code, 200)
+            st_data = client.get("/api/admin/subtitles/settings").get_json()
+            self.assertEqual(st_data["settings"]["subtitle_translate_provider"], "openai_gpt")
+            self.assertEqual(st_data["settings"]["openai_api_key_hint"], "••••9876")
+            self.assertEqual(st_data["settings"]["openai_model"], "gpt-4o")
+            self.assertEqual(st_data["settings"]["deepseek_api_key_hint"], "••••5432")
+            self.assertEqual(st_data["settings"]["deepseek_model"], "deepseek-reasoner")
+            self.assertNotIn("openai_api_key", st_data["settings"])
+            self.assertNotIn("deepseek_api_key", st_data["settings"])
+            self.assertGreaterEqual(len(st_data["openai_models"]), 2)
+            self.assertGreaterEqual(len(st_data["deepseek_models"]), 2)
+
+            # Verify shield_v5 tag separation + dynamic X->Y prompt + reasoner omits temperature
+            captured = []
+
+            class FakeResp:
+                def __init__(self, body_dict):
+                    self._raw = json.dumps(body_dict).encode("utf-8")
+
+                def read(self):
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            def fake_urlopen(req, timeout=90):
+                payload = json.loads(req.data.decode("utf-8"))
+                captured.append((req.full_url, payload))
+                # Return markdown-wrapped LonaRPG [N] ["..."] batch format to verify resilient parsing
+                return FakeResp(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '```text\n[0] ["Olá, aula de hoje!"]\n[1] ["Equilíbrio é essencial."]\n```'
+                                }
+                            }
+                        ]
+                    }
+                )
+
+            ko_srt = (
+                "1\n00:00:01,000 --> 00:00:04,000\n<i>안녕하세요!</i>\n\n"
+                "2\n00:00:05,000 --> 00:00:08,000\n{\\an8}균형이 중요합니다.\n"
+            )
+            with patch.object(st_mod, "urlopen", side_effect=fake_urlopen):
+                out_gpt, cnt_g = st_mod.translate_srt_content(
+                    ko_srt,
+                    source_lang="ko",
+                    target_lang="pt",
+                    provider="openai_gpt",
+                    openai_api_key="sk-fake",
+                    openai_model="gpt-4o-mini",
+                )
+                out_ds, cnt_d = st_mod.translate_srt_content(
+                    ko_srt,
+                    source_lang="ja",
+                    target_lang="es",
+                    provider="deepseek",
+                    deepseek_api_key="sk-fake-ds",
+                    deepseek_model="deepseek-reasoner",
+                )
+
+            self.assertEqual((cnt_g, cnt_d), (2, 2))
+            self.assertIn("<i>Olá, aula de hoje!</i>", out_gpt)
+            self.assertIn("{\\an8}Equilíbrio é essencial.", out_gpt)
+            self.assertEqual(captured[0][0], st_mod.OPENAI_BASE_URL)
+            self.assertIn("Coreano", captured[0][1]["messages"][0]["content"])
+            self.assertIn("Português Brasileiro", captured[0][1]["messages"][0]["content"])
+            self.assertNotIn("<i>", captured[0][1]["messages"][1]["content"])
+
+            self.assertEqual(captured[1][0], st_mod.DEEPSEEK_BASE_URL)
+            self.assertIn("Japonês", captured[1][1]["messages"][0]["content"])
+            self.assertIn("Espanhol", captured[1][1]["messages"][0]["content"])
+            self.assertNotIn("temperature", captured[1][1])
+
+            # Missing API key returns clear Portuguese error via test-translator endpoint
+            res_missing = client.post(
+                "/api/admin/subtitles/test-translator",
+                json={"provider": "openai_gpt", "source_lang": "ko", "target_lang": "pt"},
+                headers=headers,
+            ).get_json()
+            # Saved key is used -> mocked urlopen succeeds!
+            with patch.object(st_mod, "urlopen", side_effect=fake_urlopen):
+                res_ok = client.post(
+                    "/api/admin/subtitles/test-translator",
+                    json={"provider": "deepseek", "source_lang": "en", "target_lang": "fr"},
+                    headers=headers,
+                ).get_json()
+            self.assertTrue(res_ok["ok"])
+            self.assertFalse(res_missing["ok"])
+
+            # Clear keys works cleanly
+            clr = client.patch(
+                "/api/admin/subtitles/settings",
+                json={"clear_openai_api_key": True, "clear_deepseek_api_key": True},
+                headers=headers,
+            ).get_json()["settings"]
+            self.assertFalse(clr["openai_api_key_set"])
+            self.assertFalse(clr["deepseek_api_key_set"])
+
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 

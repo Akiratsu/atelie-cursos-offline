@@ -56,15 +56,34 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     autosubs_available: false,
     autosubs_model: 'small',
     autosubs_lang: 'auto',
-    subtitle_translate_provider: 'argos_offline',
+    subtitle_translate_provider: 'google_free',
     google_translate_api_key_set: false,
     google_translate_api_key_hint: '',
+    openai_api_key_set: false,
+    openai_api_key_hint: '',
+    openai_model: 'gpt-4o-mini',
+    deepseek_api_key_set: false,
+    deepseek_api_key_hint: '',
+    deepseek_model: 'deepseek-chat',
   });
   const [models, setModels] = useState<Array<{ id: string; label: string }>>([]);
+  const [openaiModels, setOpenaiModels] = useState<Array<{ id: string; label: string }>>([
+    { id: 'gpt-4o-mini', label: 'GPT-4o mini (Padrão · Rápido e barato)' },
+    { id: 'gpt-4o', label: 'GPT-4o (Máxima precisão)' },
+    { id: 'gpt-4.1-mini', label: 'GPT-4.1 mini' },
+    { id: 'gpt-4.1', label: 'GPT-4.1' },
+    { id: 'gpt-4-turbo', label: 'GPT-4 Turbo' },
+  ]);
+  const [deepseekModels, setDeepseekModels] = useState<Array<{ id: string; label: string }>>([
+    { id: 'deepseek-chat', label: 'DeepSeek Chat (Padrão · Rápido e barato)' },
+    { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner (Mais preciso)' },
+  ]);
   const [languages, setLanguages] = useState<Array<{ code: string; label: string }>>([]);
   const [releasesUrl, setReleasesUrl] = useState('https://github.com/tmoroney/auto-subs/releases');
   const [argosRepoUrl, setArgosRepoUrl] = useState('https://github.com/argosopentech/argos-translate');
   const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [openaiKeyDraft, setOpenaiKeyDraft] = useState('');
+  const [deepseekKeyDraft, setDeepseekKeyDraft] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
   const [testingAutoSubs, setTestingAutoSubs] = useState(false);
   const [autoSubsTestMsg, setAutoSubsTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -146,6 +165,8 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
       const res = await apiFetch<{
         settings: SubtitleStudioSettings;
         autosubs_models: Array<{ id: string; label: string }>;
+        openai_models?: Array<{ id: string; label: string }>;
+        deepseek_models?: Array<{ id: string; label: string }>;
         languages: Array<{ code: string; label: string }>;
         autosubs_releases_url: string;
         argos_repo_url: string;
@@ -155,6 +176,8 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
       setProvider(res.settings.subtitle_translate_provider);
       setModel(res.settings.autosubs_model || 'small');
       setModels(res.autosubs_models || []);
+      if (res.openai_models?.length) setOpenaiModels(res.openai_models);
+      if (res.deepseek_models?.length) setDeepseekModels(res.deepseek_models);
       setLanguages(res.languages || []);
       if (res.autosubs_releases_url) setReleasesUrl(res.autosubs_releases_url);
       if (res.argos_repo_url) setArgosRepoUrl(res.argos_repo_url);
@@ -248,6 +271,10 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
           source_lang: src,
           target_lang: target,
           google_translate_api_key: apiKeyDraft.trim() || undefined,
+          openai_api_key: openaiKeyDraft.trim() || undefined,
+          openai_model: settings.openai_model || 'gpt-4o-mini',
+          deepseek_api_key: deepseekKeyDraft.trim() || undefined,
+          deepseek_model: settings.deepseek_model || 'deepseek-chat',
         }),
       });
       if (res.ok) {
@@ -393,7 +420,9 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     }
   };
 
-  const handleSaveSettings = async (clearKey = false) => {
+  const handleSaveSettings = async (
+    clearKey: boolean | 'google' | 'openai' | 'deepseek' = false,
+  ) => {
     setSavingSettings(true);
     try {
       const payload: Record<string, unknown> = {
@@ -401,9 +430,17 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
         autosubs_model: settings.autosubs_model,
         autosubs_lang: settings.autosubs_lang,
         subtitle_translate_provider: settings.subtitle_translate_provider,
+        openai_model: settings.openai_model || 'gpt-4o-mini',
+        deepseek_model: settings.deepseek_model || 'deepseek-chat',
       };
-      if (clearKey) payload.clear_google_translate_api_key = true;
+      if (clearKey === true || clearKey === 'google') payload.clear_google_translate_api_key = true;
       else if (apiKeyDraft.trim()) payload.google_translate_api_key = apiKeyDraft.trim();
+
+      if (clearKey === 'openai') payload.clear_openai_api_key = true;
+      else if (openaiKeyDraft.trim()) payload.openai_api_key = openaiKeyDraft.trim();
+
+      if (clearKey === 'deepseek') payload.clear_deepseek_api_key = true;
+      else if (deepseekKeyDraft.trim()) payload.deepseek_api_key = deepseekKeyDraft.trim();
 
       const res = await apiFetch<{ settings: SubtitleStudioSettings }>('/api/admin/subtitles/settings', {
         method: 'PATCH',
@@ -413,6 +450,8 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
       setProvider(res.settings.subtitle_translate_provider);
       setModel(res.settings.autosubs_model);
       setApiKeyDraft('');
+      setOpenaiKeyDraft('');
+      setDeepseekKeyDraft('');
       notify('Configurações de legendas & tradução salvas!', 'success');
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Erro ao salvar configurações.', 'error');
@@ -1018,17 +1057,27 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
             </p>
           )}
 
-          <div className="grid gap-2 sm:grid-cols-3">
+          <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-5">
             {[
-              {
-                id: 'argos_offline' as const,
-                title: 'Argos Translate',
-                sub: '100% Offline (Neural Local)',
-              },
               {
                 id: 'google_free' as const,
                 title: 'Google Tradutor',
-                sub: 'API GTX gratuita (sem chave)',
+                sub: 'Lote LonaRPG (sem chave)',
+              },
+              {
+                id: 'argos_offline' as const,
+                title: 'Argos Translate',
+                sub: '100% Offline (MiniSBD)',
+              },
+              {
+                id: 'openai_gpt' as const,
+                title: 'OpenAI GPT',
+                sub: 'Qualquer par X → Y',
+              },
+              {
+                id: 'deepseek' as const,
+                title: 'DeepSeek',
+                sub: 'Rápido, barato e preciso',
               },
               {
                 id: 'google_official' as const,
@@ -1054,6 +1103,100 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
             ))}
           </div>
 
+          <div className="grid gap-3 md:grid-cols-2">
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                OPENAI_API_KEY (GPT){' '}
+                {settings.openai_api_key_set && `(${settings.openai_api_key_hint})`}
+              </span>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={openaiKeyDraft}
+                  onChange={(e) => setOpenaiKeyDraft(e.target.value)}
+                  placeholder={
+                    settings.openai_api_key_set
+                      ? 'Chave salva — digite apenas para trocar'
+                      : 'sk-... (para OpenAI GPT)'
+                  }
+                  className="min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+                />
+                {settings.openai_api_key_set && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveSettings('openai')}
+                    className="rounded-xl border border-red-500/30 px-2.5 text-xs font-semibold text-[var(--danger)]"
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                Modelo OpenAI GPT
+              </span>
+              <select
+                value={settings.openai_model || 'gpt-4o-mini'}
+                onChange={(e) => setSettings((s) => ({ ...s, openai_model: e.target.value }))}
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+              >
+                {openaiModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                DEEPSEEK_API_KEY{' '}
+                {settings.deepseek_api_key_set && `(${settings.deepseek_api_key_hint})`}
+              </span>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={deepseekKeyDraft}
+                  onChange={(e) => setDeepseekKeyDraft(e.target.value)}
+                  placeholder={
+                    settings.deepseek_api_key_set
+                      ? 'Chave salva — digite apenas para trocar'
+                      : 'sk-... (para DeepSeek)'
+                  }
+                  className="min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+                />
+                {settings.deepseek_api_key_set && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveSettings('deepseek')}
+                    className="rounded-xl border border-red-500/30 px-2.5 text-xs font-semibold text-[var(--danger)]"
+                  >
+                    Limpar
+                  </button>
+                )}
+              </div>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                Modelo DeepSeek
+              </span>
+              <select
+                value={settings.deepseek_model || 'deepseek-chat'}
+                onChange={(e) => setSettings((s) => ({ ...s, deepseek_model: e.target.value }))}
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+              >
+                {deepseekModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
           <label className="block space-y-1">
             <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
               GOOGLE_TRANSLATE_API_KEY{' '}
@@ -1075,7 +1218,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
               {settings.google_translate_api_key_set && (
                 <button
                   type="button"
-                  onClick={() => void handleSaveSettings(true)}
+                  onClick={() => void handleSaveSettings('google')}
                   className="rounded-xl border border-red-500/30 px-2.5 text-xs font-semibold text-[var(--danger)]"
                 >
                   Limpar
@@ -1277,6 +1420,8 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
             >
               <option value="argos_offline">Argos (Offline)</option>
               <option value="google_free">Google (Gratuito)</option>
+              <option value="openai_gpt">OpenAI GPT</option>
+              <option value="deepseek">DeepSeek</option>
               <option value="google_official">Google Cloud API</option>
             </select>
           </label>

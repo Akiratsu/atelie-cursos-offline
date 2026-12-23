@@ -147,6 +147,44 @@ _INLINE_TAG_RE = re.compile(r"(\{\\[^}]+\}|</?(?:i|b|u|s|font|c|v|lang)(?:\s+[^>
 _DELIM_MARKER = "<<<9821>>>"
 _DELIM_SPLIT_RE = re.compile(r"<\s*<\s*<\s*9\s*8\s*2\s*1\s*>\s*>\s*>")
 
+# OpenAI GPT & DeepSeek chat-completions presets (ported from LonaRPG-Translate-main)
+OPENAI_BASE_URL = "https://api.openai.com/v1/chat/completions"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1/chat/completions"
+
+OPENAI_MODELS = [
+    {"id": "gpt-4o-mini", "label": "GPT-4o mini (Padrão · Rápido e barato)"},
+    {"id": "gpt-4o", "label": "GPT-4o (Máxima precisão)"},
+    {"id": "gpt-4.1-mini", "label": "GPT-4.1 mini"},
+    {"id": "gpt-4.1", "label": "GPT-4.1"},
+    {"id": "gpt-4-turbo", "label": "GPT-4 Turbo"},
+]
+
+DEEPSEEK_MODELS = [
+    {"id": "deepseek-chat", "label": "DeepSeek Chat (Padrão · Rápido e barato)"},
+    {"id": "deepseek-reasoner", "label": "DeepSeek Reasoner (Mais preciso)"},
+]
+
+_LLM_LANG_NAMES = {
+    "auto": "idioma original (detecte automaticamente)",
+    "pt": "Português Brasileiro (PT-BR)",
+    "en": "Inglês",
+    "es": "Espanhol",
+    "fr": "Francês",
+    "de": "Alemão",
+    "it": "Italiano",
+    "ja": "Japonês",
+    "ko": "Coreano",
+    "zh": "Chinês Simplificado",
+    "zh-cn": "Chinês Simplificado",
+    "zh-tw": "Chinês Tradicional",
+    "ru": "Russo",
+    "uk": "Ucraniano",
+}
+
+_LLM_BATCH_SIZE = 20
+_LLM_MAX_BATCH_CHARS = 4500
+_LLM_MAX_RETRIES = 3
+
 _ARGOS_LOCK = threading.RLock()
 _MYMEMORY_SUPPORTED_CACHE: set[str] | None = None
 
@@ -1729,6 +1767,306 @@ def _translate_batch_argos_offline(
 
 
 # ---------------------------------------------------------------------------
+# Provider 4 & 5: OpenAI GPT & DeepSeek (ported from LonaRPG-Translate-main!)
+# Works for ANY source -> target language pair with shield_v5 tag separation.
+# ---------------------------------------------------------------------------
+
+
+def _llm_lang_label(code: str) -> str:
+    c = str(code or "").strip().lower().replace("_", "-")
+    if not c or c == "auto":
+        return _LLM_LANG_NAMES["auto"]
+    return _LLM_LANG_NAMES.get(c) or _LLM_LANG_NAMES.get(c.split("-")[0]) or c.upper()
+
+
+def _build_llm_system_prompt(source_lang: str, target_lang: str) -> str:
+    src_lbl = _llm_lang_label(source_lang)
+    tgt_lbl = _llm_lang_label(target_lang)
+    src_clause = (
+        "Identifique automaticamente o idioma de origem de cada segmento"
+        if (not source_lang or source_lang == "auto")
+        else f"O idioma de origem é {src_lbl}"
+    )
+    return (
+        f"Você é um tradutor profissional especializado em legendas de cursos e aulas.\n"
+        f"{src_clause} e traduza com naturalidade e precisão técnica para {tgt_lbl}.\n\n"
+        "REGRAS OBRIGATÓRIAS:\n"
+        "1. Você receberá listas JSON numeradas no formato [N] [\"seg1\",\"seg2\",...]\n"
+        "2. Responda APENAS com as listas traduzidas no mesmo formato [N] [\"trad1\",\"trad2\",...], uma por linha\n"
+        "3. Mantenha EXATAMENTE o mesmo número de itens e a mesma ordem em cada lista\n"
+        "4. Preserve nomes próprios, termos técnicos, comandos de código e pontuação especial\n"
+        "5. NÃO adicione explicações, comentários, cabeçalhos ou markdown fora das linhas [N] [...]\n"
+        "6. Mantenha concisão natural adequada para leitura em legenda de vídeo."
+    )
+
+
+def _format_llm_http_error(provider_label: str, status_code: int, err_body: str) -> str:
+    msg = err_body[:300]
+    try:
+        parsed = json.loads(err_body)
+        err_obj = parsed.get("error") or {}
+        if isinstance(err_obj, dict) and err_obj.get("message"):
+            msg = str(err_obj["message"])
+    except (ValueError, TypeError):
+        pass
+    if status_code == 401:
+        return f"Chave da API {provider_label} inválida ou revogada (HTTP 401): {msg}"
+    if status_code == 402 or "insufficient" in msg.lower() or "quota" in msg.lower() or "balance" in msg.lower():
+        return f"Saldo ou cota insuficiente na conta {provider_label} (HTTP {status_code}): {msg}"
+    if status_code == 404:
+        return f"Modelo ou endpoint {provider_label} não encontrado (HTTP 404): {msg}"
+    if status_code == 429:
+        return f"Limite de requisições da API {provider_label} atingido (HTTP 429): {msg}"
+    return f"{provider_label} HTTP {status_code}: {msg}"
+
+
+def _parse_llm_batch_response(content: str, expected_count: int) -> dict[int, list[str]]:
+    """Parse LonaRPG ``[N] ["trad1","trad2",...]`` lines, tolerating optional markdown code fences."""
+    cleaned = (content or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cleaned)
+        cleaned = re.sub(r"\n?```\s*$", "", cleaned).strip()
+
+    parsed: dict[int, list[str]] = {}
+    for line in cleaned.splitlines():
+        s = line.strip()
+        m = re.match(r"^\[(\d+)\]\s*(\[.*\])\s*$", s)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        if 0 <= idx < expected_count:
+            try:
+                arr = json.loads(m.group(2))
+                if isinstance(arr, list):
+                    parsed[idx] = [str(x) if x is not None else "" for x in arr]
+            except (ValueError, TypeError):
+                continue
+
+    # Fallback: single JSON list of lists or flat list when expected_count == 1
+    if not parsed and expected_count >= 1:
+        try:
+            raw_json = json.loads(cleaned)
+            if isinstance(raw_json, list):
+                if expected_count == 1 and all(not isinstance(x, list) for x in raw_json):
+                    parsed[0] = [str(x) if x is not None else "" for x in raw_json]
+                elif len(raw_json) == expected_count and all(isinstance(x, list) for x in raw_json):
+                    for idx, arr in enumerate(raw_json):
+                        parsed[idx] = [str(x) if x is not None else "" for x in arr]
+        except (ValueError, TypeError):
+            pass
+
+    return parsed
+
+
+def _call_llm_chat_completions(
+    batch_segments: list[list[str]],
+    *,
+    provider_label: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    source_lang: str,
+    target_lang: str,
+    timeout: int = 90,
+    cancel_check: Callable[[], bool] | None = None,
+) -> dict[int, list[str]]:
+    """Call an OpenAI-compatible chat/completions endpoint (OpenAI GPT or DeepSeek)."""
+    sys_prompt = _build_llm_system_prompt(source_lang, target_lang)
+    items = [f"[{i}] {json.dumps(segs, ensure_ascii=False)}" for i, segs in enumerate(batch_segments)]
+    user_msg = (
+        f"Traduza cada lista numerada abaixo para {_llm_lang_label(target_lang)}.\n"
+        "Responda APENAS no formato [N] [\"trad1\",\"trad2\",...] — "
+        "mesma quantidade de elementos, mesma ordem, um por linha.\n\n"
+        + "\n\n".join(items)
+    )
+
+    is_reasoner = "reasoner" in (model or "").lower() or (model or "").lower().startswith("o1") or (model or "").lower().startswith("o3")
+    payload: dict = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_msg},
+        ],
+        "max_tokens": 8192 if is_reasoner else 4096,
+    }
+    if not is_reasoner:
+        payload["temperature"] = 0.25
+
+    data_bytes = json.dumps(payload).encode("utf-8")
+    req = Request(
+        base_url,
+        data=data_bytes,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+
+    last_exc: Exception | None = None
+    for attempt in range(1, _LLM_MAX_RETRIES + 1):
+        if cancel_check and cancel_check():
+            raise InterruptedError("Tradução cancelada pelo administrador.")
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = body.get("choices") or []
+            if not choices:
+                raise RuntimeError(f"Resposta vazia da API {provider_label}.")
+            content = str((choices[0].get("message") or {}).get("content") or "").strip()
+            if not content:
+                raise RuntimeError(f"Conteúdo vazio retornado pela API {provider_label}.")
+            return _parse_llm_batch_response(content, len(batch_segments))
+        except InterruptedError:
+            raise
+        except HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            formatted = _format_llm_http_error(provider_label, exc.code, err_body)
+            if exc.code in {429, 500, 502, 503, 504} and attempt < _LLM_MAX_RETRIES:
+                last_exc = RuntimeError(formatted)
+                wait_s = 3.0 * attempt
+                end = time.monotonic() + wait_s
+                while time.monotonic() < end:
+                    if cancel_check and cancel_check():
+                        raise InterruptedError("Tradução cancelada pelo administrador.")
+                    time.sleep(0.25)
+                continue
+            raise RuntimeError(formatted) from exc
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            last_exc = RuntimeError(f"Falha na chamada {provider_label}: {exc}")
+            if attempt < _LLM_MAX_RETRIES:
+                wait_s = 2.5 * attempt
+                end = time.monotonic() + wait_s
+                while time.monotonic() < end:
+                    if cancel_check and cancel_check():
+                        raise InterruptedError("Tradução cancelada pelo administrador.")
+                    time.sleep(0.25)
+                continue
+            raise last_exc from exc
+
+    raise last_exc or RuntimeError(f"Falha desconhecida ao chamar {provider_label}.")
+
+
+def _translate_batch_llm(
+    texts: list[str],
+    source_lang: str,
+    target_lang: str,
+    *,
+    provider: str,
+    api_key: str,
+    model: str = "",
+    base_url: str = "",
+    cancel_check: Callable[[], bool] | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+) -> list[str]:
+    """Translate SRT cues via OpenAI GPT or DeepSeek using LonaRPG shield_v5 tag separation."""
+    if not texts:
+        return []
+
+    is_deepseek = provider == "deepseek"
+    provider_label = "DeepSeek" if is_deepseek else "OpenAI GPT"
+    eff_url = base_url or (DEEPSEEK_BASE_URL if is_deepseek else OPENAI_BASE_URL)
+    eff_model = (model or ("deepseek-chat" if is_deepseek else "gpt-4o-mini")).strip()
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        env_var = "DEEPSEEK_API_KEY" if is_deepseek else "OPENAI_API_KEY"
+        raise ValueError(f"Configure a chave da API {provider_label} ({env_var}) antes de usar este motor.")
+
+    src = _normalize_lang_code(source_lang)
+    tgt = _normalize_lang_code(target_lang)
+    if not tgt or tgt == "auto":
+        raise ValueError("Selecione um idioma de destino válido para traduzir.")
+
+    # True LonaRPG shield_v5 segmentation: inline tags NEVER enter the LLM!
+    segmented: list[list[tuple[bool, str]]] = []
+    translatable_lists: list[list[str]] = []
+    translatable_pos: list[list[int]] = []
+    for txt in texts:
+        parts = _split_inline_tags(txt)
+        segmented.append(parts)
+        segs: list[str] = []
+        pos_list: list[int] = []
+        for pidx, (is_tag, chunk) in enumerate(parts):
+            if not is_tag and chunk.strip():
+                segs.append(chunk.strip())
+                pos_list.append(pidx)
+        translatable_lists.append(segs)
+        translatable_pos.append(pos_list)
+
+    results = list(texts)
+    work_indices = [i for i, segs in enumerate(translatable_lists) if segs]
+    total = max(1, len(work_indices))
+    cursor = 0
+
+    while cursor < len(work_indices):
+        if cancel_check and cancel_check():
+            raise InterruptedError("Tradução cancelada pelo administrador.")
+
+        batch_orig_idxs: list[int] = []
+        batch_segs: list[list[str]] = []
+        char_acc = 0
+        while cursor < len(work_indices) and len(batch_orig_idxs) < _LLM_BATCH_SIZE:
+            orig_i = work_indices[cursor]
+            segs = translatable_lists[orig_i]
+            cost = sum(len(s) for s in segs) + 8
+            if batch_orig_idxs and char_acc + cost > _LLM_MAX_BATCH_CHARS:
+                break
+            batch_orig_idxs.append(orig_i)
+            batch_segs.append(segs)
+            char_acc += cost
+            cursor += 1
+
+        parsed_map = _call_llm_chat_completions(
+            batch_segs,
+            provider_label=provider_label,
+            base_url=eff_url,
+            api_key=clean_key,
+            model=eff_model,
+            source_lang=src,
+            target_lang=tgt,
+            cancel_check=cancel_check,
+        )
+
+        for local_i, orig_i in enumerate(batch_orig_idxs):
+            expected_segs = translatable_lists[orig_i]
+            translated_segs = parsed_map.get(local_i)
+
+            # Retry individually if the batch omitted this cue or changed segment count
+            if not translated_segs or len(translated_segs) != len(expected_segs):
+                single_map = _call_llm_chat_completions(
+                    [expected_segs],
+                    provider_label=provider_label,
+                    base_url=eff_url,
+                    api_key=clean_key,
+                    model=eff_model,
+                    source_lang=src,
+                    target_lang=tgt,
+                    cancel_check=cancel_check,
+                )
+                translated_segs = single_map.get(0)
+
+            if not translated_segs:
+                raise RuntimeError(
+                    f"A API {provider_label} retornou resposta incompleta para a legenda #{orig_i + 1}."
+                )
+
+            # Reassemble exact original whitespace & tags (shield_v5)
+            parts_copy = list(segmented[orig_i])
+            for seg_i, pidx in enumerate(translatable_pos[orig_i]):
+                orig_raw = parts_copy[pidx][1]
+                lead = orig_raw[: len(orig_raw) - len(orig_raw.lstrip())]
+                trail = orig_raw[len(orig_raw.rstrip()) :]
+                rep = translated_segs[seg_i].strip() if seg_i < len(translated_segs) and translated_segs[seg_i].strip() else orig_raw.strip()
+                parts_copy[pidx] = (False, f"{lead}{rep}{trail}")
+            results[orig_i] = "".join(ch for _, ch in parts_copy)
+
+        if progress_cb:
+            progress_cb(min(95.0, (cursor / total) * 90.0))
+
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Provider Smoke Test & High-level SRT Translation
 # ---------------------------------------------------------------------------
 
@@ -1739,6 +2077,10 @@ def test_translation_provider(
     source_lang: str = "en",
     target_lang: str = "pt",
     google_api_key: str = "",
+    openai_api_key: str = "",
+    openai_model: str = "gpt-4o-mini",
+    deepseek_api_key: str = "",
+    deepseek_model: str = "deepseek-chat",
 ) -> dict:
     """Run a quick live translation smoke test for the selected provider."""
     samples = {
@@ -1761,6 +2103,24 @@ def test_translation_provider(
             out = _translate_batch_google_free([sample], norm_src, target_lang)[0]
         elif provider == "argos_offline":
             out = _translate_batch_argos_offline([sample], norm_src, target_lang)[0]
+        elif provider == "openai_gpt":
+            out = _translate_batch_llm(
+                [sample],
+                norm_src,
+                target_lang,
+                provider="openai_gpt",
+                api_key=openai_api_key,
+                model=openai_model or "gpt-4o-mini",
+            )[0]
+        elif provider == "deepseek":
+            out = _translate_batch_llm(
+                [sample],
+                norm_src,
+                target_lang,
+                provider="deepseek",
+                api_key=deepseek_api_key,
+                model=deepseek_model or "deepseek-chat",
+            )[0]
         else:
             return {"ok": False, "provider": provider, "error": f"Provedor inválido: {provider}"}
         return {
@@ -1791,6 +2151,10 @@ def translate_srt_content(
     target_lang: str = "pt",
     provider: str = "argos_offline",
     google_api_key: str = "",
+    openai_api_key: str = "",
+    openai_model: str = "gpt-4o-mini",
+    deepseek_api_key: str = "",
+    deepseek_model: str = "deepseek-chat",
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> tuple[str, int]:
@@ -1814,6 +2178,28 @@ def translate_srt_content(
     elif provider == "argos_offline":
         translated = _translate_batch_argos_offline(
             cue_texts, eff_source, target_lang, cancel_check=cancel_check, progress_cb=progress_cb
+        )
+    elif provider == "openai_gpt":
+        translated = _translate_batch_llm(
+            cue_texts,
+            eff_source,
+            target_lang,
+            provider="openai_gpt",
+            api_key=openai_api_key,
+            model=openai_model or "gpt-4o-mini",
+            cancel_check=cancel_check,
+            progress_cb=progress_cb,
+        )
+    elif provider == "deepseek":
+        translated = _translate_batch_llm(
+            cue_texts,
+            eff_source,
+            target_lang,
+            provider="deepseek",
+            api_key=deepseek_api_key,
+            model=deepseek_model or "deepseek-chat",
+            cancel_check=cancel_check,
+            progress_cb=progress_cb,
         )
     else:
         raise ValueError(f"Provedor de tradução inválido: {provider}")
@@ -1854,6 +2240,10 @@ def translate_lesson_srt(
     target_lang: str = "pt",
     provider: str = "argos_offline",
     google_api_key: str = "",
+    openai_api_key: str = "",
+    openai_model: str = "gpt-4o-mini",
+    deepseek_api_key: str = "",
+    deepseek_model: str = "deepseek-chat",
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> dict:
@@ -1921,6 +2311,10 @@ def translate_lesson_srt(
         target_lang=clean_target,
         provider=provider,
         google_api_key=google_api_key,
+        openai_api_key=openai_api_key,
+        openai_model=openai_model,
+        deepseek_api_key=deepseek_api_key,
+        deepseek_model=deepseek_model,
         cancel_check=cancel_check,
         progress_cb=progress_cb,
     )

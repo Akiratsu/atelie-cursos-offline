@@ -32,6 +32,13 @@ _ACTIVE_JOB_ID: int | None = None
 _RECENT_DURATIONS: list[float] = []
 
 
+_VALID_PROVIDERS = {"argos_offline", "google_free", "google_official", "openai_gpt", "deepseek"}
+
+
+def _mask_secret(raw_key: str) -> str:
+    return f"••••{raw_key[-4:]}" if len(raw_key) >= 4 else ("••••" if raw_key else "")
+
+
 def get_subtitle_settings(connection, include_secret: bool = False) -> dict:
     rows = {
         r["key"]: r["value"]
@@ -40,10 +47,11 @@ def get_subtitle_settings(connection, include_secret: bool = False) -> dict:
     configured_exe = rows.get("autosubs_exe_path", "").strip()
     detected_exe = detect_autosubs_exe(configured_exe)
     provider = rows.get("subtitle_translate_provider", "google_free")
-    if provider not in {"argos_offline", "google_free", "google_official"}:
+    if provider not in _VALID_PROVIDERS:
         provider = "google_free"
-    raw_key = rows.get("google_translate_api_key", "")
-    masked = f"••••{raw_key[-4:]}" if len(raw_key) >= 4 else ("••••" if raw_key else "")
+    raw_google_key = rows.get("google_translate_api_key", "")
+    raw_openai_key = rows.get("openai_api_key", "")
+    raw_deepseek_key = rows.get("deepseek_api_key", "")
     res = {
         "autosubs_exe_path": configured_exe,
         "autosubs_detected_path": detected_exe,
@@ -51,11 +59,19 @@ def get_subtitle_settings(connection, include_secret: bool = False) -> dict:
         "autosubs_model": rows.get("autosubs_model", "small") or "small",
         "autosubs_lang": rows.get("autosubs_lang", "auto") or "auto",
         "subtitle_translate_provider": provider,
-        "google_translate_api_key_set": bool(raw_key),
-        "google_translate_api_key_hint": masked,
+        "google_translate_api_key_set": bool(raw_google_key),
+        "google_translate_api_key_hint": _mask_secret(raw_google_key),
+        "openai_api_key_set": bool(raw_openai_key),
+        "openai_api_key_hint": _mask_secret(raw_openai_key),
+        "openai_model": rows.get("openai_model", "gpt-4o-mini") or "gpt-4o-mini",
+        "deepseek_api_key_set": bool(raw_deepseek_key),
+        "deepseek_api_key_hint": _mask_secret(raw_deepseek_key),
+        "deepseek_model": rows.get("deepseek_model", "deepseek-chat") or "deepseek-chat",
     }
     if include_secret:
-        res["google_translate_api_key"] = raw_key
+        res["google_translate_api_key"] = raw_google_key
+        res["openai_api_key"] = raw_openai_key
+        res["deepseek_api_key"] = raw_deepseek_key
     return res
 
 
@@ -65,8 +81,10 @@ def save_subtitle_settings(connection, data: dict) -> dict:
         "autosubs_model": str(data.get("autosubs_model") or "small").strip() or "small",
         "autosubs_lang": str(data.get("autosubs_lang") or "auto").strip() or "auto",
         "subtitle_translate_provider": str(data.get("subtitle_translate_provider") or "google_free").strip(),
+        "openai_model": str(data.get("openai_model") or "gpt-4o-mini").strip() or "gpt-4o-mini",
+        "deepseek_model": str(data.get("deepseek_model") or "deepseek-chat").strip() or "deepseek-chat",
     }
-    if mapping["subtitle_translate_provider"] not in {"argos_offline", "google_free", "google_official"}:
+    if mapping["subtitle_translate_provider"] not in _VALID_PROVIDERS:
         mapping["subtitle_translate_provider"] = "google_free"
     for k, v in mapping.items():
         if k in data:
@@ -75,14 +93,19 @@ def save_subtitle_settings(connection, data: dict) -> dict:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (k, v),
             )
-    if data.get("clear_google_translate_api_key"):
-        connection.execute("DELETE FROM platform_settings WHERE key='google_translate_api_key'")
-    elif data.get("google_translate_api_key"):
-        connection.execute(
-            "INSERT INTO platform_settings(key, value) VALUES('google_translate_api_key', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (str(data["google_translate_api_key"]).strip(),),
-        )
+    for key_field, clear_field in (
+        ("google_translate_api_key", "clear_google_translate_api_key"),
+        ("openai_api_key", "clear_openai_api_key"),
+        ("deepseek_api_key", "clear_deepseek_api_key"),
+    ):
+        if data.get(clear_field):
+            connection.execute("DELETE FROM platform_settings WHERE key=?", (key_field,))
+        elif data.get(key_field):
+            connection.execute(
+                "INSERT INTO platform_settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key_field, str(data[key_field]).strip()),
+            )
     return get_subtitle_settings(connection)
 
 
@@ -188,6 +211,10 @@ def _process_single_job(
             target_lang=job_row["target_lang"] or "pt",
             provider=job_row["provider"] or settings["subtitle_translate_provider"],
             google_api_key=settings.get("google_translate_api_key", ""),
+            openai_api_key=settings.get("openai_api_key", ""),
+            openai_model=settings.get("openai_model", "gpt-4o-mini"),
+            deepseek_api_key=settings.get("deepseek_api_key", ""),
+            deepseek_model=settings.get("deepseek_model", "deepseek-chat"),
             cancel_check=_is_cancelled,
             progress_cb=_update_progress,
         )

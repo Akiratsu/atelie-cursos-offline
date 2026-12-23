@@ -110,6 +110,8 @@ from subtitle_jobs import (
 )
 from subtitle_translator import (
     ARGOS_REPO_URL,
+    DEEPSEEK_MODELS,
+    OPENAI_MODELS,
     SUPPORTED_LANGUAGES,
     build_student_subtitle_tracks,
     delete_lesson_subtitle_track,
@@ -4593,6 +4595,8 @@ def api_subtitle_settings():
     return jsonify(
         settings=settings,
         autosubs_models=AUTOSUBS_MODELS,
+        openai_models=OPENAI_MODELS,
+        deepseek_models=DEEPSEEK_MODELS,
         languages=SUPPORTED_LANGUAGES,
         autosubs_releases_url=AUTOSUBS_RELEASES_URL,
         argos_repo_url=ARGOS_REPO_URL,
@@ -4619,11 +4623,19 @@ def api_subtitle_test_translator():
     if source_lang == "auto":
         source_lang = "en" if target_lang != "en" else "pt"
     api_key = _field(data, "google_translate_api_key") or settings.get("google_translate_api_key", "")
+    openai_api_key = _field(data, "openai_api_key") or settings.get("openai_api_key", "")
+    openai_model = _field(data, "openai_model") or settings.get("openai_model", "gpt-4o-mini")
+    deepseek_api_key = _field(data, "deepseek_api_key") or settings.get("deepseek_api_key", "")
+    deepseek_model = _field(data, "deepseek_model") or settings.get("deepseek_model", "deepseek-chat")
     result = test_translation_provider(
         provider,
         source_lang=source_lang,
         target_lang=target_lang,
         google_api_key=api_key,
+        openai_api_key=openai_api_key,
+        openai_model=openai_model,
+        deepseek_api_key=deepseek_api_key,
+        deepseek_model=deepseek_model,
     )
     return jsonify(**result)
 

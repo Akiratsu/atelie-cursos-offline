@@ -377,7 +377,12 @@ export interface BackupRestoreResult {
   course_ids: number[];
 }
 
-export type SubtitleTranslateProvider = 'argos_offline' | 'google_free' | 'google_official';
+export type SubtitleTranslateProvider =
+  | 'argos_offline'
+  | 'google_free'
+  | 'google_official'
+  | 'openai_gpt'
+  | 'deepseek';
 
 export interface SubtitleStudioSettings {
   autosubs_exe_path: string;
@@ -388,6 +393,12 @@ export interface SubtitleStudioSettings {
   subtitle_translate_provider: SubtitleTranslateProvider;
   google_translate_api_key_set: boolean;
   google_translate_api_key_hint: string;
+  openai_api_key_set?: boolean;
+  openai_api_key_hint?: string;
+  openai_model?: string;
+  deepseek_api_key_set?: boolean;
+  deepseek_api_key_hint?: string;
+  deepseek_model?: string;
 }
 
 export interface ArgosPackageInfo {
