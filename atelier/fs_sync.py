@@ -460,6 +460,48 @@ def _move_file_into(src: Path, dest: Path) -> Path:
     return dest_clean
 
 
+EXTERNAL_SHADOW_DIR_NAME = "_Externos"
+
+
+def is_external_folder(
+    path: Path | str | None,
+    connection,
+    data_dir: Path,
+    media_dir: Path | None = None,
+) -> bool:
+    """Return True when ``path`` sits outside both the configured Acervo root and internal media dir."""
+    if not path:
+        return False
+    raw = str(path).strip()
+    if not raw:
+        return False
+    resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir or (Path(data_dir) / "arquivos")))))
+    acervo_root = get_acervo_root(connection, data_dir, resolved_media)
+    return not is_under_dir(raw, acervo_root) and not is_under_dir(raw, resolved_media)
+
+
+def get_external_course_shadow_dir(
+    connection,
+    course_id: int,
+    data_dir: Path,
+    media_dir: Path | None = None,
+    *,
+    create: bool = False,
+) -> Path | None:
+    """Return the writable Acervo shadow folder for a course whose files sit outside Acervo."""
+    crow = connection.execute("SELECT id, title, uid FROM courses WHERE id=?", (course_id,)).fetchone()
+    if not crow:
+        return None
+    resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir or (Path(data_dir) / "arquivos")))))
+    acervo_root = get_acervo_root(connection, data_dir, resolved_media)
+    uid_short = re.sub(r"[^a-zA-Z0-9]", "", str(crow["uid"] or ""))[:8] or f"c{int(course_id)}"
+    slug = _sanitize_fs_name(crow["title"] or f"Curso {course_id}", f"Curso {course_id}")[:60].strip(". ")
+    shadow = acervo_root / EXTERNAL_SHADOW_DIR_NAME / f"{slug} [{uid_short}]"
+    if create:
+        os.makedirs(win_long_path(shadow), exist_ok=True)
+    return shadow
+
+
 def get_acervo_root(connection, data_dir: Path, media_dir: Path | None = None) -> Path:
     resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir or (Path(data_dir) / "arquivos")))))
     row = connection.execute("SELECT value FROM platform_settings WHERE key='acervo_root'").fetchone()
@@ -1066,6 +1108,11 @@ def materialize_lesson_media_to_explorer(
 
     stem_for_siblings = active_video.stem if active_video else target_stem
     sub_dir = active_video.parent if active_video else target_dir
+    if active_video and is_external_folder(active_video.parent, connection, data_dir, media_dir):
+        # Never write generated/materialized subtitle files into an external folder outside Acervo!
+        shadow_sub_dir = get_external_course_shadow_dir(connection, crow["id"], data_dir, media_dir, create=True)
+        if shadow_sub_dir is not None:
+            sub_dir = shadow_sub_dir
     transcript_txt = (lrow["transcript"] or "").strip()
     if transcript_txt:
         existing_sub = (
@@ -1753,6 +1800,16 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
     course_dir = infer_course_source_folder(connection, course_id, resolved_media)
     if not course_dir:
         return None
+    # Keep manifests and exported assets strictly inside Acervo for external course folders
+    manifest_dir = course_dir
+    try:
+        from app_state import DATA as _APP_DATA
+        if is_external_folder(course_dir, connection, _APP_DATA, resolved_media):
+            shadow = get_external_course_shadow_dir(connection, course_id, _APP_DATA, resolved_media, create=True)
+            if shadow is not None:
+                manifest_dir = shadow
+    except Exception:
+        pass
 
     trail_row = connection.execute("SELECT * FROM trails WHERE id=?", (course_row["trail_id"],)).fetchone()
     modules = connection.execute(
@@ -1782,8 +1839,8 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
             }
         )
 
-    cover_rel = _export_asset_to_folder(course_row["cover"], course_dir, "course_cover", resolved_media)
-    hcover_rel = _export_asset_to_folder(course_row["horizontal_cover"], course_dir, "course_hcover", resolved_media)
+    cover_rel = _export_asset_to_folder(course_row["cover"], manifest_dir, "course_cover", resolved_media)
+    hcover_rel = _export_asset_to_folder(course_row["horizontal_cover"], manifest_dir, "course_hcover", resolved_media)
 
     sessoes_data = []
     for m in modules:
@@ -1793,7 +1850,7 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
                 topics = []
         except ValueError:
             topics = []
-        m_cover_rel = _export_asset_to_folder(m["cover"], course_dir, f"module_{m['id']}_cover", resolved_media)
+        m_cover_rel = _export_asset_to_folder(m["cover"], manifest_dir, f"module_{m['id']}_cover", resolved_media)
         m_folder_rel = _safe_rel_path(m["source_folder"], course_dir)
         sessoes_data.append(
             {
@@ -1980,7 +2037,7 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
-    target = course_dir / "_curso_meta.json"
+    target = manifest_dir / "_curso_meta.json"
     _atomic_write_json(target, manifest)
     return target
 
@@ -1995,9 +2052,20 @@ def write_formation_manifest(connection, formation_id: int, media_dir: Path | No
     fdir = infer_formation_source_folder(connection, formation_id, resolved_media)
     if not fdir:
         return None
+    manifest_fdir = fdir
+    try:
+        from app_state import DATA as _APP_DATA
+        if is_external_folder(fdir, connection, _APP_DATA, resolved_media):
+            acervo_root = get_acervo_root(connection, _APP_DATA, resolved_media)
+            f_uid_short = re.sub(r"[^a-zA-Z0-9]", "", str(frow["uid"] or ""))[:8] or f"f{int(formation_id)}"
+            f_slug = _sanitize_fs_name(frow["title"] or f"Formacao {formation_id}", f"Formacao {formation_id}")[:60].strip(". ")
+            manifest_fdir = acervo_root / EXTERNAL_SHADOW_DIR_NAME / f"Formacao - {f_slug} [{f_uid_short}]"
+            os.makedirs(win_long_path(manifest_fdir), exist_ok=True)
+    except Exception:
+        pass
 
-    cover_rel = _export_asset_to_folder(frow["cover"], fdir, "formation_cover", resolved_media)
-    mobile_rel = _export_asset_to_folder(frow["mobile_cover"], fdir, "formation_mobile_cover", resolved_media)
+    cover_rel = _export_asset_to_folder(frow["cover"], manifest_fdir, "formation_cover", resolved_media)
+    mobile_rel = _export_asset_to_folder(frow["mobile_cover"], manifest_fdir, "formation_mobile_cover", resolved_media)
 
     catalog_trails = connection.execute(
         "SELECT * FROM trails WHERE formation=? AND kind='catalog' ORDER BY position, id",
@@ -2005,7 +2073,7 @@ def write_formation_manifest(connection, formation_id: int, media_dir: Path | No
     ).fetchall()
     grupos_data = []
     for tr in catalog_trails:
-        tr_cover = _export_asset_to_folder(tr["cover"], fdir, f"grupo_{tr['id']}_cover", resolved_media)
+        tr_cover = _export_asset_to_folder(tr["cover"], manifest_fdir, f"grupo_{tr['id']}_cover", resolved_media)
         courses = connection.execute(
             "SELECT id, uid, title, source_folder, position FROM courses WHERE trail_id=? ORDER BY position, id",
             (tr["id"],),
@@ -2040,7 +2108,7 @@ def write_formation_manifest(connection, formation_id: int, media_dir: Path | No
     ).fetchall()
     trilhas_data = []
     for gt in guided_trails:
-        gt_cover = _export_asset_to_folder(gt["cover"], fdir, f"trilha_{gt['id']}_cover", resolved_media)
+        gt_cover = _export_asset_to_folder(gt["cover"], manifest_fdir, f"trilha_{gt['id']}_cover", resolved_media)
         sections = connection.execute(
             "SELECT * FROM trail_sections WHERE trail_id=? ORDER BY position, id",
             (gt["id"],),
@@ -2105,7 +2173,7 @@ def write_formation_manifest(connection, formation_id: int, media_dir: Path | No
         "trilhas_guiadas": trilhas_data,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    target = fdir / "_formacao_meta.json"
+    target = manifest_fdir / "_formacao_meta.json"
     _atomic_write_json(target, manifest)
     return target
 

@@ -64,7 +64,9 @@ from fs_sync import (
     ensure_topic_folder,
     flush_course_manifest_sync,
     get_acervo_root,
+    get_external_course_shadow_dir,
     infer_course_source_folder,
+    is_external_folder,
     is_under_dir,
     list_acervo_trash,
     materialize_lesson_media_to_explorer,
@@ -260,6 +262,18 @@ def _parse_tasks_input(data):
     return serialize_tasks(None, fallback_txt)
 
 
+def _lesson_shadow_dir(connection, lesson_row, course_dir=None, *, create: bool = False):
+    if not lesson_row:
+        return None
+    cid = int(lesson_row["course"])
+    cdir = course_dir if course_dir is not None else infer_course_source_folder(connection, cid, MEDIA)
+    vpath = (lesson_row["video"] or "").strip()
+    is_ext = is_external_folder(vpath, connection, DATA, MEDIA) or is_external_folder(cdir, connection, DATA, MEDIA)
+    if not is_ext:
+        return None
+    return get_external_course_shadow_dir(connection, cid, DATA, MEDIA, create=create)
+
+
 def _serialize_lesson(row, resources=None, jobs_list=None, course_dir=None):
     prompts = parse_prompts(row)
     tasks_items = parse_tasks(row)
@@ -268,8 +282,9 @@ def _serialize_lesson(row, resources=None, jobs_list=None, course_dir=None):
     except (TypeError, ValueError):
         links = []
     video_path = row["video"] or ""
-    sub_tracks = detect_lesson_subtitle_tracks(row, course_dir=course_dir)
-    has_sub_tracks = any(t["ext"] in {".srt", ".vtt", ".txt"} for t in sub_tracks)
+    shadow_dir = _lesson_shadow_dir(db(), row, course_dir=course_dir, create=False)
+    sub_tracks = detect_lesson_subtitle_tracks(row, course_dir=course_dir, shadow_dir=shadow_dir)
+    has_sub_tracks = any(t["ext"] in {".srt", ".vtt", ".txt", ".idx"} for t in sub_tracks)
     return {
         "id": row["id"],
         "course": row["course"],
@@ -2176,7 +2191,7 @@ def api_import_folder():
                     c_fresh_row = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
                     copied_tagged = 0
                     for sub_src in find_all_matching_transcripts(video_path, root=root_hint):
-                        if sub_src.suffix.lower() in {".srt", ".vtt"} and fs_is_file(sub_src):
+                        if sub_src.suffix.lower() in {".srt", ".vtt", ".idx"} and fs_is_file(sub_src):
                             try:
                                 with open(win_long_path(sub_src), "rb") as s_fh:
                                     dest_sub = save_lesson_subtitle_track_file(
@@ -2533,8 +2548,9 @@ def api_create_lesson(course_id):
                         "INSERT INTO resources(lesson, title, path, uid) VALUES(?, ?, ?, ?)",
                         (lesson_id, res_title, target, uuid4().hex),
                     )
+            _sub_shadow = _lesson_shadow_dir(connection, lesson_row_new, create=True)
             for raw_bytes, sub_name in uploaded_subs:
-                save_lesson_subtitle_track_file(lesson_row_new, course_row_cur, MEDIA, raw_bytes, sub_name, lang_hint=subtitle_lang)
+                save_lesson_subtitle_track_file(lesson_row_new, course_row_cur, MEDIA, raw_bytes, sub_name, lang_hint=subtitle_lang, output_dir=_sub_shadow)
             write_course_manifest(connection, course_id, media_dir=MEDIA)
         return jsonify(ok=True, id=lesson_id), 201
     except (OSError, ValueError) as exc:
@@ -2780,8 +2796,9 @@ def api_update_lesson(lesson_id):
                     (lesson_id, res_title, target, uuid4().hex),
                 )
 
+            _sub_shadow = _lesson_shadow_dir(connection, lesson_row_cur, create=True)
             for raw_bytes, sub_name in uploaded_subs:
-                save_lesson_subtitle_track_file(lesson_row_cur, course_row_cur, MEDIA, raw_bytes, sub_name, lang_hint=subtitle_lang)
+                save_lesson_subtitle_track_file(lesson_row_cur, course_row_cur, MEDIA, raw_bytes, sub_name, lang_hint=subtitle_lang, output_dir=_sub_shadow)
             write_course_manifest(connection, row["course"], media_dir=MEDIA)
 
         return jsonify(ok=True, id=lesson_id)
@@ -2815,7 +2832,13 @@ def api_delete_lesson(lesson_id):
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         cdir = infer_course_source_folder(connection, row["course"], MEDIA)
-        sub_files = [t["path"] for t in detect_lesson_subtitle_tracks(row, course_dir=cdir)]
+        sdir = _lesson_shadow_dir(connection, row, course_dir=cdir, create=False)
+        # Never delete/quarantine subtitle files living in an external folder outside Acervo
+        sub_files = [
+            t["path"]
+            for t in detect_lesson_subtitle_tracks(row, course_dir=cdir, shadow_dir=sdir)
+            if not t.get("external")
+        ]
         candidates = delete_lesson_records(connection, lesson_id)
         cleanup_orphaned_media(connection, candidates)
         quarantine_acervo_item(
@@ -3617,7 +3640,8 @@ def api_student_lesson(lesson_id):
     ).fetchone()[0]
 
     course_dir = infer_course_source_folder(db(), course_row["id"], MEDIA)
-    subtitle_tracks = build_student_subtitle_tracks(row, course_dir=course_dir)
+    student_shadow_dir = _lesson_shadow_dir(db(), row, course_dir=course_dir, create=False)
+    subtitle_tracks = build_student_subtitle_tracks(row, course_dir=course_dir, shadow_dir=student_shadow_dir)
     tasks_items = parse_tasks(row)
     try:
         task_answers = json.loads((study_row["task_answers"] if study_row and "task_answers" in study_row.keys() else "{}") or "{}")
@@ -4636,28 +4660,38 @@ def api_subtitle_argos_install():
 @api_root_only
 def api_subtitle_course_tree(course_id):
     course_row = get("courses", course_id)
-    course_dir = infer_course_source_folder(db(), course_id, MEDIA)
-    modules = db().execute(
+    conn = db()
+    course_dir = infer_course_source_folder(conn, course_id, MEDIA)
+    course_is_ext = is_external_folder(course_dir, conn, DATA, MEDIA)
+    course_shadow_dir = (
+        get_external_course_shadow_dir(conn, course_id, DATA, MEDIA, create=False) if course_is_ext else None
+    )
+    modules = conn.execute(
         "SELECT id, title, position FROM modules WHERE course=? ORDER BY position, id",
         (course_id,),
     ).fetchall()
-    lessons = db().execute(
+    lessons = conn.execute(
         """SELECT l.* FROM lessons l JOIN modules m ON m.id=l.module_id
            WHERE l.course=? ORDER BY m.position, m.id, l.position, l.id""",
         (course_id,),
     ).fetchall()
 
     lessons_out = []
+    any_external = course_is_ext
     for l in lessons:
         vpath = (l["video"] or "").strip()
         video_exists = bool(vpath and fs_is_file(vpath))
-        tracks = detect_lesson_subtitle_tracks(l, course_dir=course_dir)
+        l_shadow = course_shadow_dir or _lesson_shadow_dir(conn, l, course_dir=course_dir, create=False)
+        if l_shadow is not None:
+            any_external = True
+        tracks = detect_lesson_subtitle_tracks(l, course_dir=course_dir, shadow_dir=l_shadow)
         timed_tracks = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
+        idx_tracks = [t for t in tracks if t["ext"] == ".idx"]
         has_timed_db = bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", l["transcript"] or ""))
-        langs = sorted({t["lang"] for t in timed_tracks if t["lang"]})
-        if len(timed_tracks) >= 2 or any(lg == "pt" for lg in langs) and len(timed_tracks) >= 1 and len(langs) >= 1 and (len(timed_tracks) > 1 or langs == ["pt"]):
-            badge = "translated" if (len(timed_tracks) >= 2 or "pt" in langs) else "original"
-        elif timed_tracks or has_timed_db:
+        langs = sorted({t["lang"] for t in [*timed_tracks, *idx_tracks] if t["lang"]})
+        if len(timed_tracks) >= 2 or any(lg == "pt" for lg in (t["lang"] for t in timed_tracks)) and len(timed_tracks) >= 1:
+            badge = "translated" if (len(timed_tracks) >= 2 or any(t["lang"] == "pt" for t in timed_tracks)) else "original"
+        elif timed_tracks or has_timed_db or idx_tracks:
             badge = "original"
         else:
             badge = "none"
@@ -4671,6 +4705,8 @@ def api_subtitle_course_tree(course_id):
                 "video_exists": video_exists,
                 "video_name": Path(vpath).name if vpath else "",
                 "has_timed_transcript": has_timed_db or bool(timed_tracks),
+                "has_idx_subtitle": bool(idx_tracks),
+                "is_external": bool(l_shadow is not None),
                 "tracks": tracks,
                 "languages": langs,
                 "status_badge": badge,
@@ -4678,7 +4714,12 @@ def api_subtitle_course_tree(course_id):
         )
 
     return jsonify(
-        course={"id": course_row["id"], "title": course_row["title"]},
+        course={
+            "id": course_row["id"],
+            "title": course_row["title"],
+            "is_external": any_external,
+            "shadow_dir": str(course_shadow_dir) if course_shadow_dir else "",
+        },
         modules=[{"id": m["id"], "title": m["title"], "position": m["position"]} for m in modules],
         lessons=lessons_out,
     )
@@ -4692,32 +4733,40 @@ def api_subtitle_upload_lesson_track(lesson_id):
     lang_hint = _field(request.form, "lang")
     uploaded = [f for f in [*request.files.getlist("files"), request.files.get("file")] if f and f.filename]
     if not uploaded:
-        return jsonify(error="Selecione um arquivo de legenda (.srt ou .vtt)."), 400
+        return jsonify(error="Selecione um arquivo de legenda (.srt, .vtt ou .idx)."), 400
     saved_paths = []
     try:
         with db() as connection:
             materialize_lesson_media_to_explorer(connection, lesson_id, DATA, MEDIA)
             l_cur = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+            course_dir = infer_course_source_folder(connection, lesson_row["course"], MEDIA)
+            shadow_dir = _lesson_shadow_dir(connection, l_cur, course_dir=course_dir, create=True)
             first_txt = ""
             for fs in uploaded:
                 ext = Path(fs.filename).suffix.lower()
-                if ext not in {".srt", ".vtt"}:
-                    raise ValueError("Envie arquivos .srt ou .vtt válidos.")
+                if ext not in {".srt", ".vtt", ".idx"}:
+                    raise ValueError("Envie arquivos .srt, .vtt ou .idx válidos.")
                 raw_bytes = fs.read()
-                parsed_txt = read_transcript(io.BytesIO(raw_bytes))
-                if not first_txt:
-                    first_txt = parsed_txt
+                if ext in {".srt", ".vtt"}:
+                    parsed_txt = read_transcript(io.BytesIO(raw_bytes))
+                    if not first_txt:
+                        first_txt = parsed_txt
                 dest = save_lesson_subtitle_track_file(
-                    l_cur, course_row, MEDIA, raw_bytes, fs.filename, lang_hint=lang_hint
+                    l_cur,
+                    course_row,
+                    MEDIA,
+                    raw_bytes,
+                    fs.filename,
+                    lang_hint=lang_hint,
+                    output_dir=shadow_dir,
                 )
                 if dest:
                     saved_paths.append(str(dest))
             if first_txt and not (l_cur["transcript"] or "").strip():
                 connection.execute("UPDATE lessons SET transcript=? WHERE id=?", (first_txt, lesson_id))
             write_course_manifest(connection, lesson_row["course"], media_dir=MEDIA)
-            course_dir = infer_course_source_folder(connection, lesson_row["course"], MEDIA)
-            tracks = detect_lesson_subtitle_tracks(l_cur, course_dir=course_dir)
-        return jsonify(ok=True, saved=saved_paths, tracks=tracks), 201
+            tracks = detect_lesson_subtitle_tracks(l_cur, course_dir=course_dir, shadow_dir=shadow_dir)
+        return jsonify(ok=True, saved=saved_paths, tracks=tracks, saved_to_acervo=bool(shadow_dir)), 201
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 
@@ -4725,13 +4774,14 @@ def api_subtitle_upload_lesson_track(lesson_id):
 @api_bp.delete("/admin/subtitles/lesson/<int:lesson_id>/track")
 @api_root_only
 def api_subtitle_delete_lesson_track(lesson_id):
-    get("lessons", lesson_id)
+    lesson_row = get("lessons", lesson_id)
     data = _payload()
     track_path = _field(data, "track_path") or (request.args.get("track_path") or "").strip()
     track_name = _field(data, "track_name") or (request.args.get("track_name") or "").strip()
     clear_db = bool(data.get("clear_db_transcript")) or str(request.args.get("clear_db_transcript", "")).lower() in {"1", "true"}
     try:
         with db() as connection:
+            shadow_dir = _lesson_shadow_dir(connection, lesson_row, create=False)
             res = delete_lesson_subtitle_track(
                 connection,
                 lesson_id,
@@ -4739,6 +4789,7 @@ def api_subtitle_delete_lesson_track(lesson_id):
                 track_name=track_name,
                 clear_db=clear_db,
                 media_dir=MEDIA,
+                shadow_dir=shadow_dir,
             )
         return jsonify(ok=True, **res)
     except (OSError, ValueError) as exc:
@@ -4766,6 +4817,19 @@ def api_subtitle_delete_bulk():
         get("courses", course_id)
     try:
         with db() as connection:
+            shadow_dirs = {}
+            target_rows = (
+                connection.execute(
+                    f"SELECT * FROM lessons WHERE id IN ({','.join('?' for _ in lesson_ids)})",
+                    tuple(lesson_ids),
+                ).fetchall()
+                if lesson_ids
+                else connection.execute("SELECT * FROM lessons WHERE course=?", (course_id,)).fetchall()
+            )
+            for tr in target_rows:
+                cid = int(tr["course"])
+                if cid not in shadow_dirs:
+                    shadow_dirs[cid] = _lesson_shadow_dir(connection, tr, create=False)
             res = delete_subtitles_bulk(
                 connection,
                 lesson_ids=lesson_ids or None,
@@ -4774,6 +4838,7 @@ def api_subtitle_delete_bulk():
                 langs=langs,
                 clear_db=clear_db,
                 media_dir=MEDIA,
+                shadow_dirs=shadow_dirs,
             )
         return jsonify(ok=True, **res)
     except (OSError, ValueError) as exc:
@@ -4783,7 +4848,7 @@ def api_subtitle_delete_bulk():
 @api_bp.post("/admin/subtitles/lesson/<int:lesson_id>/retag")
 @api_root_only
 def api_subtitle_retag_lesson_track(lesson_id):
-    get("lessons", lesson_id)
+    lesson_row = get("lessons", lesson_id)
     data = _payload()
     track_path = _field(data, "track_path")
     track_name = _field(data, "track_name")
@@ -4791,6 +4856,7 @@ def api_subtitle_retag_lesson_track(lesson_id):
     overwrite = bool(data.get("overwrite", False))
     try:
         with db() as connection:
+            shadow_dir = _lesson_shadow_dir(connection, lesson_row, create=True)
             res = retag_lesson_subtitle_track(
                 connection,
                 lesson_id,
@@ -4799,6 +4865,7 @@ def api_subtitle_retag_lesson_track(lesson_id):
                 new_lang=new_lang,
                 overwrite=overwrite,
                 media_dir=MEDIA,
+                shadow_dir=shadow_dir,
             )
         return jsonify(ok=True, **res)
     except (OSError, ValueError) as exc:
@@ -4825,6 +4892,19 @@ def api_subtitle_retag_bulk():
         get("courses", course_id)
     try:
         with db() as connection:
+            shadow_dirs = {}
+            target_rows = (
+                connection.execute(
+                    f"SELECT * FROM lessons WHERE id IN ({','.join('?' for _ in lesson_ids)})",
+                    tuple(lesson_ids),
+                ).fetchall()
+                if lesson_ids
+                else connection.execute("SELECT * FROM lessons WHERE course=?", (course_id,)).fetchall()
+            )
+            for tr in target_rows:
+                cid = int(tr["course"])
+                if cid not in shadow_dirs:
+                    shadow_dirs[cid] = _lesson_shadow_dir(connection, tr, create=True)
             res = retag_subtitles_bulk(
                 connection,
                 lesson_ids=lesson_ids or None,
@@ -4833,6 +4913,7 @@ def api_subtitle_retag_bulk():
                 to_lang=to_lang,
                 overwrite=overwrite,
                 media_dir=MEDIA,
+                shadow_dirs=shadow_dirs,
             )
         return jsonify(ok=True, **res)
     except (OSError, ValueError) as exc:
@@ -4924,6 +5005,7 @@ def api_subtitle_enqueue():
         ).fetchall()
 
     course_dirs: dict[int, Path | None] = {}
+    shadow_dirs: dict[int, Path | None] = {}
     jobs_spec: list[dict] = []
     skipped = 0
 
@@ -4931,8 +5013,10 @@ def api_subtitle_enqueue():
         cid = l["course"]
         if cid not in course_dirs:
             course_dirs[cid] = infer_course_source_folder(conn, cid, MEDIA)
+            shadow_dirs[cid] = _lesson_shadow_dir(conn, l, course_dir=course_dirs[cid], create=False)
         cdir = course_dirs[cid]
-        tracks = detect_lesson_subtitle_tracks(l, course_dir=cdir)
+        sdir = shadow_dirs[cid]
+        tracks = detect_lesson_subtitle_tracks(l, course_dir=cdir, shadow_dir=sdir)
         timed_tracks = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
         has_timed_db = bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", l["transcript"] or ""))
 

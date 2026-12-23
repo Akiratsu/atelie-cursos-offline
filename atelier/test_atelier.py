@@ -1952,6 +1952,12 @@ class SubtitleStudioFlow(unittest.TestCase):
         fake_tr_mod = SimpleNamespace(get_installed_languages=lambda: [fake_en, fake_pt])
         fake_argos = SimpleNamespace(package=fake_pkg_mod, translate=fake_tr_mod)
 
+        # Ensure C-extension numpy isn't unloaded when patch.dict(sys.modules) exits
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            pass
+
         with patch.dict(sys.modules, {"argostranslate": fake_argos, "argostranslate.package": fake_pkg_mod, "argostranslate.translate": fake_tr_mod}):
             avail = st.list_argos_available_packages(refresh=True)
             self.assertEqual(len(avail), 1)
@@ -2029,6 +2035,18 @@ class SubtitleStudioFlow(unittest.TestCase):
             v2 = mod_dir / "02 - Prática.mp4"
             v1.write_bytes(vid_bytes)
             v2.write_bytes(vid_bytes)
+
+            # Configure Acervo root so this test exercises in-place Acervo management
+            client.patch("/api/admin/acervo/root", json={"folder": str(root / "Acervo")}, headers=headers)
+            from app import app as _flask_app
+            import app_state as _as
+            with _flask_app.app_context():
+                _as.db().execute(
+                    "INSERT INTO platform_settings(key, value) VALUES('acervo_root', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(root / "Acervo"),),
+                )
+                _as.db().commit()
 
             imp = client.post(
                 "/api/admin/courses/import-folder",
@@ -2111,9 +2129,13 @@ class SubtitleStudioFlow(unittest.TestCase):
             tree1 = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
             self.assertEqual([l["status_badge"] for l in tree1["lessons"]], ["original", "original"])
 
-            # Batch translate formation to PT via google_free (mocked GTX endpoint)
+            # Batch translate formation to PT via google_free (mocked LonaRPG batch engine)
             import subtitle_translator as st_mod
-            with patch.object(st_mod, "_google_translate_single_endpoint", lambda txt, src, tgt, **kw: f"PT: {txt}"):
+            with patch.object(
+                st_mod,
+                "_lonarpg_translate_batch_deep_translator",
+                lambda batch, src, tgt, **kw: ([f"PT: {t}" for t in batch], "", False),
+            ):
                 tr_res = client.post(
                     "/api/admin/subtitles/enqueue",
                     json={
@@ -2136,7 +2158,11 @@ class SubtitleStudioFlow(unittest.TestCase):
             self.assertIn("PT: Welcome lesson one.", pt_text)
 
             # Live smoke test endpoint (mocked)
-            with patch.object(st_mod, "_google_translate_single_endpoint", lambda txt, src, tgt, **kw: "Olá mundo"):
+            with patch.object(
+                st_mod,
+                "_lonarpg_translate_batch_deep_translator",
+                lambda batch, src, tgt, **kw: (["Olá mundo" for _ in batch], "", False),
+            ):
                 tt_res = client.post(
                     "/api/admin/subtitles/test-translator",
                     json={"provider": "google_free", "source_lang": "en", "target_lang": "pt"},
@@ -2223,6 +2249,128 @@ class SubtitleStudioFlow(unittest.TestCase):
             self.assertGreaterEqual(del_all["deleted_count"], 2)
             self.assertFalse((mod_dir / "01 - Intro.pt.srt").is_file())
             self.assertFalse((mod_dir / "02 - Prática.pt.srt").is_file())
+
+    def test_external_folder_isolation_and_idx_support(self):
+        from unittest.mock import patch
+        import subtitle_translator as st_mod
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "dados"
+            data.mkdir(parents=True, exist_ok=True)
+            acervo = data / "Acervo"
+            acervo.mkdir(parents=True, exist_ok=True)
+            _, client, headers = self._boot_client(data)
+
+            ext_course = root / "CursoExterno"
+            ext_course.mkdir(parents=True, exist_ok=True)
+            vid_bytes = self._sample_video_bytes(root)
+            (ext_course / "01 - Aula Coreana.mp4").write_bytes(vid_bytes)
+            (ext_course / "01 - Aula Coreana.en.srt").write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\nHello from external folder!\n",
+                encoding="utf-8",
+            )
+            (ext_course / "01 - Aula Coreana.idx").write_text(
+                "# VobSub index\nid: ko, index: 0\ntimestamp: 00:00:00:500, filepos: 000000000\n",
+                encoding="utf-8",
+            )
+            (ext_course / "01 - Aula Coreana.sub").write_bytes(b"\x00\x01\x02\x03")
+
+            snap_before = {p.name: p.read_bytes() for p in sorted(ext_course.iterdir())}
+
+            imp = client.post(
+                "/api/admin/courses/import-folder",
+                json={"folder": str(ext_course), "scope": "course"},
+                headers=headers,
+            )
+            self.assertEqual(imp.status_code, 201)
+            cid = client.get("/api/admin/catalog", headers=headers).get_json()["courses"][0]["id"]
+            tree = client.get(f"/api/admin/subtitles/course/{cid}", headers=headers).get_json()
+            self.assertTrue(tree["course"]["is_external"])
+            lesson = tree["lessons"][0]
+            lid = lesson["id"]
+
+            idx_track = next(t for t in lesson["tracks"] if t["ext"] == ".idx")
+            ext_srt_track = next(t for t in lesson["tracks"] if t["ext"] == ".srt")
+            self.assertEqual(idx_track["lang"], "ko")
+            self.assertTrue(idx_track["is_bitmap"])
+            self.assertTrue(idx_track["has_paired_sub"])
+            self.assertTrue(idx_track["external"])
+
+            # Translate -> saved in Acervo/_Externos
+            with patch.object(
+                st_mod,
+                "_lonarpg_translate_batch_deep_translator",
+                lambda b, s, t, **kw: (["Olá da pasta externa!"] * len(b), "", False),
+            ):
+                tr_res = client.post(
+                    "/api/admin/subtitles/enqueue",
+                    json={
+                        "kind": "translate",
+                        "lesson_id": lid,
+                        "provider": "google_free",
+                        "source_lang": "en",
+                        "target_lang": "pt",
+                        "sync": True,
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(tr_res.status_code, 201)
+
+            # Upload -> saved in Acervo/_Externos
+            up_res = client.post(
+                f"/api/admin/subtitles/lesson/{lid}/upload",
+                data={"file": (io.BytesIO(b"1\n00:00:00,000 --> 00:00:01,000\nHola!\n"), "extra.es.srt"), "lang": "es"},
+                headers=headers,
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(up_res.status_code, 201)
+
+            # Retag external -> copied into Acervo/_Externos
+            rt_res = client.post(
+                f"/api/admin/subtitles/lesson/{lid}/retag",
+                json={"track_path": ext_srt_track["path"], "new_lang": "fr"},
+                headers=headers,
+            )
+            self.assertEqual(rt_res.status_code, 200)
+            self.assertTrue(rt_res.get_json()["copied_to_acervo"])
+
+            # Delete external -> protected (400)
+            del_res = client.delete(
+                f"/api/admin/subtitles/lesson/{lid}/track",
+                json={"track_path": ext_srt_track["path"]},
+                headers=headers,
+            )
+            self.assertEqual(del_res.status_code, 400)
+
+            # Translate bitmap .idx -> explicit VobSub error
+            idx_tr = client.post(
+                "/api/admin/subtitles/enqueue",
+                json={
+                    "kind": "translate",
+                    "lesson_id": lid,
+                    "provider": "google_free",
+                    "source_file": idx_track["path"],
+                    "target_lang": "pt",
+                    "skip_existing": False,
+                    "sync": True,
+                },
+                headers=headers,
+            )
+            self.assertEqual(idx_tr.status_code, 201)
+            job0 = client.get("/api/admin/subtitles/queue", headers=headers).get_json()["jobs"][0]
+            self.assertEqual(job0["status"], "error")
+            self.assertIn("VobSub", job0["detail"])
+
+            # External folder MUST remain 100% untouched
+            snap_after = {p.name: p.read_bytes() for p in sorted(ext_course.iterdir())}
+            self.assertEqual(snap_before, snap_after)
+
+            shadow_files = {p.name for p in (acervo / "_Externos").rglob("*") if p.is_file()}
+            self.assertTrue(any(n.endswith(".pt.srt") for n in shadow_files))
+            self.assertTrue(any(n.endswith(".es.srt") for n in shadow_files))
+            self.assertTrue(any(n.endswith(".fr.srt") for n in shadow_files))
+            self.assertIn("_curso_meta.json", shadow_files)
 
             with closing(sqlite3.connect(data / "biblioteca.sqlite")) as db:
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])

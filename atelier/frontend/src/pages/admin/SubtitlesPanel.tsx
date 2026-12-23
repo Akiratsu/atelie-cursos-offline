@@ -696,9 +696,12 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">
               Gere arquivos <code>.srt</code> localmente via <strong>AutoSubs CLI</strong> (com
-              fallback automático para <code>faster-whisper</code>) e traduza em lote preservando
-              100% os timestamps. Todos os <code>.srt</code> gerados são salvos na pasta do vídeo e
-              sincronizados no <code>_curso_meta.json</code>.
+              motor integrado <code>faster-whisper</code>) e traduza em lote preservando 100% os
+              timestamps via <strong>Google (LonaRPG batch)</strong> ou{' '}
+              <strong>Argos Offline (MiniSBD + PyTorch 2.6+)</strong>. Reconhece{' '}
+              <code>.srt</code>, <code>.vtt</code>, <code>.txt</code> e <code>.idx</code> (VobSub).
+              Para pastas externas fora do Acervo, todas as alterações ficam salvas dentro do{' '}
+              <code>Acervo/_Externos</code> sem modificar a pasta original.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -1843,22 +1846,26 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                                     ) : (
                                       <button
                                         type="button"
-                                        title={`Clique para alterar a sigla do idioma (${tr.name})`}
+                                        title={`${tr.external ? 'Pasta externa protegida (clique para copiar para o Acervo com nova sigla): ' : 'Clique para alterar a sigla do idioma: '}${tr.name}${tr.is_bitmap ? ` • VobSub (${tr.cue_count || 0} marcas${tr.has_paired_sub ? ', .sub encontrado' : ', sem .sub'})` : ''}`}
                                         onClick={() => setEditingTrackKey(tr.path)}
                                         className="rounded px-0.5 font-mono font-semibold text-[var(--ink)] transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
                                       >
                                         {tr.lang ? `${tr.lang.toUpperCase()} (${tr.ext})` : tr.name}
+                                        {tr.is_bitmap ? ' · VobSub' : ''}
+                                        {tr.external ? ' · EXT' : ''}
                                       </button>
                                     )}
-                                    <button
-                                      type="button"
-                                      title={`Excluir legenda ${tr.name}`}
-                                      aria-label={`Excluir legenda ${tr.name}`}
-                                      onClick={() => void handleDeleteTrack(lesson.id, tr.path, tr.name)}
-                                      className="rounded p-0.5 text-[var(--muted)] hover:bg-red-500/20 hover:text-[var(--danger)]"
-                                    >
-                                      <Trash2 className="h-2.5 w-2.5" />
-                                    </button>
+                                    {!tr.external && (
+                                      <button
+                                        type="button"
+                                        title={`Excluir legenda ${tr.name}`}
+                                        aria-label={`Excluir legenda ${tr.name}`}
+                                        onClick={() => void handleDeleteTrack(lesson.id, tr.path, tr.name)}
+                                        className="rounded p-0.5 text-[var(--muted)] hover:bg-red-500/20 hover:text-[var(--danger)]"
+                                      >
+                                        <Trash2 className="h-2.5 w-2.5" />
+                                      </button>
+                                    )}
                                   </span>
                                 );
                               })}
@@ -1893,10 +1900,10 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                           </Link>
                           <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)]">
                             <Download className="h-3 w-3 rotate-180 text-[var(--accent)]" />
-                            <span>+ .SRT/.VTT</span>
+                            <span>+ .SRT/.VTT/.IDX</span>
                             <input
                               type="file"
-                              accept=".srt,.vtt"
+                              accept=".srt,.vtt,.idx"
                               className="hidden"
                               onChange={(e) => {
                                 const f = e.target.files?.[0];

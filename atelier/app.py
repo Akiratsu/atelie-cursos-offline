@@ -168,7 +168,7 @@ def _transcript_to_webvtt(raw_text: str) -> str:
 @app.get("/aula/<int:identifier>/legendas.vtt")
 @signed_in
 def lesson_subtitles_vtt(identifier):
-    from fs_sync import infer_course_source_folder, win_long_path
+    from fs_sync import get_external_course_shadow_dir, infer_course_source_folder, is_external_folder, win_long_path
     from subtitle_translator import detect_lesson_subtitle_tracks
     from uploads import read_transcript
 
@@ -179,9 +179,14 @@ def lesson_subtitles_vtt(identifier):
     req_lang = (request.args.get("lang") or "").strip().lower()
     raw_sub = ""
 
-    course_dir = infer_course_source_folder(db(), row["course"], MEDIA)
+    conn = db()
+    course_dir = infer_course_source_folder(conn, row["course"], MEDIA)
+    is_ext = is_external_folder((row["video"] or "").strip(), conn, DATA, MEDIA) or is_external_folder(
+        course_dir, conn, DATA, MEDIA
+    )
+    shadow_dir = get_external_course_shadow_dir(conn, row["course"], DATA, MEDIA, create=False) if is_ext else None
     disk_tracks = [
-        t for t in detect_lesson_subtitle_tracks(row, course_dir=course_dir)
+        t for t in detect_lesson_subtitle_tracks(row, course_dir=course_dir, shadow_dir=shadow_dir)
         if t["ext"] in {".vtt", ".srt"}
     ]
     matched = None

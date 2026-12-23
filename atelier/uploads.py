@@ -12,8 +12,8 @@ from app_state import MEDIA
 from media_jobs import inspect_video
 
 VIDEO = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv"}
-TRANSCRIPT_EXTENSIONS = {".txt", ".srt", ".vtt"}
-TRANSCRIPT_PRIORITY = {".vtt": 0, ".srt": 1, ".txt": 2}
+TRANSCRIPT_EXTENSIONS = {".txt", ".srt", ".vtt", ".idx"}
+TRANSCRIPT_PRIORITY = {".vtt": 0, ".srt": 1, ".txt": 2, ".idx": 3}
 SUBTITLE_DIR_NAMES = {
     "subs",
     "sub",

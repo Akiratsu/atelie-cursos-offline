@@ -1,16 +1,20 @@
-"""Persistent background worker queue for subtitle generation and translation."""
+"""Persistent background worker queue for subtitle generation and translation with external-folder isolation."""
 
 from __future__ import annotations
 
 import logging
-import os
 import sqlite3
 import threading
 import time
 from contextlib import closing
 from pathlib import Path
 
-from fs_sync import infer_course_source_folder, write_course_manifest
+from fs_sync import (
+    get_external_course_shadow_dir,
+    infer_course_source_folder,
+    is_external_folder,
+    write_course_manifest,
+)
 from subtitle_generator import detect_autosubs_exe, generate_subtitle_for_video
 from subtitle_translator import detect_lesson_subtitle_tracks, translate_lesson_srt
 
@@ -35,9 +39,9 @@ def get_subtitle_settings(connection, include_secret: bool = False) -> dict:
     }
     configured_exe = rows.get("autosubs_exe_path", "").strip()
     detected_exe = detect_autosubs_exe(configured_exe)
-    provider = rows.get("subtitle_translate_provider", "argos_offline")
+    provider = rows.get("subtitle_translate_provider", "google_free")
     if provider not in {"argos_offline", "google_free", "google_official"}:
-        provider = "argos_offline"
+        provider = "google_free"
     raw_key = rows.get("google_translate_api_key", "")
     masked = f"••••{raw_key[-4:]}" if len(raw_key) >= 4 else ("••••" if raw_key else "")
     res = {
@@ -60,17 +64,17 @@ def save_subtitle_settings(connection, data: dict) -> dict:
         "autosubs_exe_path": str(data.get("autosubs_exe_path") or "").strip(),
         "autosubs_model": str(data.get("autosubs_model") or "small").strip() or "small",
         "autosubs_lang": str(data.get("autosubs_lang") or "auto").strip() or "auto",
-        "subtitle_translate_provider": str(data.get("subtitle_translate_provider") or "argos_offline").strip(),
+        "subtitle_translate_provider": str(data.get("subtitle_translate_provider") or "google_free").strip(),
     }
     if mapping["subtitle_translate_provider"] not in {"argos_offline", "google_free", "google_official"}:
-        mapping["subtitle_translate_provider"] = "argos_offline"
+        mapping["subtitle_translate_provider"] = "google_free"
     for k, v in mapping.items():
-        if k in data or k == "subtitle_translate_provider":
-            if k in data:
-                connection.execute(
-                    "INSERT INTO platform_settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (k, v),
-                )
+        if k in data:
+            connection.execute(
+                "INSERT INTO platform_settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (k, v),
+            )
     if data.get("clear_google_translate_api_key"):
         connection.execute("DELETE FROM platform_settings WHERE key='google_translate_api_key'")
     elif data.get("google_translate_api_key"):
@@ -95,7 +99,13 @@ def _ensure_worker_started(db_path: Path, media_dir: Path) -> None:
         _WAKE_COND.notify_all()
 
 
-def _should_update_lesson_transcript(lesson_row, course_dir: Path | None, generated_kind: str, target_lang: str) -> bool:
+def _should_update_lesson_transcript(
+    lesson_row,
+    course_dir: Path | None,
+    shadow_dir: Path | None,
+    generated_kind: str,
+    target_lang: str,
+) -> bool:
     if generated_kind == "generate":
         return True
     clean_tgt = str(target_lang or "").lower().split("-")[0]
@@ -103,20 +113,44 @@ def _should_update_lesson_transcript(lesson_row, course_dir: Path | None, genera
         return True
     if not (lesson_row["transcript"] or "").strip():
         return True
-    tracks = detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir)
+    tracks = detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir, shadow_dir=shadow_dir)
     has_pt = any(t["lang"] == "pt" for t in tracks)
     return not has_pt
 
 
-def _process_single_job(conn: sqlite3.Connection, job_row: sqlite3.Row, media_dir: Path) -> None:
-    global _ACTIVE_JOB_ID, _CANCEL_ACTIVE
+def _resolve_job_dirs(
+    conn: sqlite3.Connection,
+    course_id: int,
+    lesson_row: sqlite3.Row,
+    data_dir: Path,
+    media_dir: Path,
+) -> tuple[Path | None, Path | None]:
+    """Return (course_dir, external_shadow_dir). Shadow dir is non-None whenever video/course sits outside Acervo."""
+    course_dir = infer_course_source_folder(conn, course_id, media_dir)
+    vpath = (lesson_row["video"] or "").strip() if lesson_row else ""
+    is_ext = is_external_folder(vpath, conn, data_dir, media_dir) or is_external_folder(
+        course_dir, conn, data_dir, media_dir
+    )
+    if is_ext:
+        shadow_dir = get_external_course_shadow_dir(conn, course_id, data_dir, media_dir, create=True)
+        return course_dir, shadow_dir
+    return course_dir, None
+
+
+def _process_single_job(
+    conn: sqlite3.Connection,
+    job_row: sqlite3.Row,
+    media_dir: Path,
+    data_dir: Path | None = None,
+) -> None:
     job_id = job_row["id"]
     lesson_row = conn.execute("SELECT * FROM lessons WHERE id=?", (job_row["lesson_id"],)).fetchone()
     if not lesson_row:
         raise ValueError("Aula não encontrada no banco.")
 
+    resolved_data_dir = data_dir or media_dir.parent
     settings = get_subtitle_settings(conn, include_secret=True)
-    course_dir = infer_course_source_folder(conn, job_row["course_id"], media_dir)
+    course_dir, shadow_dir = _resolve_job_dirs(conn, job_row["course_id"], lesson_row, resolved_data_dir, media_dir)
 
     def _is_cancelled() -> bool:
         with _STATE_LOCK:
@@ -138,6 +172,7 @@ def _process_single_job(conn: sqlite3.Connection, job_row: sqlite3.Row, media_di
             exe_path=settings["autosubs_exe_path"],
             model=job_row["model"] or settings["autosubs_model"],
             lang=job_row["source_lang"] or settings["autosubs_lang"],
+            output_dir=shadow_dir,
             allow_fallback=True,
             cancel_check=_is_cancelled,
             progress_cb=_update_progress,
@@ -146,6 +181,8 @@ def _process_single_job(conn: sqlite3.Connection, job_row: sqlite3.Row, media_di
         result = translate_lesson_srt(
             lesson_row,
             course_dir=course_dir,
+            shadow_dir=shadow_dir,
+            output_dir=shadow_dir,
             source_file=job_row["source_file"],
             source_lang=job_row["source_lang"] or "auto",
             target_lang=job_row["target_lang"] or "pt",
@@ -161,7 +198,7 @@ def _process_single_job(conn: sqlite3.Connection, job_row: sqlite3.Row, media_di
         raise InterruptedError("Cancelado pelo administrador.")
 
     with conn:
-        if _should_update_lesson_transcript(lesson_row, course_dir, job_row["kind"], job_row["target_lang"]):
+        if _should_update_lesson_transcript(lesson_row, course_dir, shadow_dir, job_row["kind"], job_row["target_lang"]):
             conn.execute(
                 "UPDATE lessons SET transcript=? WHERE id=?",
                 (result["content"], lesson_row["id"]),
@@ -183,6 +220,7 @@ def _worker_loop() -> None:
                 _WAKE_COND.wait(timeout=1.0)
             db_path = _WORKER_DB_PATH
             media_dir = _WORKER_MEDIA_DIR or (db_path.parent / "arquivos")
+            data_dir = db_path.parent
 
         if not db_path.is_file():
             time.sleep(0.5)
@@ -222,7 +260,7 @@ def _worker_loop() -> None:
                             )
                         t0 = time.monotonic()
                         try:
-                            _process_single_job(conn, job_row, media_dir)
+                            _process_single_job(conn, job_row, media_dir, data_dir=data_dir)
                             elapsed = max(0.2, time.monotonic() - t0)
                             with _STATE_LOCK:
                                 _RECENT_DURATIONS.append(elapsed)
@@ -282,13 +320,14 @@ def enqueue_subtitle_jobs(
         created_ids.append(cur.lastrowid)
 
     if run_sync_if_testing:
+        data_dir = Path(db_path).parent
         for jid in created_ids:
             jrow = connection.execute("SELECT * FROM subtitle_jobs WHERE id=?", (jid,)).fetchone()
             if not jrow:
                 continue
             connection.execute("UPDATE subtitle_jobs SET status='running', progress=5 WHERE id=?", (jid,))
             try:
-                _process_single_job(connection, jrow, media_dir)
+                _process_single_job(connection, jrow, media_dir, data_dir=data_dir)
             except Exception as exc:
                 connection.execute(
                     "UPDATE subtitle_jobs SET status='error', detail=? WHERE id=?",

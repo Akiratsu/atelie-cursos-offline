@@ -1,4 +1,4 @@
-"""Hybrid SRT subtitle translator: Google Translate GTX API, Google Cloud API v2, Argos Translate (offline), and MyMemory fallback."""
+"""Optimized subtitle engine: LonaRPG Google Translator, Argos Translate (PyTorch 2.6+ safe + MiniSBD), IDX metadata, and Acervo isolation."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import html
 import json
 import os
 import re
+import shutil
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
@@ -31,72 +34,121 @@ SUPPORTED_LANGUAGES = [
     {"code": "ru", "label": "Russo (RU)"},
 ]
 
+LANG_DISPLAY_NAMES = {
+    "pt": "Português (PT)",
+    "en": "Inglês (EN)",
+    "es": "Espanhol (ES)",
+    "fr": "Francês (FR)",
+    "de": "Alemão (DE)",
+    "it": "Italiano (IT)",
+    "ja": "Japonês (JA)",
+    "ko": "Coreano (KO)",
+    "zh": "Chinês (ZH)",
+    "ru": "Russo (RU)",
+    "uk": "Ucraniano (UK)",
+}
+
+# Google Translate language normalization map (ported from LonaRPG-Translate-main)
+_GOOGLE_LANG_MAP = {
+    "auto": "auto",
+    "eng": "en",
+    "en": "en",
+    "en-us": "en",
+    "en-gb": "en",
+    "por": "pt",
+    "pt": "pt",
+    "pt-br": "pt",
+    "pt-pt": "pt",
+    "pb": "pt",
+    "spa": "es",
+    "es": "es",
+    "es-es": "es",
+    "es-la": "es",
+    "fre": "fr",
+    "fra": "fr",
+    "fr": "fr",
+    "ger": "de",
+    "deu": "de",
+    "de": "de",
+    "ita": "it",
+    "it": "it",
+    "jpn": "ja",
+    "jp": "ja",
+    "ja": "ja",
+    "kor": "ko",
+    "kr": "ko",
+    "ko": "ko",
+    "cht": "zh-TW",
+    "zh-tw": "zh-TW",
+    "zh-hant": "zh-TW",
+    "zt": "zh-TW",
+    "chs": "zh-CN",
+    "chi": "zh-CN",
+    "zho": "zh-CN",
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "zh-hans": "zh-CN",
+    "rus": "ru",
+    "ru": "ru",
+    "ukr": "uk",
+    "ukt": "uk",
+    "uk": "uk",
+}
+
+# MyMemory requires BCP-47 region locales (fixes bare 'ko' unsupported errors!)
+_MYMEMORY_LOCALE_MAP = {
+    "pt": "pt-BR",
+    "en": "en-US",
+    "es": "es-ES",
+    "fr": "fr-FR",
+    "de": "de-DE",
+    "it": "it-IT",
+    "ja": "ja-JP",
+    "ko": "ko-KR",
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "zh-tw": "zh-TW",
+    "ru": "ru-RU",
+    "uk": "uk-UA",
+}
+
+_ARGOS_LANG_ALIASES = {
+    "pb": "pt",
+    "zt": "zh",
+    "zh-tw": "zh",
+    "zh-cn": "zh",
+    "zh-hant": "zh",
+    "zh-hans": "zh",
+    "por": "pt",
+    "eng": "en",
+    "spa": "es",
+    "fre": "fr",
+    "fra": "fr",
+    "ger": "de",
+    "deu": "de",
+    "ita": "it",
+    "jpn": "ja",
+    "jp": "ja",
+    "kor": "ko",
+    "kr": "ko",
+    "rus": "ru",
+    "ukr": "uk",
+}
+
+_GOOGLE_BATCH_SIZE = 25
+_GOOGLE_MAX_BATCH_CHARS = 3800
+_GOOGLE_BATCH_PAUSE = 1.5
+_GOOGLE_MAX_RETRIES = 3
+
 _TIMING_RE = re.compile(
     r"^\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[,.](\d{1,3})(.*)$"
 )
+_INLINE_TAG_RE = re.compile(r"(\{\\[^}]+\}|</?(?:i|b|u|s|font|c|v|lang)(?:\s+[^>]*)?>)", re.IGNORECASE)
 _DELIM_MARKER = "<<<9821>>>"
 _DELIM_SPLIT_RE = re.compile(r"<\s*<\s*<\s*9\s*8\s*2\s*1\s*>\s*>\s*>")
 
-
-def _norm_srt_stamp(h: str | None, m: str, s: str, ms: str) -> str:
-    return f"{int(h or 0):02d}:{m}:{s},{ms.ljust(3, '0')[:3]}"
-
-
-def parse_srt_blocks(raw_text: str) -> list[dict]:
-    """Parse SRT (or WebVTT) text into blocks preserving numeric index and exact timestamps."""
-    text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").strip()
-    if not text:
-        return []
-    text = re.sub(r"^WEBVTT[^\n]*\n+", "", text, flags=re.IGNORECASE)
-
-    blocks: list[dict] = []
-    auto_idx = 1
-    for chunk in re.split(r"\n\s*\n", text):
-        lines = [ln.rstrip() for ln in chunk.splitlines() if ln.strip()]
-        if not lines:
-            continue
-        timing_pos = next((i for i, ln in enumerate(lines) if _TIMING_RE.match(ln.strip())), -1)
-        if timing_pos == -1:
-            continue
-
-        idx_line = lines[timing_pos - 1].strip() if timing_pos > 0 and lines[timing_pos - 1].strip().isdigit() else str(auto_idx)
-        raw_timing = lines[timing_pos].strip()
-        m = _TIMING_RE.match(raw_timing)
-        if not m:
-            continue
-        h1, m1, s1, ms1, h2, m2, s2, ms2, tail = m.groups()
-        # Keep exact SRT timing if already HH:MM:SS,mmm --> HH:MM:SS,mmm; normalize VTT dot stamps
-        if "," in raw_timing and h1 is not None and h2 is not None:
-            timing_line = raw_timing
-        else:
-            timing_line = f"{_norm_srt_stamp(h1, m1, s1, ms1)} --> {_norm_srt_stamp(h2, m2, s2, ms2)}{tail or ''}".strip()
-
-        cue_text = "\n".join(lines[timing_pos + 1 :]).strip()
-        if not cue_text:
-            continue
-        blocks.append({"index": idx_line, "timing": timing_line, "text": cue_text})
-        auto_idx += 1
-    return blocks
-
-
-def render_srt_blocks(blocks: list[dict]) -> str:
-    if not blocks:
-        return ""
-    rendered = [f"{b['index']}\n{b['timing']}\n{b['text']}" for b in blocks]
-    return "\n\n".join(rendered) + "\n"
-
-
-def _normalize_lang_code(code: str, for_google: bool = False) -> str:
-    c = str(code or "").strip().lower().replace("_", "-")
-    if not c or c == "auto":
-        return "auto"
-    base = c.split("-")[0]
-    if for_google and c in {"zh", "zh-cn", "zh-hans"}:
-        return "zh-CN"
-    if for_google and c in {"zh-tw", "zh-hant"}:
-        return "zh-TW"
-    return base
-
+_ARGOS_LOCK = threading.RLock()
+_MYMEMORY_SUPPORTED_CACHE: set[str] | None = None
 
 _LANG_STOPWORDS: dict[str, set[str]] = {
     "pt": {
@@ -105,7 +157,7 @@ _LANG_STOPWORDS: dict[str, set[str]] = {
         "também", "tambem", "fazer", "pode", "vamos", "nosso", "nossa", "aula", "sobre",
         "muito", "agora", "já", "são", "sao", "ser", "tem", "meu", "sua", "seu", "pelo",
         "pela", "dos", "das", "aos", "nas", "nos", "essa", "esse", "isto", "olá", "ola",
-        "bem", "vindo", "hoje", "entender", "voce", "entendendo", "quando", "entre",
+        "bem", "vindo", "hoje", "entender", "entendendo", "quando", "entre",
     },
     "en": {
         "the", "and", "you", "that", "this", "with", "for", "are", "not", "have", "from",
@@ -133,9 +185,159 @@ _LANG_STOPWORDS: dict[str, set[str]] = {
     },
 }
 
+_LANG_ALIAS_MAP = {
+    "pt-br": "pt", "pt_br": "pt", "ptbr": "pt", "por": "pt", "br": "pt",
+    "portuguese": "pt", "portugues": "pt", "português": "pt", "pb": "pt",
+    "en-us": "en", "en_us": "en", "en-gb": "en", "eng": "en",
+    "english": "en", "ingles": "en", "inglês": "en",
+    "es-es": "es", "es-la": "es", "spa": "es",
+    "spanish": "es", "espanhol": "es", "espanol": "es", "español": "es",
+    "fr": "fr", "fre": "fr", "fra": "fr",
+    "french": "fr", "frances": "fr", "francês": "fr",
+    "de": "de", "ger": "de", "deu": "de",
+    "german": "de", "alemao": "de", "alemão": "de",
+    "it": "it", "ita": "it", "italian": "it", "italiano": "it",
+    "ja": "ja", "jpn": "ja", "jp": "ja",
+    "japanese": "ja", "japones": "ja", "japonês": "ja",
+    "ko": "ko", "kor": "ko", "kr": "ko", "korean": "ko", "coreano": "ko",
+    "zh": "zh", "zho": "zh", "chi": "zh", "cht": "zh", "chs": "zh", "zt": "zh",
+    "chinese": "zh", "chines": "zh", "chinês": "zh",
+    "ru": "ru", "rus": "ru", "russian": "ru", "russo": "ru",
+    "uk": "uk", "ukr": "uk", "ukt": "uk", "ukrainian": "uk", "ucraniano": "uk",
+}
+
+
+# ---------------------------------------------------------------------------
+# SRT / VTT parsing & Tag Shield (inspired by LonaRPG-Translate-main shield_v5)
+# ---------------------------------------------------------------------------
+
+
+def _norm_srt_stamp(h: str | None, m: str, s: str, ms: str) -> str:
+    return f"{int(h or 0):02d}:{m}:{s},{ms.ljust(3, '0')[:3]}"
+
+
+def parse_srt_blocks(raw_text: str) -> list[dict]:
+    """Parse SRT (or WebVTT) text into blocks preserving numeric index and exact timestamps."""
+    text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").strip()
+    if not text:
+        return []
+    text = re.sub(r"^WEBVTT[^\n]*\n+", "", text, flags=re.IGNORECASE)
+
+    blocks: list[dict] = []
+    auto_idx = 1
+    for chunk in re.split(r"\n\s*\n", text):
+        lines = [ln.rstrip() for ln in chunk.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        timing_pos = next((i for i, ln in enumerate(lines) if _TIMING_RE.match(ln.strip())), -1)
+        if timing_pos == -1:
+            continue
+
+        idx_line = (
+            lines[timing_pos - 1].strip()
+            if timing_pos > 0 and lines[timing_pos - 1].strip().isdigit()
+            else str(auto_idx)
+        )
+        raw_timing = lines[timing_pos].strip()
+        m = _TIMING_RE.match(raw_timing)
+        if not m:
+            continue
+        h1, m1, s1, ms1, h2, m2, s2, ms2, tail = m.groups()
+        if "," in raw_timing and h1 is not None and h2 is not None:
+            timing_line = raw_timing
+        else:
+            timing_line = (
+                f"{_norm_srt_stamp(h1, m1, s1, ms1)} --> "
+                f"{_norm_srt_stamp(h2, m2, s2, ms2)}{tail or ''}"
+            ).strip()
+
+        cue_text = "\n".join(lines[timing_pos + 1 :]).strip()
+        if not cue_text:
+            continue
+        blocks.append({"index": idx_line, "timing": timing_line, "text": cue_text})
+        auto_idx += 1
+    return blocks
+
+
+def render_srt_blocks(blocks: list[dict]) -> str:
+    if not blocks:
+        return ""
+    rendered = [f"{b['index']}\n{b['timing']}\n{b['text']}" for b in blocks]
+    return "\n\n".join(rendered) + "\n"
+
+
+def _split_inline_tags(text: str) -> list[tuple[bool, str]]:
+    """Segment subtitle cue into (is_tag, chunk) parts — true LonaRPG shield_v5 separation.
+
+    Inline tags like ``<i>``, ``</i>``, ``{\\an8}`` never enter the translation model, so they
+    cannot be dropped, translated, or corrupted by Argos/Google tokenizers.
+    """
+    parts: list[tuple[bool, str]] = []
+    pos = 0
+    for m in _INLINE_TAG_RE.finditer(text):
+        if m.start() > pos:
+            parts.append((False, text[pos : m.start()]))
+        parts.append((True, m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        parts.append((False, text[pos:]))
+    return parts or [(False, text)]
+
+
+def _shield_inline_tags(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Replace SRT/ASS inline formatting tags with stable placeholders before translation."""
+    tags: list[tuple[str, str]] = []
+
+    def _repl(match: re.Match) -> str:
+        idx = len(tags)
+        token = f"[[T{idx}]]"
+        tags.append((token, match.group(0)))
+        return token
+
+    return _INLINE_TAG_RE.sub(_repl, text), tags
+
+
+def _restore_inline_tags(text: str, tags: list[tuple[str, str]]) -> str:
+    """Restore shielded SRT/ASS formatting tags even if a translator drops/spaces brackets."""
+    out = text
+    for idx, (token, original) in enumerate(tags):
+        if token in out:
+            out = out.replace(token, original)
+        else:
+            fuzzy = re.compile(rf"\[{{1,2}}\s*T\s*{idx}\s*\]]{{1,2}}", re.IGNORECASE)
+            out = fuzzy.sub(lambda _m, orig=original: orig, out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Language Normalization & Detection
+# ---------------------------------------------------------------------------
+
+
+def _normalize_lang_code(code: str, for_google: bool = False) -> str:
+    c = str(code or "").strip().lower().replace("_", "-")
+    if not c or c == "auto":
+        return "auto"
+    if for_google:
+        return _GOOGLE_LANG_MAP.get(c, _GOOGLE_LANG_MAP.get(c.split("-")[0], c.split("-")[0]))
+    if c in _LANG_ALIAS_MAP:
+        return _LANG_ALIAS_MAP[c]
+    base = c.split("-")[0]
+    return _LANG_ALIAS_MAP.get(base, base)
+
+
+def _normalize_lang_for_argos(code: str) -> str:
+    c = str(code or "").strip().lower().replace("_", "-")
+    if not c or c == "auto":
+        return "auto"
+    if c in _ARGOS_LANG_ALIASES:
+        return _ARGOS_LANG_ALIASES[c]
+    base = c.split("-")[0]
+    return _ARGOS_LANG_ALIASES.get(base, base)
+
 
 def detect_text_language(texts_or_raw: str | list[str]) -> str:
-    """Lightweight offline language detector for subtitle cues ('pt', 'en', 'es', 'fr', 'de', 'it', 'ja', 'ko', 'zh', 'ru')."""
+    """Lightweight offline language detector for subtitle cues."""
     if isinstance(texts_or_raw, str):
         sample = " ".join(b["text"] for b in parse_srt_blocks(texts_or_raw)[:40]) or texts_or_raw[:4000]
     else:
@@ -146,7 +348,7 @@ def detect_text_language(texts_or_raw: str | list[str]) -> str:
 
     if re.search(r"[\u3040-\u30ff]", sample):
         return "ja"
-    if re.search(r"[\uac00-\ud7af]", sample):
+    if re.search(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]", sample):
         return "ko"
     if re.search(r"[\u0400-\u04ff]", sample):
         return "ru"
@@ -156,15 +358,13 @@ def detect_text_language(texts_or_raw: str | list[str]) -> str:
     low = sample.lower()
     scores: dict[str, int] = {k: 0 for k in _LANG_STOPWORDS}
 
-    # Strong script/diacritic signals
     scores["pt"] += 3 * len(re.findall(r"[ãõç]", low))
     scores["pt"] += len(re.findall(r"[êâô]", low))
     scores["es"] += 4 * len(re.findall(r"[ñ¿¡]", low))
     scores["de"] += 4 * len(re.findall(r"[ßäöü]", low))
     scores["fr"] += 2 * len(re.findall(r"[àâçèéêëîïôùûüÿœæ]", low))
 
-    tokens = re.findall(r"[a-zà-öø-ÿ']+", low)
-    for tok in tokens:
+    for tok in re.findall(r"[a-zà-öø-ÿ']+", low):
         clean = tok.strip("'")
         if len(clean) < 2:
             continue
@@ -175,104 +375,83 @@ def detect_text_language(texts_or_raw: str | list[str]) -> str:
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     best_lang, best_score = ranked[0]
     second_score = ranked[1][1] if len(ranked) > 1 else 0
-    if best_score < 2:
-        return ""
-    if best_score == second_score:
+    if best_score < 2 or best_score == second_score:
         return ""
     return best_lang
 
 
 def _infer_lang_from_filename(file_path: Path, video_stem: str) -> str:
-    alias_map = {
-        "pt-br": "pt",
-        "pt_br": "pt",
-        "ptbr": "pt",
-        "por": "pt",
-        "br": "pt",
-        "portuguese": "pt",
-        "portugues": "pt",
-        "português": "pt",
-        "en-us": "en",
-        "en_us": "en",
-        "en-gb": "en",
-        "eng": "en",
-        "english": "en",
-        "ingles": "en",
-        "inglês": "en",
-        "es-es": "es",
-        "es-la": "es",
-        "spa": "es",
-        "spanish": "es",
-        "espanhol": "es",
-        "espanol": "es",
-        "español": "es",
-        "fr": "fr",
-        "fre": "fr",
-        "fra": "fr",
-        "french": "fr",
-        "frances": "fr",
-        "francês": "fr",
-        "de": "de",
-        "ger": "de",
-        "deu": "de",
-        "german": "de",
-        "alemao": "de",
-        "alemão": "de",
-        "it": "it",
-        "ita": "it",
-        "italian": "it",
-        "italiano": "it",
-        "ja": "ja",
-        "jpn": "ja",
-        "jp": "ja",
-        "japanese": "ja",
-        "japones": "ja",
-        "japonês": "ja",
-        "ko": "ko",
-        "kor": "ko",
-        "kr": "ko",
-        "korean": "ko",
-        "coreano": "ko",
-        "zh": "zh",
-        "zho": "zh",
-        "chi": "zh",
-        "chinese": "zh",
-        "chines": "zh",
-        "chinês": "zh",
-        "ru": "ru",
-        "rus": "ru",
-        "russian": "ru",
-        "russo": "ru",
-    }
     fstem = file_path.stem.casefold()
     vstem = video_stem.casefold()
-    if fstem != vstem:
+    if vstem and fstem != vstem:
         for sep in (".", "_", "-"):
             pref = f"{vstem}{sep}"
             if fstem.startswith(pref):
                 hint = fstem[len(pref) :].strip("._- []()")
-                if hint in alias_map:
-                    return alias_map[hint]
+                if hint in _LANG_ALIAS_MAP:
+                    return _LANG_ALIAS_MAP[hint]
                 norm = hint.split("-")[0].split("_")[0][:8]
-                if norm in alias_map:
-                    return alias_map[norm]
-                if norm:
+                if norm in _LANG_ALIAS_MAP:
+                    return _LANG_ALIAS_MAP[norm]
+                if norm and norm.isalpha() and 2 <= len(norm) <= 3:
                     return norm
-    # Also detect bracketed/trailing language hints like "(PT-BR)" or "[EN]"
-    tail_match = re.search(r"[\.\s_\-\[\(](pt[-_]?br|en[-_]?us|en[-_]?gb|es[-_]?es|es[-_]?la|pt|en|es|fr|de|it|ja|jp|ko|kr|zh|ru|por|eng|spa|fre|fra|ger|deu|ita|jpn|kor|zho|rus)[\]\)]?\s*$", fstem)
+    tail_match = re.search(
+        r"[\.\s_\-\[\(](pt[-_]?br|en[-_]?us|en[-_]?gb|es[-_]?es|es[-_]?la|pt|en|es|fr|de|it|ja|jp|ko|kr|zh|ru|uk|por|eng|spa|fre|fra|ger|deu|ita|jpn|kor|zho|rus|ukr)[\]\)]?\s*$",
+        fstem,
+    )
     if tail_match:
         tok = tail_match.group(1)
-        if tok in alias_map:
-            return alias_map[tok]
-        return tok.split("-")[0].split("_")[0]
+        return _LANG_ALIAS_MAP.get(tok, tok.split("-")[0].split("_")[0])
     parent_cf = file_path.parent.name.casefold().strip()
-    if parent_cf in alias_map:
-        return alias_map[parent_cf]
+    if parent_cf in _LANG_ALIAS_MAP:
+        return _LANG_ALIAS_MAP[parent_cf]
     return ""
 
 
+# ---------------------------------------------------------------------------
+# VobSub (.idx / .sub) metadata parser
+# ---------------------------------------------------------------------------
+
+
+def parse_idx_metadata(file_path: Path | str) -> dict:
+    """Parse VobSub .idx index metadata safely without reading binary .sub bitmap data."""
+    p = Path(os.path.abspath(strip_win_long_prefix(str(file_path))))
+    languages: list[str] = []
+    cue_count = 0
+    try:
+        with open(win_long_path(p), "r", encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                low = s.lower()
+                if low.startswith("id:"):
+                    m = re.match(r"id\s*:\s*([a-zA-Z]{2,3})", s, re.IGNORECASE)
+                    if m:
+                        norm = _normalize_lang_code(m.group(1))
+                        if norm and norm != "auto" and norm not in languages:
+                            languages.append(norm)
+                elif low.startswith("timestamp:"):
+                    cue_count += 1
+    except OSError:
+        pass
+    paired_sub = p.with_suffix(".sub")
+    has_paired_sub = os.path.isfile(win_long_path(paired_sub))
+    return {
+        "lang": languages[0] if languages else "",
+        "languages": languages,
+        "cue_count": cue_count,
+        "has_paired_sub": has_paired_sub,
+        "paired_sub_path": str(paired_sub) if has_paired_sub else "",
+        "is_bitmap": True,
+        "format_note": "VobSub (imagem .idx/.sub)",
+    }
+
+
 def _detect_lang_from_subtitle_file(file_path: Path) -> str:
-    """Safely peek at a subtitle file on disk and detect its language code."""
+    """Safely peek at a subtitle file (.srt/.vtt/.txt/.idx) and detect its language code."""
+    if file_path.suffix.lower() == ".idx":
+        return parse_idx_metadata(file_path).get("lang", "")
     try:
         with open(win_long_path(file_path), "r", encoding="utf-8-sig", errors="replace") as fh:
             snippet = fh.read(16000)
@@ -281,56 +460,136 @@ def _detect_lang_from_subtitle_file(file_path: Path) -> str:
         return ""
 
 
-LANG_DISPLAY_NAMES = {
-    "pt": "Português (PT)",
-    "en": "Inglês (EN)",
-    "es": "Espanhol (ES)",
-    "fr": "Francês (FR)",
-    "de": "Alemão (DE)",
-    "it": "Italiano (IT)",
-    "ja": "Japonês (JA)",
-    "ko": "Coreano (KO)",
-    "zh": "Chinês (ZH)",
-    "ru": "Russo (RU)",
-}
+# ---------------------------------------------------------------------------
+# Track Discovery & External Folder Protection
+# ---------------------------------------------------------------------------
 
 
-def detect_lesson_subtitle_tracks(lesson_row, course_dir: Path | None = None) -> list[dict]:
-    """Discover all subtitle files (.srt/.vtt/.txt) on disk for a lesson, detecting language tags accurately."""
+def _is_path_inside(path: Path | str | None, root: Path | str | None) -> bool:
+    if not path or not root:
+        return False
+    try:
+        pk = norm_path_key(path)
+        rk = norm_path_key(root)
+        return bool(pk and rk and (pk == rk or pk.startswith(rk + os.sep) or pk.startswith(rk + "/")))
+    except Exception:
+        return False
+
+
+def _collect_shadow_matches(video_stem: str, shadow_dir: Path | None) -> list[Path]:
+    """Find matching subtitle tracks (.srt/.vtt/.txt/.idx) stored in Acervo shadow dir for an external video."""
+    if not shadow_dir or not os.path.isdir(win_long_path(shadow_dir)):
+        return []
+    stem_cf = video_stem.casefold()
+    valid_exts = {".vtt", ".srt", ".txt", ".idx"}
+    hits: list[Path] = []
+    try:
+        for dirpath, _dirnames, filenames in os.walk(win_long_path(shadow_dir)):
+            clean_dir = Path(strip_win_long_prefix(dirpath))
+            if clean_dir.name.casefold() == "_atelier_assets":
+                continue
+            for fn in filenames:
+                fp = clean_dir / fn
+                ext = fp.suffix.lower()
+                if ext not in valid_exts:
+                    continue
+                fstem_cf = fp.stem.casefold()
+                if fstem_cf == stem_cf:
+                    hits.append(fp)
+                    continue
+                for sep in (".", "_", "-"):
+                    pref = f"{stem_cf}{sep}"
+                    if fstem_cf.startswith(pref):
+                        tail = fstem_cf[len(pref) :]
+                        if tail and " " not in tail and len(tail) <= 15:
+                            hits.append(fp)
+                            break
+    except OSError:
+        return []
+    return hits
+
+
+def detect_lesson_subtitle_tracks(
+    lesson_row,
+    course_dir: Path | None = None,
+    shadow_dir: Path | None = None,
+) -> list[dict]:
+    """Discover all subtitle files (.srt/.vtt/.txt/.idx) for a lesson.
+
+    Searches both the original video/course directory (read-only when external)
+    and the internal Acervo shadow directory (``shadow_dir``) so generated,
+    translated, or uploaded tracks never modify external folders.
+    """
     vpath_str = (lesson_row["video"] or "").strip() if lesson_row else ""
     if not vpath_str:
         return []
     vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
-    if not os.path.isfile(win_long_path(vp)):
-        return []
-    files = find_all_matching_transcripts(vp, root=course_dir)
-    tracks = []
-    for f in files:
-        fabs = Path(os.path.abspath(strip_win_long_prefix(str(f))))
+    vp_exists = os.path.isfile(win_long_path(vp))
+
+    candidates: list[tuple[Path, bool]] = []  # (path, is_external)
+    seen_keys: set[str] = set()
+
+    # 1. Shadow dir inside Acervo takes priority (writable, owned by Atelier)
+    if shadow_dir and os.path.isdir(win_long_path(shadow_dir)):
+        for f in _collect_shadow_matches(vp.stem, shadow_dir):
+            fabs = Path(os.path.abspath(strip_win_long_prefix(str(f))))
+            k = norm_path_key(fabs)
+            if k not in seen_keys:
+                seen_keys.add(k)
+                candidates.append((fabs, False))
+
+    # 2. Original video/course folder (read-only if shadow_dir is active, meaning course is external!)
+    if vp_exists:
+        for f in find_all_matching_transcripts(vp, root=course_dir):
+            fabs = Path(os.path.abspath(strip_win_long_prefix(str(f))))
+            k = norm_path_key(fabs)
+            if k not in seen_keys:
+                seen_keys.add(k)
+                is_ext = bool(shadow_dir and not _is_path_inside(fabs, shadow_dir))
+                candidates.append((fabs, is_ext))
+
+    tracks: list[dict] = []
+    for fabs, is_ext in candidates:
+        ext = fabs.suffix.lower()
+        idx_meta = parse_idx_metadata(fabs) if ext == ".idx" else None
         lang = _infer_lang_from_filename(fabs, vp.stem)
-        if not lang and fabs.suffix.lower() in {".srt", ".vtt", ".txt"}:
+        if not lang and idx_meta:
+            lang = idx_meta.get("lang", "")
+        if not lang and ext in {".srt", ".vtt", ".txt"}:
             lang = _detect_lang_from_subtitle_file(fabs)
         lang = _normalize_lang_code(lang) if lang else ""
         if lang == "auto":
             lang = ""
-        tracks.append(
-            {
-                "name": fabs.name,
-                "path": str(fabs),
-                "ext": fabs.suffix.lower(),
-                "lang": lang,
-            }
-        )
+        item: dict = {
+            "name": fabs.name,
+            "path": str(fabs),
+            "ext": ext,
+            "lang": lang,
+            "external": is_ext,
+        }
+        if idx_meta:
+            item["is_bitmap"] = True
+            item["format_note"] = idx_meta["format_note"]
+            item["cue_count"] = idx_meta["cue_count"]
+            item["has_paired_sub"] = idx_meta["has_paired_sub"]
+            if idx_meta.get("languages"):
+                item["languages"] = idx_meta["languages"]
+        tracks.append(item)
     return tracks
 
 
-def build_student_subtitle_tracks(lesson_row, course_dir: Path | None = None) -> list[dict]:
+def build_student_subtitle_tracks(
+    lesson_row,
+    course_dir: Path | None = None,
+    shadow_dir: Path | None = None,
+) -> list[dict]:
     """Return ordered, labeled playable WebVTT track descriptors for the student VideoPlayer."""
     if not lesson_row:
         return []
     lesson_id = lesson_row["id"]
     disk_tracks = [
-        t for t in detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir)
+        t
+        for t in detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir, shadow_dir=shadow_dir)
         if t["ext"] in {".vtt", ".srt"}
     ]
     if not disk_tracks:
@@ -350,12 +609,12 @@ def build_student_subtitle_tracks(lesson_row, course_dir: Path | None = None) ->
             ]
         return []
 
-    # Sort: Portuguese first, then alphabetical by language code / filename, .vtt before .srt
     def _sort_key(item: dict):
         lg = (item["lang"] or "").lower()
         prio = 0 if lg == "pt" else (1 if lg == "en" else (2 if lg else 3))
         ext_prio = 0 if item["ext"] == ".vtt" else 1
-        return (prio, lg, ext_prio, item["name"].casefold())
+        shadow_prio = 0 if not item.get("external") else 1
+        return (prio, lg, shadow_prio, ext_prio, item["name"].casefold())
 
     ordered = sorted(disk_tracks, key=_sort_key)
     lang_counts: dict[str, int] = {}
@@ -369,16 +628,12 @@ def build_student_subtitle_tracks(lesson_row, course_dir: Path | None = None) ->
     for idx, t in enumerate(ordered):
         lg = (t["lang"] or "").lower()
         base_label = LANG_DISPLAY_NAMES.get(lg, lg.upper() if lg else "Padrão")
-        if lang_counts.get(lg, 0) > 1:
-            label = f"{base_label} ({t['ext'].lstrip('.').upper()})"
-        else:
-            label = base_label
+        label = f"{base_label} ({t['ext'].lstrip('.').upper()})" if lang_counts.get(lg, 0) > 1 else base_label
         track_id = t["name"]
         if track_id in seen_ids:
             track_id = f"{idx}-{t['name']}"
         seen_ids.add(track_id)
         is_default = (lg == "pt") if has_pt else (idx == 0)
-        # Only mark first matching language as default
         if is_default and any(item["default"] for item in out):
             is_default = False
         out.append(
@@ -395,6 +650,36 @@ def build_student_subtitle_tracks(lesson_row, course_dir: Path | None = None) ->
     return out
 
 
+def _resolve_writable_subtitle_target(
+    lesson_row,
+    course_row,
+    media_dir: Path,
+    *,
+    output_dir: Path | str | None = None,
+) -> tuple[Path | None, str]:
+    """Return (target_directory, base_stem) strictly inside Acervo (never writes to external folders)."""
+    vpath_str = (lesson_row["video"] or "").strip() if lesson_row else ""
+    vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str))) if vpath_str else None
+    if vp:
+        base_stem = vp.stem
+    else:
+        clean_title = re.sub(r'[<>:"/\\|?*]', "_", (lesson_row["title"] if lesson_row else "") or f"aula-{lesson_row['id']}").strip(". ")
+        pos = int((lesson_row["position"] if lesson_row else 1) or 1)
+        base_stem = f"{pos:02d} - {clean_title}"
+
+    if output_dir is not None and str(output_dir).strip():
+        target = Path(os.path.abspath(strip_win_long_prefix(str(output_dir))))
+        os.makedirs(win_long_path(target), exist_ok=True)
+        return target, base_stem
+
+    course_sf = (course_row["source_folder"] or "").strip() if course_row else ""
+    if vp and os.path.isdir(win_long_path(vp.parent)) and not norm_path_key(vp.parent).startswith(norm_path_key(media_dir)):
+        return vp.parent, base_stem
+    if course_sf and os.path.isdir(win_long_path(course_sf)):
+        return Path(os.path.abspath(strip_win_long_prefix(course_sf))), base_stem
+    return None, base_stem
+
+
 def save_lesson_subtitle_track_file(
     lesson_row,
     course_row,
@@ -402,36 +687,26 @@ def save_lesson_subtitle_track_file(
     raw_bytes: bytes,
     orig_filename: str,
     lang_hint: str = "",
+    *,
+    output_dir: Path | str | None = None,
 ) -> Path | None:
-    """Save an uploaded .srt/.vtt subtitle alongside the lesson's video using <video_stem>.<lang><ext>."""
+    """Save an uploaded .srt/.vtt/.idx subtitle into ``output_dir`` (Acervo shadow for external courses) or alongside video."""
     if not lesson_row or not raw_bytes:
         return None
     ext = Path(orig_filename or "sub.srt").suffix.lower()
-    if ext not in {".srt", ".vtt"}:
+    if ext not in {".srt", ".vtt", ".idx"}:
         return None
 
-    vpath_str = (lesson_row["video"] or "").strip()
-    vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str))) if vpath_str else None
-    course_sf = (course_row["source_folder"] or "").strip() if course_row else ""
-
-    if vp and os.path.isdir(win_long_path(vp.parent)) and not (
-        norm_path_key(vp.parent).startswith(norm_path_key(media_dir))
-    ):
-        target_dir = vp.parent
-        base_stem = vp.stem
-    elif course_sf and os.path.isdir(win_long_path(course_sf)):
-        target_dir = Path(os.path.abspath(strip_win_long_prefix(course_sf)))
-        clean_title = re.sub(r'[<>:"/\\|?*]', "_", lesson_row["title"] or f"aula-{lesson_row['id']}").strip(". ")
-        pos = int(lesson_row["position"] or 1)
-        base_stem = f"{pos:02d} - {clean_title}"
-    else:
+    target_dir, base_stem = _resolve_writable_subtitle_target(
+        lesson_row, course_row, media_dir, output_dir=output_dir
+    )
+    if target_dir is None:
         return None
 
     clean_lang = re.sub(r"[^a-zA-Z0-9_-]", "", (lang_hint or "").strip().lower()).split("-")[0].split("_")[0][:8]
     if clean_lang == "auto":
         clean_lang = ""
     if not clean_lang:
-        # Try inferring from uploaded filename suffix (e.g. "01 - Aula.en.srt" or "aula.pt-br.srt")
         f_stem = Path(orig_filename).stem.casefold()
         for sep in (".", "_", "-"):
             if sep in f_stem:
@@ -440,12 +715,19 @@ def save_lesson_subtitle_track_file(
                 if inferred:
                     clean_lang = inferred
                     break
-    if not clean_lang:
-        # Detect language from subtitle text content so uploaded files always get their proper tag (.pt, .en, .es, ...)
+    if not clean_lang and ext in {".srt", ".vtt"}:
         try:
             detected_txt = detect_text_language(raw_bytes[:16000].decode("utf-8-sig", errors="replace"))
             if detected_txt:
                 clean_lang = _normalize_lang_code(detected_txt)
+        except Exception:
+            clean_lang = ""
+    elif not clean_lang and ext == ".idx":
+        try:
+            text_idx = raw_bytes[:16000].decode("utf-8-sig", errors="replace")
+            m = re.search(r"id\s*:\s*([a-zA-Z]{2,3})", text_idx, re.IGNORECASE)
+            if m:
+                clean_lang = _normalize_lang_code(m.group(1))
         except Exception:
             clean_lang = ""
 
@@ -457,6 +739,34 @@ def save_lesson_subtitle_track_file(
     return dest
 
 
+def _resync_lesson_transcript(connection, lesson_row, course_dir: Path | None, shadow_dir: Path | None) -> str:
+    tracks = [
+        t
+        for t in detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir, shadow_dir=shadow_dir)
+        if t["ext"] in {".vtt", ".srt", ".txt"}
+    ]
+    new_transcript = ""
+    if tracks:
+        def _pref(tr: dict):
+            lg = (tr.get("lang") or "").lower()
+            return (
+                0 if lg == "pt" else (1 if lg == "en" else 2),
+                0 if not tr.get("external") else 1,
+                0 if tr["ext"] == ".vtt" else (1 if tr["ext"] == ".srt" else 2),
+                tr["name"].casefold(),
+            )
+
+        best = sorted(tracks, key=_pref)[0]
+        if os.path.isfile(win_long_path(best["path"])):
+            try:
+                with open(win_long_path(best["path"]), "rb") as stream:
+                    new_transcript = read_transcript(stream)
+            except (OSError, ValueError):
+                new_transcript = ""
+    connection.execute("UPDATE lessons SET transcript=? WHERE id=?", (new_transcript, lesson_row["id"]))
+    return new_transcript
+
+
 def delete_lesson_subtitle_track(
     connection,
     lesson_id: int,
@@ -464,15 +774,16 @@ def delete_lesson_subtitle_track(
     track_name: str = "",
     clear_db: bool = False,
     media_dir: Path | None = None,
+    shadow_dir: Path | None = None,
 ) -> dict:
-    """Safely delete a lesson's disk subtitle file (and/or clear DB transcript) and update manifests."""
+    """Safely delete a lesson's Acervo subtitle file (NEVER deletes files inside external folders!)."""
     from fs_sync import infer_course_source_folder, write_course_manifest
 
     lrow = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
     if not lrow:
         raise ValueError("Aula não encontrada.")
     course_dir = infer_course_source_folder(connection, lrow["course"], media_dir) if media_dir else None
-    tracks = detect_lesson_subtitle_tracks(lrow, course_dir=course_dir)
+    tracks = detect_lesson_subtitle_tracks(lrow, course_dir=course_dir, shadow_dir=shadow_dir)
 
     deleted_files: list[str] = []
     if track_path or track_name:
@@ -487,25 +798,16 @@ def delete_lesson_subtitle_track(
                 break
         if not matched:
             raise ValueError("Arquivo de legenda não encontrado para esta aula.")
+        if matched.get("external"):
+            raise ValueError(
+                f"A legenda '{matched['name']}' está na pasta externa original e é protegida contra exclusão. "
+                "Apenas legendas geradas/enviadas dentro do Acervo podem ser excluídas."
+            )
         fpath = Path(matched["path"])
         if os.path.isfile(win_long_path(fpath)):
             os.unlink(win_long_path(fpath))
         deleted_files.append(matched["name"])
-
-        # Resync lessons.transcript with remaining best track, or clear if none left
-        remaining_tracks = detect_lesson_subtitle_tracks(lrow, course_dir=course_dir)
-        new_transcript = ""
-        vpath_str = (lrow["video"] or "").strip()
-        if remaining_tracks and vpath_str:
-            vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
-            best = find_matching_transcript(vp, root=course_dir)
-            if best and os.path.isfile(win_long_path(best)):
-                try:
-                    with open(win_long_path(best), "rb") as stream:
-                        new_transcript = read_transcript(stream)
-                except (OSError, ValueError):
-                    new_transcript = ""
-        connection.execute("UPDATE lessons SET transcript=? WHERE id=?", (new_transcript, lesson_id))
+        _resync_lesson_transcript(connection, lrow, course_dir, shadow_dir)
     elif clear_db:
         connection.execute("UPDATE lessons SET transcript='' WHERE id=?", (lesson_id,))
     else:
@@ -515,12 +817,15 @@ def delete_lesson_subtitle_track(
         write_course_manifest(connection, lrow["course"], media_dir=media_dir)
 
     l_fresh = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
-    updated_tracks = detect_lesson_subtitle_tracks(l_fresh, course_dir=course_dir)
+    updated_tracks = detect_lesson_subtitle_tracks(l_fresh, course_dir=course_dir, shadow_dir=shadow_dir)
     return {
         "deleted": deleted_files,
         "cleared_db": bool(clear_db or not updated_tracks),
         "tracks": updated_tracks,
-        "has_timed_transcript": bool(re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", (l_fresh["transcript"] or "")) or any(t["ext"] in {".srt", ".vtt"} for t in updated_tracks)),
+        "has_timed_transcript": bool(
+            re.search(r"\d{2}:\d{2}[.,]\d+\s*-->", (l_fresh["transcript"] or ""))
+            or any(t["ext"] in {".srt", ".vtt"} for t in updated_tracks)
+        ),
     }
 
 
@@ -533,8 +838,9 @@ def delete_subtitles_bulk(
     langs: list[str] | None = None,
     clear_db: bool = True,
     media_dir: Path | None = None,
+    shadow_dirs: dict[int, Path | None] | None = None,
 ) -> dict:
-    """Safely delete subtitle files in bulk or selectively by language, resyncing DB transcripts and manifests."""
+    """Safely delete Acervo subtitle files in bulk (external source files remain untouched)."""
     from fs_sync import infer_course_source_folder, write_course_manifest
 
     if lesson_ids:
@@ -566,6 +872,7 @@ def delete_subtitles_bulk(
     course_dirs: dict[int, Path | None] = {}
     affected_courses: set[int] = set()
     deleted_files: list[str] = []
+    protected_external: list[str] = []
     affected_lessons = 0
 
     for lrow in rows:
@@ -573,21 +880,25 @@ def delete_subtitles_bulk(
         if cid not in course_dirs:
             course_dirs[cid] = infer_course_source_folder(connection, cid, media_dir) if media_dir else None
         cdir = course_dirs[cid]
-        tracks = detect_lesson_subtitle_tracks(lrow, course_dir=cdir)
+        sdir = (shadow_dirs or {}).get(cid)
+        tracks = detect_lesson_subtitle_tracks(lrow, course_dir=cdir, shadow_dir=sdir)
         lesson_deleted = False
 
         for tr in tracks:
             tr_lang = _normalize_lang_code(tr.get("lang") or "")
             if tr_lang == "auto":
                 tr_lang = ""
-            if delete_all or (tr_lang in target_langs):
-                fpath = Path(tr["path"])
-                if os.path.isfile(win_long_path(fpath)):
-                    os.unlink(win_long_path(fpath))
-                    deleted_files.append(tr["name"])
-                    lesson_deleted = True
+            if not (delete_all or (tr_lang in target_langs)):
+                continue
+            if tr.get("external"):
+                protected_external.append(tr["name"])
+                continue
+            fpath = Path(tr["path"])
+            if os.path.isfile(win_long_path(fpath)):
+                os.unlink(win_long_path(fpath))
+                deleted_files.append(tr["name"])
+                lesson_deleted = True
 
-        # Resync or clear DB transcript if any file changed or if clearing DB for all-language delete
         has_db_transcript = bool((lrow["transcript"] or "").strip())
         should_clear_db_only = False
         if not tracks and has_db_transcript and clear_db:
@@ -599,19 +910,7 @@ def delete_subtitles_bulk(
                     should_clear_db_only = True
 
         if lesson_deleted or should_clear_db_only:
-            remaining_tracks = detect_lesson_subtitle_tracks(lrow, course_dir=cdir)
-            new_transcript = ""
-            vpath_str = (lrow["video"] or "").strip()
-            if remaining_tracks and vpath_str:
-                vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str)))
-                best = find_matching_transcript(vp, root=cdir)
-                if best and os.path.isfile(win_long_path(best)):
-                    try:
-                        with open(win_long_path(best), "rb") as stream:
-                            new_transcript = read_transcript(stream)
-                    except (OSError, ValueError):
-                        new_transcript = ""
-            connection.execute("UPDATE lessons SET transcript=? WHERE id=?", (new_transcript, lrow["id"]))
+            _resync_lesson_transcript(connection, lrow, cdir, sdir)
             affected_lessons += 1
             affected_courses.add(cid)
 
@@ -622,13 +921,14 @@ def delete_subtitles_bulk(
     return {
         "deleted_count": len(deleted_files),
         "deleted_files": deleted_files[:50],
+        "protected_external_count": len(protected_external),
+        "protected_external": protected_external[:20],
         "affected_lessons": affected_lessons,
         "languages_filtered": sorted(target_langs) if target_langs else ["all"],
     }
 
 
 def _strip_existing_lang_suffix(file_stem: str, video_stem: str) -> str:
-    """Return the clean base stem without a trailing language tag (e.g. '01 - Aula.en' -> '01 - Aula')."""
     if video_stem and file_stem.casefold() == video_stem.casefold():
         return video_stem
     if video_stem:
@@ -641,7 +941,7 @@ def _strip_existing_lang_suffix(file_stem: str, video_stem: str) -> str:
                 if tail and len(tail) <= 15 and " " not in tail:
                     return video_stem
     cleaned = re.sub(
-        r"[\.\s_\-\[\(](?:pt[-_]?br|en[-_]?us|en[-_]?gb|es[-_]?es|es[-_]?la|pt|en|es|fr|de|it|ja|jp|ko|kr|zh|ru|por|eng|spa|fre|fra|ger|deu|ita|jpn|kor|zho|rus)[\]\)]?\s*$",
+        r"[\.\s_\-\[\(](?:pt[-_]?br|en[-_]?us|en[-_]?gb|es[-_]?es|es[-_]?la|pt|en|es|fr|de|it|ja|jp|ko|kr|zh|ru|uk|por|eng|spa|fre|fra|ger|deu|ita|jpn|kor|zho|rus|ukr)[\]\)]?\s*$",
         "",
         file_stem,
         flags=re.IGNORECASE,
@@ -649,14 +949,16 @@ def _strip_existing_lang_suffix(file_stem: str, video_stem: str) -> str:
     return cleaned or file_stem
 
 
-def _resolve_retag_target_path(fpath: Path, video_stem: str, new_lang: str) -> Path:
-    """Build the renamed subtitle path in the exact same directory (preserves external source folder or Acervo)."""
+def _resolve_retag_target_path(fpath: Path, video_stem: str, new_lang: str, target_dir: Path | None = None) -> Path:
     clean_lang = _normalize_lang_code(new_lang)
     if not clean_lang or clean_lang == "auto":
         raise ValueError("Informe um código de idioma válido (ex: pt, en, es).")
     clean_lang = re.sub(r"[^a-z0-9_-]", "", clean_lang.lower())[:8]
     base_stem = _strip_existing_lang_suffix(fpath.stem, video_stem)
-    return fpath.with_name(f"{base_stem}.{clean_lang}{fpath.suffix.lower()}")
+    name = f"{base_stem}.{clean_lang}{fpath.suffix.lower()}"
+    if target_dir is not None:
+        return target_dir / name
+    return fpath.with_name(name)
 
 
 def retag_lesson_subtitle_track(
@@ -668,8 +970,9 @@ def retag_lesson_subtitle_track(
     new_lang: str = "pt",
     overwrite: bool = False,
     media_dir: Path | None = None,
+    shadow_dir: Path | None = None,
 ) -> dict:
-    """Rename a single subtitle file on disk (in Acervo or original source folder) to update its language tag."""
+    """Update a subtitle's language tag. For external folders, copies into Acervo shadow leaving the original untouched."""
     from fs_sync import infer_course_source_folder, write_course_manifest
 
     lrow = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
@@ -678,7 +981,7 @@ def retag_lesson_subtitle_track(
     vpath_str = (lrow["video"] or "").strip()
     vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str))) if vpath_str else None
     course_dir = infer_course_source_folder(connection, lrow["course"], media_dir) if media_dir else None
-    tracks = detect_lesson_subtitle_tracks(lrow, course_dir=course_dir)
+    tracks = detect_lesson_subtitle_tracks(lrow, course_dir=course_dir, shadow_dir=shadow_dir)
 
     req_key = norm_path_key(track_path) if track_path else ""
     matched = None
@@ -702,18 +1005,24 @@ def retag_lesson_subtitle_track(
         if not resolved_lang:
             raise ValueError("Não foi possível detectar o idioma automaticamente pelo texto desta legenda.")
 
-    dest = _resolve_retag_target_path(fpath, vp.stem if vp else "", resolved_lang)
+    copied_to_acervo = bool(matched.get("external") and shadow_dir)
+    if copied_to_acervo and shadow_dir is not None:
+        os.makedirs(win_long_path(shadow_dir), exist_ok=True)
+        dest = _resolve_retag_target_path(fpath, vp.stem if vp else "", resolved_lang, target_dir=shadow_dir)
+    else:
+        dest = _resolve_retag_target_path(fpath, vp.stem if vp else "", resolved_lang)
+
     old_name = fpath.name
     if norm_path_key(fpath) == norm_path_key(dest):
         return {
             "renamed": False,
+            "copied_to_acervo": False,
             "old_name": old_name,
             "new_name": dest.name,
             "new_lang": resolved_lang,
-            "tracks": detect_lesson_subtitle_tracks(lrow, course_dir=course_dir),
+            "tracks": detect_lesson_subtitle_tracks(lrow, course_dir=course_dir, shadow_dir=shadow_dir),
         }
 
-    # Handle case-only or existing target conflict safely
     same_ci = str(fpath).casefold() == str(dest).casefold()
     if os.path.exists(win_long_path(dest)) and not same_ci:
         if not overwrite:
@@ -722,29 +1031,24 @@ def retag_lesson_subtitle_track(
             )
         os.unlink(win_long_path(dest))
 
-    os.replace(win_long_path(fpath), win_long_path(dest))
+    if copied_to_acervo:
+        shutil.copy2(win_long_path(fpath), win_long_path(dest))
+    else:
+        os.replace(win_long_path(fpath), win_long_path(dest))
 
-    # Resync DB transcript with best matching track after retag
-    if vp and os.path.isfile(win_long_path(vp)):
-        best = find_matching_transcript(vp, root=course_dir)
-        if best and os.path.isfile(win_long_path(best)):
-            try:
-                with open(win_long_path(best), "rb") as stream:
-                    connection.execute("UPDATE lessons SET transcript=? WHERE id=?", (read_transcript(stream), lesson_id))
-            except (OSError, ValueError):
-                pass
-
+    _resync_lesson_transcript(connection, lrow, course_dir, shadow_dir)
     if media_dir:
         write_course_manifest(connection, lrow["course"], media_dir=media_dir)
 
     l_fresh = connection.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
     return {
         "renamed": True,
+        "copied_to_acervo": copied_to_acervo,
         "old_name": old_name,
         "new_name": dest.name,
         "new_path": str(dest),
         "new_lang": resolved_lang,
-        "tracks": detect_lesson_subtitle_tracks(l_fresh, course_dir=course_dir),
+        "tracks": detect_lesson_subtitle_tracks(l_fresh, course_dir=course_dir, shadow_dir=shadow_dir),
     }
 
 
@@ -757,8 +1061,9 @@ def retag_subtitles_bulk(
     to_lang: str = "auto",
     overwrite: bool = False,
     media_dir: Path | None = None,
+    shadow_dirs: dict[int, Path | None] | None = None,
 ) -> dict:
-    """Bulk-rename subtitle language tags in place (Acervo or external source folders)."""
+    """Bulk-update subtitle language tags. External tracks are copied into Acervo shadow without touching originals."""
     from fs_sync import infer_course_source_folder, write_course_manifest
 
     if lesson_ids:
@@ -791,9 +1096,14 @@ def retag_subtitles_bulk(
         if cid not in course_dirs:
             course_dirs[cid] = infer_course_source_folder(connection, cid, media_dir) if media_dir else None
         cdir = course_dirs[cid]
+        sdir = (shadow_dirs or {}).get(cid)
         vpath_str = (lrow["video"] or "").strip()
         vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str))) if vpath_str else None
-        tracks = [t for t in detect_lesson_subtitle_tracks(lrow, course_dir=cdir) if t["ext"] in {".srt", ".vtt"}]
+        tracks = [
+            t
+            for t in detect_lesson_subtitle_tracks(lrow, course_dir=cdir, shadow_dir=sdir)
+            if t["ext"] in {".srt", ".vtt", ".idx"}
+        ]
         lesson_changed = False
 
         for tr in tracks:
@@ -808,7 +1118,6 @@ def retag_subtitles_bulk(
                 skipped += 1
                 continue
 
-            # For explicit 'to_lang', use it; for 'auto', inspect file content directly!
             if norm_to == "auto":
                 target_lg = _detect_lang_from_subtitle_file(fpath)
                 if not target_lg:
@@ -817,7 +1126,13 @@ def retag_subtitles_bulk(
             else:
                 target_lg = norm_to
 
-            dest = _resolve_retag_target_path(fpath, vp.stem if vp else "", target_lg)
+            copied_to_acervo = bool(tr.get("external") and sdir)
+            if copied_to_acervo and sdir is not None:
+                os.makedirs(win_long_path(sdir), exist_ok=True)
+                dest = _resolve_retag_target_path(fpath, vp.stem if vp else "", target_lg, target_dir=sdir)
+            else:
+                dest = _resolve_retag_target_path(fpath, vp.stem if vp else "", target_lg)
+
             if norm_path_key(fpath) == norm_path_key(dest):
                 skipped += 1
                 continue
@@ -830,22 +1145,24 @@ def retag_subtitles_bulk(
                     continue
                 os.unlink(win_long_path(dest))
 
-            os.replace(win_long_path(fpath), win_long_path(dest))
-            renamed.append({"lesson_id": lrow["id"], "old_name": fpath.name, "new_name": dest.name, "new_lang": target_lg})
+            if copied_to_acervo:
+                shutil.copy2(win_long_path(fpath), win_long_path(dest))
+            else:
+                os.replace(win_long_path(fpath), win_long_path(dest))
+
+            renamed.append(
+                {
+                    "lesson_id": lrow["id"],
+                    "old_name": fpath.name,
+                    "new_name": dest.name,
+                    "new_lang": target_lg,
+                    "copied_to_acervo": copied_to_acervo,
+                }
+            )
             lesson_changed = True
 
         if lesson_changed:
-            if vp and os.path.isfile(win_long_path(vp)):
-                best = find_matching_transcript(vp, root=cdir)
-                if best and os.path.isfile(win_long_path(best)):
-                    try:
-                        with open(win_long_path(best), "rb") as stream:
-                            connection.execute(
-                                "UPDATE lessons SET transcript=? WHERE id=?",
-                                (read_transcript(stream), lrow["id"]),
-                            )
-                    except (OSError, ValueError):
-                        pass
+            _resync_lesson_transcript(connection, lrow, cdir, sdir)
             affected_courses.add(cid)
 
     if media_dir:
@@ -862,7 +1179,7 @@ def retag_subtitles_bulk(
 
 
 # ---------------------------------------------------------------------------
-# Providers
+# Provider 1: Google Cloud Translation API v2 (Official)
 # ---------------------------------------------------------------------------
 
 
@@ -878,7 +1195,7 @@ def _format_google_cloud_error(status_code: int, err_body: str) -> str:
     if status_code == 400 and "api key" in msg.lower():
         return f"Chave da Google Cloud Translation API inválida (HTTP 400): {msg}"
     if status_code == 403:
-        return f"Google Cloud Translation recusou a requisição (HTTP 403 — verifique se a API e o faturamento estão ativos): {msg}"
+        return f"Google Cloud Translation recusou a requisição (HTTP 403 — verifique API e faturamento): {msg}"
     if status_code == 429:
         return f"Limite de cota da Google Cloud Translation API atingido (HTTP 429): {msg}"
     return f"Google Cloud Translation HTTP {status_code}: {msg}"
@@ -946,6 +1263,11 @@ def _translate_batch_google_official(
     return out
 
 
+# ---------------------------------------------------------------------------
+# Provider 2: Google Translate Free (ported from LonaRPG-Translate-main!)
+# ---------------------------------------------------------------------------
+
+
 def _google_translate_single_endpoint(
     payload_text: str,
     src: str,
@@ -954,7 +1276,7 @@ def _google_translate_single_endpoint(
     client: str = "gtx",
     timeout: int = 25,
 ) -> str:
-    """Call Google Translate translate_a/single POST endpoint (same reliable API used by py-googletrans / browser extensions)."""
+    """Call Google Translate translate_a/single POST endpoint."""
     query = urlencode({"client": client, "sl": src or "auto", "tl": tgt, "dt": "t"})
     url = f"https://translate.googleapis.com/translate_a/single?{query}"
     body_bytes = urlencode({"q": payload_text}).encode("utf-8")
@@ -980,65 +1302,130 @@ def _google_translate_single_endpoint(
     return html.unescape("".join(segments))
 
 
-def _translate_text_free_multi_engine(
-    payload_text: str,
+def _resolve_mymemory_code(code: str) -> str | None:
+    """Map short language codes (e.g. 'ko', 'pt', 'en') to MyMemory-compatible BCP-47 locales."""
+    global _MYMEMORY_SUPPORTED_CACHE
+    c = str(code or "").strip().lower().replace("_", "-")
+    if not c or c == "auto":
+        return None
+    mapped = _MYMEMORY_LOCALE_MAP.get(c) or _MYMEMORY_LOCALE_MAP.get(c.split("-")[0])
+    if mapped:
+        return mapped
+    try:
+        if _MYMEMORY_SUPPORTED_CACHE is None:
+            from deep_translator import MyMemoryTranslator
+
+            sup = MyMemoryTranslator(source="en-US", target="pt-BR").get_supported_languages(as_dict=True)
+            _MYMEMORY_SUPPORTED_CACHE = {str(v).lower() for v in sup.values()} | {str(k).lower() for k in sup.keys()}
+        if c in _MYMEMORY_SUPPORTED_CACHE:
+            return c
+    except Exception:
+        pass
+    return None
+
+
+def _lonarpg_translate_batch_deep_translator(
+    batch: list[str],
     src: str,
     tgt: str,
     cancel_check: Callable[[], bool] | None = None,
-) -> str:
-    """Resilient free translation waterfall: Google GTX -> Google dict-chrome-ex -> deep-translator Google -> MyMemory."""
-    errors: list[str] = []
+) -> tuple[list[str] | None, str, bool]:
+    """Port of LonaRPG-Translate-main/mods/tradutor_google.py _traduzir_lote().
 
-    # 1 & 2. Official web-extension Google Translate JSON endpoints (fast, reliable, no HTML scraping)
+    Returns ``(results_or_none, last_error, hit_rate_limit)``.
+    """
+    try:
+        from deep_translator import GoogleTranslator
+    except ImportError as exc:
+        return None, f"deep_translator não instalado: {exc}", False
+
+    last_err = ""
+    hit_429 = False
+
+    for attempt in range(1, _GOOGLE_MAX_RETRIES + 1):
+        if cancel_check and cancel_check():
+            raise InterruptedError("Tradução cancelada pelo administrador.")
+        try:
+            tr = GoogleTranslator(source=src or "auto", target=tgt)
+            if hasattr(tr, "translate_batch"):
+                res = tr.translate_batch(batch)
+                if isinstance(res, list) and len(res) == len(batch):
+                    return [html.unescape(str(r)) if r else batch[i] for i, r in enumerate(res)], "", hit_429
+            # Fallback if a mock/version only exposes translate()
+            joined = f"\n{_DELIM_MARKER}\n".join(batch)
+            raw = tr.translate(joined)
+            if raw:
+                parts = [html.unescape(p).strip() for p in _DELIM_SPLIT_RE.split(str(raw))]
+                if len(parts) == len(batch):
+                    return [parts[i] if parts[i] else batch[i] for i in range(len(batch))], "", hit_429
+            # Single-item calls via translate()
+            out_single: list[str] = []
+            for item in batch:
+                val = tr.translate(item)
+                out_single.append(html.unescape(str(val)) if val else item)
+            return out_single, "", hit_429
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            last_err = str(exc)
+            low = last_err.lower()
+            if "429" in low or "too many requests" in low or "rate limit" in low:
+                hit_429 = True
+            if attempt < _GOOGLE_MAX_RETRIES:
+                wait_s = (4.5 if hit_429 else 3.0) * attempt
+                # Sleep in short steps so cancel stays responsive
+                end = time.monotonic() + wait_s
+                while time.monotonic() < end:
+                    if cancel_check and cancel_check():
+                        raise InterruptedError("Tradução cancelada pelo administrador.")
+                    time.sleep(0.25)
+
+    return None, last_err, hit_429
+
+
+def _translate_fallback_endpoints(
+    text: str,
+    src: str,
+    tgt: str,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[str | None, str]:
+    """Secondary fallback: Google GTX / dict-chrome-ex JSON POST, then locale-safe MyMemory."""
+    errors: list[str] = []
     for client in ("gtx", "dict-chrome-ex"):
-        for attempt in range(3):
+        for attempt in range(2):
             if cancel_check and cancel_check():
                 raise InterruptedError("Tradução cancelada pelo administrador.")
             try:
-                res = _google_translate_single_endpoint(payload_text, src, tgt, client=client)
+                res = _google_translate_single_endpoint(text, src or "auto", tgt, client=client)
                 if res.strip():
-                    return res
+                    return res, ""
             except InterruptedError:
                 raise
             except HTTPError as exc:
                 errors.append(f"{client}: HTTP {exc.code}")
-                if exc.code in {429, 500, 502, 503, 504} and attempt < 2:
-                    time.sleep(1.2 * (attempt + 1))
+                if exc.code in {429, 500, 502, 503, 504} and attempt < 1:
+                    time.sleep(2.5 * (attempt + 1))
                     continue
                 break
             except Exception as exc:
                 errors.append(f"{client}: {exc}")
-                if attempt < 2:
-                    time.sleep(0.8 * (attempt + 1))
-                    continue
                 break
 
-    # 3. Fallback: deep-translator GoogleTranslator
-    if cancel_check and cancel_check():
-        raise InterruptedError("Tradução cancelada pelo administrador.")
-    try:
-        from deep_translator import GoogleTranslator
-        gt_out = GoogleTranslator(source=src or "auto", target=tgt).translate(payload_text)
-        if gt_out and str(gt_out).strip():
-            return html.unescape(str(gt_out))
-    except Exception as exc:
-        errors.append(f"deep-translator: {exc}")
-
-    # 4. Fallback: MyMemory (free API when Google blocks IP)
-    if cancel_check and cancel_check():
-        raise InterruptedError("Tradução cancelada pelo administrador.")
-    if src and src != "auto" and len(payload_text) <= 450:
+    mm_src = _resolve_mymemory_code(src)
+    mm_tgt = _resolve_mymemory_code(tgt)
+    if mm_src and mm_tgt and mm_src != mm_tgt and len(text) <= 450:
+        if cancel_check and cancel_check():
+            raise InterruptedError("Tradução cancelada pelo administrador.")
         try:
             from deep_translator import MyMemoryTranslator
-            mm_out = MyMemoryTranslator(source=src, target=tgt).translate(payload_text)
-            if mm_out and str(mm_out).strip():
-                return html.unescape(str(mm_out))
-        except Exception as exc:
-            errors.append(f"MyMemory: {exc}")
 
-    raise RuntimeError(
-        f"Google Tradutor falhou em todos os motores gratuitos ({'; '.join(errors[-3:])})."
-    )
+            mm_out = MyMemoryTranslator(source=mm_src, target=mm_tgt).translate(text)
+            if mm_out and str(mm_out).strip():
+                return html.unescape(str(mm_out)), ""
+        except Exception as exc:
+            errors.append(f"MyMemory ({mm_src}->{mm_tgt}): {exc}")
+
+    return None, "; ".join(errors[-3:])
 
 
 def _translate_batch_google_free(
@@ -1048,6 +1435,10 @@ def _translate_batch_google_free(
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> list[str]:
+    """Translate SRT cues using LonaRPG's battle-tested deep_translator.GoogleTranslator.translate_batch()."""
+    if not texts:
+        return []
+
     src = _normalize_lang_code(source_lang, for_google=True)
     if not src or src == "auto":
         detected = detect_text_language(texts)
@@ -1055,59 +1446,291 @@ def _translate_batch_google_free(
             src = _normalize_lang_code(detected, for_google=True)
     tgt = _normalize_lang_code(target_lang, for_google=True)
 
-    results = [""] * len(texts)
-    # Chunk up to ~3800 chars or 25 cues per POST request (much faster and avoids rate limits)
-    idx = 0
+    # Shield inline SRT tags (<i/>, {\an8}, etc.) before translating
+    shielded_all: list[str] = []
+    tag_maps: list[list[tuple[str, str]]] = []
+    for t in texts:
+        sh, tmap = _shield_inline_tags(t)
+        shielded_all.append(sh)
+        tag_maps.append(tmap)
+
+    results = list(texts)
     total = max(1, len(texts))
+    pause_secs = _GOOGLE_BATCH_PAUSE
+    idx = 0
+
     while idx < len(texts):
         if cancel_check and cancel_check():
             raise InterruptedError("Tradução cancelada pelo administrador.")
+
         batch_indices: list[int] = []
         char_acc = 0
-        while idx < len(texts) and len(batch_indices) < 25:
-            tlen = len(texts[idx]) + len(_DELIM_MARKER) + 2
-            if batch_indices and char_acc + tlen > 3800:
+        while idx < len(texts) and len(batch_indices) < _GOOGLE_BATCH_SIZE:
+            tlen = len(shielded_all[idx])
+            if batch_indices and char_acc + tlen > _GOOGLE_MAX_BATCH_CHARS:
                 break
             batch_indices.append(idx)
             char_acc += tlen
             idx += 1
 
-        chunk_texts = [texts[i] for i in batch_indices]
-        joined = f"\n{_DELIM_MARKER}\n".join(chunk_texts)
-        translated_parts: list[str] | None = None
-        try:
-            raw_joined = _translate_text_free_multi_engine(
+        batch_texts = [shielded_all[i] for i in batch_indices]
+
+        # 1. Primary engine: LonaRPG-Translate-main translate_batch() with retry/backoff
+        translated_batch, batch_err, hit_429 = _lonarpg_translate_batch_deep_translator(
+            batch_texts, src or "auto", tgt, cancel_check=cancel_check
+        )
+        if hit_429:
+            pause_secs = min(6.0, pause_secs + 1.5)
+
+        if translated_batch is None:
+            # 2. Secondary fallback: GTX/dict-chrome-ex joined batch, then per-cue with locale-safe MyMemory
+            joined = f"\n{_DELIM_MARKER}\n".join(batch_texts)
+            fb_joined, fb_err = _translate_fallback_endpoints(
                 joined, src or "auto", tgt, cancel_check=cancel_check
             )
-            parts = [p.strip() for p in _DELIM_SPLIT_RE.split(raw_joined)]
-            if len(parts) == len(chunk_texts):
-                translated_parts = parts
-        except InterruptedError:
-            raise
-        except Exception:
-            translated_parts = None
-
-        if translated_parts is None:
-            # Fallback to single-cue translation for this small batch
-            translated_parts = []
-            for single in chunk_texts:
-                translated_parts.append(
-                    _translate_text_free_multi_engine(
-                        single, src or "auto", tgt, cancel_check=cancel_check
+            if fb_joined:
+                parts = [p.strip() for p in _DELIM_SPLIT_RE.split(fb_joined)]
+                if len(parts) == len(batch_texts):
+                    translated_batch = parts
+            if translated_batch is None:
+                translated_batch = []
+                single_errors: list[str] = []
+                for s_txt in batch_texts:
+                    out_s, err_s = _translate_fallback_endpoints(
+                        s_txt, src or "auto", tgt, cancel_check=cancel_check
                     )
-                    or single
-                )
-                time.sleep(0.2)
+                    if out_s is None:
+                        single_errors.append(err_s or batch_err or fb_err)
+                        raise RuntimeError(
+                            "Google Tradutor falhou em todos os motores gratuitos "
+                            f"({'; '.join(filter(None, [batch_err, fb_err, err_s]))})."
+                        )
+                    translated_batch.append(out_s)
+                    time.sleep(0.35)
 
         for pos, orig_idx in enumerate(batch_indices):
-            results[orig_idx] = translated_parts[pos] or texts[orig_idx]
+            restored = _restore_inline_tags(translated_batch[pos] or batch_texts[pos], tag_maps[orig_idx])
+            results[orig_idx] = restored.strip() or texts[orig_idx]
 
         if progress_cb:
             progress_cb(min(95.0, (idx / total) * 90.0))
+
+        # LonaRPG pacing pause between batches (prevents HTTP 429 rate-limits)
         if idx < len(texts):
-            time.sleep(0.25)
+            end = time.monotonic() + pause_secs
+            while time.monotonic() < end:
+                if cancel_check and cancel_check():
+                    raise InterruptedError("Tradução cancelada pelo administrador.")
+                time.sleep(0.2)
 
     return results
+
+
+# ---------------------------------------------------------------------------
+# Provider 3: Argos Translate (argos-translate-master + MiniSBD + PyTorch 2.6+ fix)
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _argos_torch_load_compat():
+    """Thread-safe fallback allowing PyTorch 2.6+ to load trusted legacy Argos/Stanza .pt checkpoints."""
+    try:
+        import torch
+    except ImportError:
+        yield
+        return
+
+    orig_load = getattr(torch, "load", None)
+    if orig_load is None:
+        yield
+        return
+
+    def _safe_argos_load(*args, **kwargs):
+        try:
+            return orig_load(*args, **kwargs)
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_weights_only_issue = (
+                "weights_only" in msg
+                or "zipfile format" in msg
+                or "weightsunpickler" in msg
+                or "unsupported global" in msg
+            )
+            if is_weights_only_issue and kwargs.get("weights_only", True) is not False:
+                retry_kwargs = dict(kwargs)
+                retry_kwargs["weights_only"] = False
+                return orig_load(*args, **retry_kwargs)
+            raise
+
+    torch.load = _safe_argos_load
+    try:
+        yield
+    finally:
+        torch.load = orig_load
+
+
+def _ensure_argos_loaded():
+    # Prefer MiniSBD (fast ONNX sentence boundary detector from argos-translate-master)
+    # so Stanza/PyTorch legacy checkpoint issues are bypassed whenever possible!
+    try:
+        import minisbd  # noqa: F401
+
+        os.environ.setdefault("ARGOS_CHUNK_TYPE", "MINISBD")
+    except ImportError:
+        pass
+
+    try:
+        import argostranslate.package
+        import argostranslate.translate
+
+        return argostranslate.package, argostranslate.translate
+    except ImportError as exc:
+        raise RuntimeError(
+            "Biblioteca 'argostranslate' não instalada. Execute pip install -r requirements.txt."
+        ) from exc
+
+
+def list_argos_installed_packages() -> list[dict]:
+    with _ARGOS_LOCK:
+        pkg_mod, _tr_mod = _ensure_argos_loaded()
+        installed = pkg_mod.get_installed_packages()
+        return [
+            {
+                "from_code": p.from_code,
+                "from_name": p.from_name,
+                "to_code": p.to_code,
+                "to_name": p.to_name,
+                "version": str(getattr(p, "package_version", "") or ""),
+            }
+            for p in installed
+        ]
+
+
+def list_argos_available_packages(refresh: bool = False) -> list[dict]:
+    with _ARGOS_LOCK:
+        pkg_mod, _tr_mod = _ensure_argos_loaded()
+        if refresh:
+            pkg_mod.update_package_index()
+        available = pkg_mod.get_available_packages()
+        if not available and not refresh:
+            pkg_mod.update_package_index()
+            available = pkg_mod.get_available_packages()
+
+        installed_pairs = {(p.from_code, p.to_code) for p in pkg_mod.get_installed_packages()}
+        return [
+            {
+                "from_code": p.from_code,
+                "from_name": p.from_name,
+                "to_code": p.to_code,
+                "to_name": p.to_name,
+                "installed": (p.from_code, p.to_code) in installed_pairs,
+            }
+            for p in available
+        ]
+
+
+def install_argos_package(from_code: str, to_code: str) -> dict:
+    with _ARGOS_LOCK:
+        pkg_mod, tr_mod = _ensure_argos_loaded()
+        src = _normalize_lang_for_argos(from_code)
+        tgt = _normalize_lang_for_argos(to_code)
+        pkg_mod.update_package_index()
+        available = pkg_mod.get_available_packages()
+        match = next((p for p in available if p.from_code == src and p.to_code == tgt), None)
+        if not match:
+            raise ValueError(f"Pacote Argos Translate '{src} -> {tgt}' não encontrado no índice oficial.")
+        download_path = match.download()
+        pkg_mod.install_from_path(download_path)
+        if hasattr(tr_mod, "load_installed_languages"):
+            try:
+                tr_mod.load_installed_languages()
+            except Exception:
+                pass
+        return {
+            "from_code": match.from_code,
+            "from_name": match.from_name,
+            "to_code": match.to_code,
+            "to_name": match.to_name,
+            "installed": True,
+        }
+
+
+def _translate_batch_argos_offline(
+    texts: list[str],
+    source_lang: str,
+    target_lang: str,
+    cancel_check: Callable[[], bool] | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+) -> list[str]:
+    if not texts:
+        return []
+
+    with _ARGOS_LOCK:
+        _pkg_mod, tr_mod = _ensure_argos_loaded()
+        src = _normalize_lang_for_argos(source_lang)
+        tgt = _normalize_lang_for_argos(target_lang)
+        detected_txt = detect_text_language(texts)
+        if not src or src == "auto":
+            src = _normalize_lang_for_argos(detected_txt) if detected_txt else ""
+        elif src == tgt and detected_txt and _normalize_lang_for_argos(detected_txt) != tgt:
+            src = _normalize_lang_for_argos(detected_txt)
+
+        if not src or src == "auto":
+            raise ValueError(
+                "Não foi possível detectar o idioma de origem automaticamente para usar o Argos Offline. "
+                "Selecione o idioma de Origem manualmente (ex: EN, KO, PT)."
+            )
+        if not tgt or tgt == "auto":
+            raise ValueError("Selecione um idioma de destino válido para traduzir.")
+        if src == tgt:
+            return list(texts)
+
+        installed_langs = tr_mod.get_installed_languages()
+        from_lang = next((l for l in installed_langs if _normalize_lang_for_argos(l.code) == src), None)
+        to_lang = next((l for l in installed_langs if _normalize_lang_for_argos(l.code) == tgt), None)
+        if not from_lang or not to_lang:
+            avail_codes = ", ".join(sorted(l.code for l in installed_langs)) or "nenhum"
+            raise ValueError(
+                f"Pacote offline Argos '{src} -> {tgt}' não está instalado (idiomas instalados: {avail_codes}). "
+                "Instale-o no Gerenciador de Pacotes Argos ou use Google (Gratuito)."
+            )
+        translation = from_lang.get_translation(to_lang)
+        if not translation:
+            raise ValueError(
+                f"Não há rota de tradução offline instalada de '{src}' para '{tgt}' no Argos Translate. "
+                f"Instale o pacote '{src} -> {tgt}' (ou use pivô '{src} -> en' + 'en -> {tgt}')."
+            )
+
+        out: list[str] = []
+        total = max(1, len(texts))
+        with _argos_torch_load_compat():
+            for i, item in enumerate(texts, 1):
+                if cancel_check and cancel_check():
+                    raise InterruptedError("Tradução offline cancelada pelo administrador.")
+                if not item or not item.strip():
+                    out.append(item)
+                    continue
+                # True LonaRPG shield_v5 tag separation: tags NEVER enter Argos/SentencePiece!
+                segments = _split_inline_tags(item)
+                rebuilt: list[str] = []
+                for is_tag, seg_txt in segments:
+                    if is_tag or not seg_txt.strip():
+                        rebuilt.append(seg_txt)
+                    else:
+                        lead = seg_txt[: len(seg_txt) - len(seg_txt.lstrip())]
+                        trail = seg_txt[len(seg_txt.rstrip()) :]
+                        core = seg_txt.strip()
+                        translated_core = str(translation.translate(core) or core).strip()
+                        rebuilt.append(f"{lead}{translated_core}{trail}")
+                out.append("".join(rebuilt))
+                if progress_cb and (i % 5 == 0 or i == total):
+                    progress_cb(min(95.0, (i / total) * 90.0))
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Provider Smoke Test & High-level SRT Translation
+# ---------------------------------------------------------------------------
 
 
 def test_translation_provider(
@@ -1118,22 +1741,32 @@ def test_translation_provider(
     google_api_key: str = "",
 ) -> dict:
     """Run a quick live translation smoke test for the selected provider."""
-    sample = "Hello world, welcome to this lesson!"
-    if source_lang == "pt" and target_lang != "pt":
-        sample = "Olá mundo, bem-vindo a esta aula!"
+    samples = {
+        "pt": "Olá mundo, bem-vindo a esta aula!",
+        "ko": "안녕하세요, 오늘 수업에 오신 것을 환영합니다!",
+        "ja": "こんにちは、今日のレッスンへようこそ！",
+        "es": "¡Hola mundo, bienvenido a esta clase!",
+        "en": "Hello world, welcome to this lesson!",
+    }
+    norm_src = _normalize_lang_code(source_lang)
+    sample = samples.get(norm_src, "Hello world, welcome to this lesson!")
+    if norm_src == _normalize_lang_code(target_lang):
+        norm_src = "en" if _normalize_lang_code(target_lang) != "en" else "pt"
+        sample = samples[norm_src]
+
     try:
         if provider == "google_official":
-            out = _translate_batch_google_official([sample], source_lang, target_lang, google_api_key)[0]
+            out = _translate_batch_google_official([sample], norm_src, target_lang, google_api_key)[0]
         elif provider == "google_free":
-            out = _translate_batch_google_free([sample], source_lang, target_lang)[0]
+            out = _translate_batch_google_free([sample], norm_src, target_lang)[0]
         elif provider == "argos_offline":
-            out = _translate_batch_argos_offline([sample], source_lang, target_lang)[0]
+            out = _translate_batch_argos_offline([sample], norm_src, target_lang)[0]
         else:
             return {"ok": False, "provider": provider, "error": f"Provedor inválido: {provider}"}
         return {
             "ok": True,
             "provider": provider,
-            "source_lang": source_lang,
+            "source_lang": norm_src,
             "target_lang": target_lang,
             "sample_in": sample,
             "sample_out": out,
@@ -1143,129 +1776,12 @@ def test_translation_provider(
         return {
             "ok": False,
             "provider": provider,
-            "source_lang": source_lang,
+            "source_lang": norm_src,
             "target_lang": target_lang,
             "sample_in": sample,
             "sample_out": "",
             "error": str(exc),
         }
-
-
-def _ensure_argos_loaded():
-    try:
-        import argostranslate.package
-        import argostranslate.translate
-        return argostranslate.package, argostranslate.translate
-    except ImportError as exc:
-        raise RuntimeError(
-            "Biblioteca 'argostranslate' não instalada. Execute pip install -r requirements.txt."
-        ) from exc
-
-
-def list_argos_installed_packages() -> list[dict]:
-    pkg_mod, _tr_mod = _ensure_argos_loaded()
-    installed = pkg_mod.get_installed_packages()
-    return [
-        {
-            "from_code": p.from_code,
-            "from_name": p.from_name,
-            "to_code": p.to_code,
-            "to_name": p.to_name,
-            "version": str(getattr(p, "package_version", "") or ""),
-        }
-        for p in installed
-    ]
-
-
-def list_argos_available_packages(refresh: bool = False) -> list[dict]:
-    pkg_mod, _tr_mod = _ensure_argos_loaded()
-    if refresh:
-        pkg_mod.update_package_index()
-    available = pkg_mod.get_available_packages()
-    if not available and not refresh:
-        pkg_mod.update_package_index()
-        available = pkg_mod.get_available_packages()
-
-    installed_pairs = {(p.from_code, p.to_code) for p in pkg_mod.get_installed_packages()}
-    return [
-        {
-            "from_code": p.from_code,
-            "from_name": p.from_name,
-            "to_code": p.to_code,
-            "to_name": p.to_name,
-            "installed": (p.from_code, p.to_code) in installed_pairs,
-        }
-        for p in available
-    ]
-
-
-def install_argos_package(from_code: str, to_code: str) -> dict:
-    pkg_mod, _tr_mod = _ensure_argos_loaded()
-    src = _normalize_lang_code(from_code)
-    tgt = _normalize_lang_code(to_code)
-    pkg_mod.update_package_index()
-    available = pkg_mod.get_available_packages()
-    match = next((p for p in available if p.from_code == src and p.to_code == tgt), None)
-    if not match:
-        raise ValueError(f"Pacote Argos Translate '{src} -> {tgt}' não encontrado no índice oficial.")
-    download_path = match.download()
-    pkg_mod.install_from_path(download_path)
-    return {
-        "from_code": match.from_code,
-        "from_name": match.from_name,
-        "to_code": match.to_code,
-        "to_name": match.to_name,
-        "installed": True,
-    }
-
-
-def _translate_batch_argos_offline(
-    texts: list[str],
-    source_lang: str,
-    target_lang: str,
-    cancel_check: Callable[[], bool] | None = None,
-    progress_cb: Callable[[float], None] | None = None,
-) -> list[str]:
-    _pkg_mod, tr_mod = _ensure_argos_loaded()
-    src = _normalize_lang_code(source_lang)
-    tgt = _normalize_lang_code(target_lang)
-    detected_txt = detect_text_language(texts)
-    if not src or src == "auto":
-        src = detected_txt
-    elif src == tgt and detected_txt and detected_txt != tgt:
-        src = detected_txt
-
-    if not src or src == "auto":
-        raise ValueError(
-            "Não foi possível detectar o idioma de origem da legenda automaticamente para usar o Argos Offline. Selecione o idioma de Origem manualmente (ex: PT)."
-        )
-    if not tgt or tgt == "auto":
-        raise ValueError("Selecione um idioma de destino válido para traduzir.")
-    if src == tgt:
-        return list(texts)
-
-    installed_langs = tr_mod.get_installed_languages()
-    from_lang = next((l for l in installed_langs if l.code == src), None)
-    to_lang = next((l for l in installed_langs if l.code == tgt), None)
-    if not from_lang or not to_lang:
-        raise ValueError(
-            f"Pacote offline Argos '{src} -> {tgt}' não está instalado. Instale-o no Gerenciador de Pacotes Argos ou use Google (Gratuito)."
-        )
-    translation = from_lang.get_translation(to_lang)
-    if not translation:
-        raise ValueError(
-            f"Não há rota de tradução offline instalada de '{src}' para '{tgt}' no Argos Translate. Instale o pacote '{src} -> {tgt}'."
-        )
-
-    out: list[str] = []
-    total = max(1, len(texts))
-    for i, item in enumerate(texts, 1):
-        if cancel_check and cancel_check():
-            raise InterruptedError("Tradução offline cancelada pelo administrador.")
-        out.append(str(translation.translate(item) or item))
-        if progress_cb and (i % 10 == 0 or i == total):
-            progress_cb(min(95.0, (i / total) * 90.0))
-    return out
 
 
 def translate_srt_content(
@@ -1278,7 +1794,7 @@ def translate_srt_content(
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> tuple[str, int]:
-    """Translate SRT cues preserving indices, timestamps, and block structure."""
+    """Translate SRT cues preserving indices, timestamps, tags, and block structure."""
     blocks = parse_srt_blocks(raw_srt)
     if not blocks:
         raise ValueError("Nenhuma legenda com timestamps válidos (.srt/.vtt) encontrada para traduzir.")
@@ -1304,13 +1820,18 @@ def translate_srt_content(
 
     tgt_base = _normalize_lang_code(target_lang)
     if detected_src and tgt_base and detected_src != tgt_base:
-        substantial = [(cue_texts[i], translated[i]) for i in range(len(cue_texts)) if len(cue_texts[i].strip()) >= 12]
+        substantial = [
+            (cue_texts[i], translated[i])
+            for i in range(len(cue_texts))
+            if len(cue_texts[i].strip()) >= 12
+        ]
         if len(substantial) >= 2:
             unchanged = sum(1 for a, b in substantial if a.strip() == (b or "").strip())
             detected_out = detect_text_language(translated)
             if unchanged / len(substantial) >= 0.85 and detected_out == detected_src:
                 raise RuntimeError(
-                    f"A tradução para '{tgt_base.upper()}' manteve o texto original em '{detected_src.upper()}' sem traduzir (motor: {provider})."
+                    f"A tradução para '{tgt_base.upper()}' manteve o texto original em '{detected_src.upper()}' "
+                    f"sem traduzir (motor: {provider})."
                 )
 
     out_blocks = [
@@ -1326,6 +1847,8 @@ def translate_lesson_srt(
     lesson_row,
     *,
     course_dir: Path | None = None,
+    shadow_dir: Path | None = None,
+    output_dir: Path | str | None = None,
     source_file: str = "",
     source_lang: str = "auto",
     target_lang: str = "pt",
@@ -1334,7 +1857,7 @@ def translate_lesson_srt(
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> dict:
-    """Read source SRT (from disk or DB transcript), translate it, and save '<stem>.<target_lang>.srt'."""
+    """Read source subtitle (from Acervo shadow, disk, or DB), translate, and save to ``output_dir`` or Acervo."""
     vpath_str = (lesson_row["video"] or "").strip() if lesson_row else ""
     vp = Path(os.path.abspath(strip_win_long_prefix(vpath_str))) if vpath_str else None
     raw_target = re.sub(r"[^a-zA-Z0-9_-]", "", str(target_lang or "pt").strip().lower()) or "pt"
@@ -1344,20 +1867,27 @@ def translate_lesson_srt(
 
     chosen_src_path: Path | None = None
     raw_content = ""
+    all_tracks = detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir, shadow_dir=shadow_dir)
 
     if source_file and os.path.isfile(win_long_path(source_file)):
-        chosen_src_path = Path(os.path.abspath(strip_win_long_prefix(source_file)))
+        cand = Path(os.path.abspath(strip_win_long_prefix(source_file)))
+        if cand.suffix.lower() == ".idx":
+            raise ValueError(
+                f"O arquivo '{cand.name}' é uma legenda de imagem VobSub (.idx/.sub) e não pode ser traduzido "
+                "como texto diretamente. Gere uma legenda .srt pelo AutoSubs/Whisper ou envie um arquivo .srt."
+            )
+        chosen_src_path = cand
     elif vp and os.path.isfile(win_long_path(vp)):
-        tracks = detect_lesson_subtitle_tracks(lesson_row, course_dir=course_dir)
         clean_src_req = _normalize_lang_code(source_lang)
-        timed = [t for t in tracks if t["ext"] in {".srt", ".vtt"}]
+        timed = [t for t in all_tracks if t["ext"] in {".srt", ".vtt"}]
         preferred = []
         if clean_src_req and clean_src_req != "auto":
             preferred = [t for t in timed if t["lang"] == clean_src_req]
         if not preferred:
-            # Prefer a track whose language differs from target_lang (prioritize known non-target language over unknown '')
             non_target = [t for t in timed if t["lang"] != clean_target.lower()]
-            non_target.sort(key=lambda t: (0 if t["lang"] else 1, t["name"].casefold()))
+            non_target.sort(
+                key=lambda t: (0 if t["lang"] else 1, 0 if not t.get("external") else 1, t["name"].casefold())
+            )
             preferred = non_target or timed
         if preferred:
             chosen_src_path = Path(preferred[0]["path"])
@@ -1373,6 +1903,11 @@ def translate_lesson_srt(
         raw_content = lesson_row["transcript"]
 
     if not raw_content.strip():
+        if any(t["ext"] == ".idx" for t in all_tracks):
+            raise ValueError(
+                "Esta aula possui apenas legenda de imagem VobSub (.idx/.sub). "
+                "Gere uma legenda .srt via AutoSubs/Whisper ou envie um .srt para traduzir."
+            )
         raise ValueError("Esta aula não possui legenda/transcrição de origem para traduzir.")
 
     if not source_lang or source_lang == "auto":
@@ -1391,7 +1926,16 @@ def translate_lesson_srt(
     )
 
     out_path_str = ""
-    if vp and os.path.isdir(win_long_path(vp.parent)):
+    effective_out_dir = output_dir if output_dir is not None else shadow_dir
+    if effective_out_dir is not None and str(effective_out_dir).strip():
+        target_dir = Path(os.path.abspath(strip_win_long_prefix(str(effective_out_dir))))
+        os.makedirs(win_long_path(target_dir), exist_ok=True)
+        stem = vp.stem if vp else re.sub(r'[<>:"/\\|?*]', "_", lesson_row["title"] or f"aula-{lesson_row['id']}").strip(". ")
+        out_path = target_dir / f"{stem}.{clean_target}.srt"
+        with open(win_long_path(out_path), "w", encoding="utf-8") as fh:
+            fh.write(translated_srt)
+        out_path_str = str(out_path)
+    elif vp and os.path.isdir(win_long_path(vp.parent)):
         out_path = vp.with_name(f"{vp.stem}.{clean_target}.srt")
         with open(win_long_path(out_path), "w", encoding="utf-8") as fh:
             fh.write(translated_srt)
@@ -1403,11 +1947,14 @@ def translate_lesson_srt(
             fh.write(translated_srt)
         out_path_str = str(out_path)
 
+    detail = f"Traduzida ({source_lang or 'auto'} -> {clean_target}) via {provider} ({cues_count} legendas)"
+    if effective_out_dir is not None:
+        detail += " • salva no Acervo (pasta externa intacta)"
     return {
         "srt_path": out_path_str,
         "target_lang": clean_target,
         "provider": provider,
         "content": translated_srt,
         "cues_count": cues_count,
-        "detail": f"Traduzida ({source_lang or 'auto'} -> {clean_target}) via {provider} ({cues_count} legendas)",
+        "detail": detail,
     }

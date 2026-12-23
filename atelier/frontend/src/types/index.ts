@@ -404,6 +404,11 @@ export interface SubtitleTrackFile {
   path: string;
   ext: string;
   lang: string;
+  external?: boolean;
+  is_bitmap?: boolean;
+  format_note?: string;
+  cue_count?: number;
+  has_paired_sub?: boolean;
 }
 
 export interface SubtitleLessonStatus {
@@ -415,6 +420,8 @@ export interface SubtitleLessonStatus {
   video_exists: boolean;
   video_name: string;
   has_timed_transcript: boolean;
+  has_idx_subtitle?: boolean;
+  is_external?: boolean;
   tracks: SubtitleTrackFile[];
   languages: string[];
   status_badge: 'none' | 'original' | 'translated';
