@@ -109,6 +109,8 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     autosubs_available: false,
     autosubs_model: 'small',
     autosubs_lang: 'auto',
+    autosubs_gpu_mode: 'auto',
+    autosubs_engine: 'auto',
     subtitle_translate_provider: 'google_free',
     google_translate_api_key_set: false,
     google_translate_api_key_hint: '',
@@ -269,6 +271,9 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
 
   // Queue monitor
   const [queue, setQueue] = useState<SubtitleQueueStatus | null>(null);
+  const [elapsedTick, setElapsedTick] = useState<number>(0);
+  const lastDoneRef = useRef<number>(0);
+  const lastErrRef = useRef<number>(0);
 
   const visibleCourses = useMemo(() => {
     if (!selectedFormationId) return catalog.courses;
@@ -374,7 +379,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     void loadCourseTree(selectedCourseId);
   }, [selectedCourseId, loadCourseTree]);
 
-  // Poll queue automatically while jobs are pending/running; refresh tree on every completion AND when queue hits 0
+  // Poll queue every 1s while jobs are pending/running; refresh tree on every completion AND when queue hits 0
   useEffect(() => {
     const curPending = queue?.total_pending || 0;
     if (prevPendingRef.current > 0 && curPending === 0) {
@@ -382,21 +387,46 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
       onCatalogChanged();
     }
     prevPendingRef.current = curPending;
+    lastDoneRef.current = queue?.done_count || 0;
+    lastErrRef.current = queue?.error_count || 0;
 
     const active = Boolean(queue && curPending > 0 && !queue.paused);
     if (!active) return;
-    const prevDone = queue?.done_count || 0;
-    const prevErr = queue?.error_count || 0;
     const timer = window.setInterval(() => {
       void loadQueue().then((next) => {
-        if (next && (next.done_count > prevDone || next.error_count > prevErr || next.total_pending === 0)) {
+        if (
+          next &&
+          (next.done_count > lastDoneRef.current ||
+            next.error_count > lastErrRef.current ||
+            next.total_pending === 0)
+        ) {
           if (selectedCourseId) void loadCourseTree(selectedCourseId);
           onCatalogChanged();
         }
       });
-    }, 1500);
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [queue?.total_pending, queue?.paused, queue?.done_count, queue?.error_count, loadQueue, loadCourseTree, selectedCourseId, onCatalogChanged]);
+
+  // Smooth 1s ticking elapsed timer so the UI always visibly confirms the active job is alive
+  useEffect(() => {
+    const activeId = queue?.active_job?.id;
+    if (!activeId || queue?.paused) {
+      setElapsedTick(0);
+      return;
+    }
+    setElapsedTick(Math.max(0, Math.round(queue.active_job?.elapsed_seconds || 0)));
+    const tick = window.setInterval(() => {
+      setElapsedTick((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [queue?.active_job?.id, queue?.paused]);
+
+  useEffect(() => {
+    if (typeof queue?.active_job?.elapsed_seconds === 'number' && queue.active_job.elapsed_seconds > 0) {
+      setElapsedTick((prev) => Math.max(prev, Math.round(queue.active_job!.elapsed_seconds!)));
+    }
+  }, [queue?.active_job?.elapsed_seconds]);
 
   const handleTestTranslator = async () => {
     setTestingTranslator(true);
@@ -575,6 +605,8 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
         autosubs_exe_path: settings.autosubs_exe_path,
         autosubs_model: settings.autosubs_model,
         autosubs_lang: settings.autosubs_lang,
+        autosubs_gpu_mode: settings.autosubs_gpu_mode || 'auto',
+        autosubs_engine: settings.autosubs_engine || 'auto',
         subtitle_translate_provider: settings.subtitle_translate_provider,
         openai_model: settings.openai_model || 'gpt-4o-mini',
         deepseek_model: settings.deepseek_model || 'deepseek-chat',
@@ -865,9 +897,29 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
   const queueTotalBatch = queue
     ? queue.total_pending + queue.done_count + queue.error_count
     : 0;
-  const queueDoneBatch = queue ? queue.done_count + queue.error_count : 0;
+  const activeJobPct = queue?.active_job
+    ? Math.max(0, Math.min(100, Math.round(Number(queue.active_job.progress || 0))))
+    : 0;
   const queuePct =
-    queueTotalBatch > 0 ? Math.min(100, Math.round((queueDoneBatch / queueTotalBatch) * 100)) : 0;
+    queue && typeof queue.overall_progress === 'number'
+      ? Math.max(0, Math.min(100, Math.round(queue.overall_progress)))
+      : queueTotalBatch > 0
+        ? Math.min(
+            100,
+            Math.round(
+              ((queue!.done_count + queue!.error_count + activeJobPct / 100) / queueTotalBatch) *
+                100,
+            ),
+          )
+        : 0;
+  const formatElapsed = (secs: number) => {
+    const s = Math.max(0, Math.floor(secs));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    const h = Math.floor(m / 60);
+    if (h > 0) return `${String(h).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+    return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  };
 
   return (
     <div className="space-y-6">
@@ -914,25 +966,46 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
       {queue && (queue.total_pending > 0 || queue.jobs.length > 0) && (
         <div className="sticky top-16 z-20 space-y-3 rounded-2xl border border-[var(--accent)]/40 bg-[var(--surface)] p-4 shadow-lg">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
               {queue.active_job && !queue.paused ? (
-                <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" />
               ) : (
-                <Sparkles className="h-4 w-4 text-[var(--accent)]" />
+                <Sparkles className="h-4 w-4 shrink-0 text-[var(--accent)]" />
               )}
-              <div className="text-xs">
-                <p className="font-bold text-[var(--ink)]">
-                  {queue.active_job
-                    ? `Processando: ${queue.active_job.lesson_title} (${
-                        queue.active_job.kind === 'generate'
-                          ? 'Gerar SRT'
-                          : `Traduzir ${(queue.active_job.source_lang || 'auto').toUpperCase()} → ${queue.active_job.target_lang.toUpperCase()}`
-                      })`
-                    : queue.paused
-                      ? 'Fila pausada'
-                      : 'Fila de Legendas & Tradução'}
-                </p>
+              <div className="min-w-0 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="truncate font-bold text-[var(--ink)]">
+                    {queue.active_job
+                      ? `Processando: ${queue.active_job.lesson_title} (${
+                          queue.active_job.kind === 'generate'
+                            ? 'Gerar SRT'
+                            : `Traduzir ${(queue.active_job.source_lang || 'auto').toUpperCase()} → ${queue.active_job.target_lang.toUpperCase()}`
+                        })`
+                      : queue.paused
+                        ? 'Fila pausada'
+                        : 'Fila de Legendas & Tradução'}
+                  </p>
+                  {queue.active_job && (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--accent)] tabular-nums">
+                      {activeJobPct}% • {formatElapsed(elapsedTick)}
+                    </span>
+                  )}
+                  {queue.gpu?.has_gpu && queue.active_job?.kind === 'generate' && (
+                    <span
+                      title="No Gerenciador de Tarefas do Windows, o uso Vulkan da GPU AMD aparece em 'Compute 0' (não em '3D')."
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-300"
+                    >
+                      GPU: {queue.gpu.gpu_name} ({queue.gpu.backend.toUpperCase()})
+                    </span>
+                  )}
+                </div>
                 <p className="text-[11px] text-[var(--muted)]">
+                  {queue.active_job?.detail && (
+                    <>
+                      <strong className="text-[var(--ink)]">{queue.active_job.detail}</strong>
+                      {' • '}
+                    </>
+                  )}
                   Restantes: <strong>{queue.total_pending}</strong> • Concluídas:{' '}
                   <strong className="text-emerald-600 dark:text-emerald-400">{queue.done_count}</strong>{' '}
                   • Erros: <strong className="text-[var(--danger)]">{queue.error_count}</strong>
@@ -996,11 +1069,39 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
           </div>
 
           {queue.total_pending > 0 && (
-            <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-muted)]">
-              <div
-                className="h-full bg-[var(--accent)] transition-all duration-300"
-                style={{ width: `${Math.max(4, queue.active_job ? queuePct : 0)}%` }}
-              />
+            <div className="space-y-1.5">
+              {queue.active_job && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] font-semibold text-[var(--muted)]">
+                    <span>Aula atual: {queue.active_job.detail || 'Processando...'}</span>
+                    <span className="tabular-nums text-[var(--accent)]">{activeJobPct}%</span>
+                  </div>
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-[var(--surface-muted)]">
+                    <div
+                      className={`h-full rounded-full bg-[var(--accent)] transition-all duration-500 ${
+                        !queue.paused ? 'animate-pulse' : ''
+                      }`}
+                      style={{ width: `${Math.max(4, activeJobPct)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+              {queueTotalBatch > 1 && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-[var(--muted)]">
+                    <span>Progresso geral da fila</span>
+                    <span className="tabular-nums">
+                      {queue.done_count + queue.error_count}/{queueTotalBatch} concluídas ({queuePct}%)
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-muted)]">
+                    <div
+                      className="h-full rounded-full bg-emerald-500/80 transition-all duration-500"
+                      style={{ width: `${Math.max(queue.active_job ? 2 : 0, queuePct)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1009,7 +1110,7 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
               <summary className="cursor-pointer font-semibold text-[var(--muted)] hover:text-[var(--ink)]">
                 Logs da fila ({queue.jobs.length} recentes)
               </summary>
-              <div className="mt-2 max-h-40 space-y-1 overflow-y-auto pr-1">
+              <div className="mt-2 max-h-44 space-y-1 overflow-y-auto pr-1">
                 {queue.jobs.slice(0, 20).map((job) => (
                   <div
                     key={job.id}
@@ -1023,6 +1124,19 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                       ] {job.lesson_title}
                     </span>
                     <div className="flex items-center gap-2">
+                      {job.status === 'running' && (
+                        <div className="flex items-center gap-1.5">
+                          <div className="h-1.5 w-16 overflow-hidden rounded-full bg-[var(--surface-muted)]">
+                            <div
+                              className="h-full rounded-full bg-[var(--accent)] transition-all duration-500"
+                              style={{ width: `${Math.max(4, Math.round(job.progress || 0))}%` }}
+                            />
+                          </div>
+                          <span className="text-[10px] font-bold text-[var(--accent)] tabular-nums">
+                            {Math.round(job.progress || 0)}%
+                          </span>
+                        </div>
+                      )}
                       <span
                         className={
                           job.status === 'done'
@@ -1156,6 +1270,47 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
                     {lg.label}
                   </option>
                 ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                Motor de Transcrição
+              </span>
+              <select
+                value={settings.autosubs_engine || 'auto'}
+                onChange={(e) =>
+                  setSettings((s) => ({
+                    ...s,
+                    autosubs_engine: e.target.value as SubtitleStudioSettings['autosubs_engine'],
+                  }))
+                }
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+              >
+                <option value="auto">Automático (whisper.cpp GPU · % em tempo real)</option>
+                <option value="whisper_cpp">whisper.cpp GPU (Vulkan/CUDA · % real)</option>
+                <option value="autosubs">AutoSubs CLI (etapas em tempo real)</option>
+                <option value="faster_whisper">faster-whisper (Python)</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                Aceleração de Hardware
+              </span>
+              <select
+                value={settings.autosubs_gpu_mode || 'auto'}
+                onChange={(e) =>
+                  setSettings((s) => ({
+                    ...s,
+                    autosubs_gpu_mode: e.target.value as SubtitleStudioSettings['autosubs_gpu_mode'],
+                  }))
+                }
+                className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
+              >
+                <option value="auto">Auto (AMD Vulkan / NVIDIA CUDA)</option>
+                <option value="gpu">Forçar GPU</option>
+                <option value="cpu">Apenas CPU</option>
               </select>
             </label>
           </div>

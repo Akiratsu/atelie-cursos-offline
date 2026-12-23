@@ -390,6 +390,8 @@ export interface SubtitleStudioSettings {
   autosubs_available: boolean;
   autosubs_model: string;
   autosubs_lang: string;
+  autosubs_gpu_mode?: 'auto' | 'gpu' | 'cpu';
+  autosubs_engine?: 'auto' | 'whisper_cpp' | 'autosubs' | 'faster_whisper';
   subtitle_translate_provider: SubtitleTranslateProvider;
   google_translate_api_key_set: boolean;
   google_translate_api_key_hint: string;
@@ -453,6 +455,7 @@ export interface SubtitleJobItem {
   output_file: string;
   progress: number;
   detail: string;
+  elapsed_seconds?: number;
   created_at: string;
   updated_at: string;
 }
@@ -466,7 +469,14 @@ export interface SubtitleQueueStatus {
   error_count: number;
   cancelled_count: number;
   total_pending: number;
+  overall_progress?: number;
   eta_seconds: number;
+  gpu?: {
+    vendor: string;
+    gpu_name: string;
+    backend: string;
+    has_gpu: boolean;
+  };
   jobs: SubtitleJobItem[];
 }
 

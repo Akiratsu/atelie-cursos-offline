@@ -2115,6 +2115,7 @@ class SubtitleStudioFlow(unittest.TestCase):
                     "autosubs_exe_path": str(fake_exe),
                     "autosubs_model": "small",
                     "autosubs_lang": "en",
+                    "autosubs_engine": "autosubs",
                     "subtitle_translate_provider": "google_free",
                     "google_translate_api_key": "secret-xyz-1234",
                 },
@@ -2142,14 +2143,20 @@ class SubtitleStudioFlow(unittest.TestCase):
             lesson1_id = tree0["lessons"][0]["id"]
 
             # Enqueue batch generation (lesson 1 succeeds via AutoSubs; lesson 2 triggers faster-whisper fallback)
-            def fake_gen_subprocess(cmd, *args, **kwargs):
+            def fake_stream(cmd, *args, on_stderr_line=None, **kwargs):
                 cmd_str = " ".join(str(x) for x in cmd)
-                if str(fake_exe) in str(cmd[0]) or "AutoSubs" in str(cmd[0]):
-                    if "01 - Intro.mp4" in cmd_str:
-                        out_arg = Path(cmd[cmd.index("-o") + 1])
-                        out_arg.write_text("1\n00:00:00,000 --> 00:00:02,000\nWelcome lesson one.\n", encoding="utf-8")
-                        return SimpleNamespace(returncode=0, stdout="", stderr="")
-                    return SimpleNamespace(returncode=1, stdout="", stderr='{"error": "simulated autosubs failure"}')
+                if "01 - Intro.mp4" in cmd_str:
+                    if on_stderr_line:
+                        on_stderr_line("autosubs: preparing...")
+                        on_stderr_line("autosubs: analysing...")
+                        on_stderr_line("Transcribing [████░░░░] 50%")
+                        on_stderr_line("autosubs: finishing...")
+                    out_arg = Path(cmd[cmd.index("-o") + 1])
+                    out_arg.write_text("1\n00:00:00,000 --> 00:00:02,000\nWelcome lesson one.\n", encoding="utf-8")
+                    return 0, "", ""
+                return 1, "", '{"error": "simulated autosubs failure"}'
+
+            def fake_gen_subprocess(cmd, *args, **kwargs):
                 # ffmpeg fallback PCM output (1 second of silence float32 little-endian)
                 import numpy as np
                 pcm = np.zeros(1600, dtype="<f4").tobytes()
@@ -2163,18 +2170,28 @@ class SubtitleStudioFlow(unittest.TestCase):
                     return [SimpleNamespace(start=0.0, end=2.2, text="Practice lesson two.")], None
 
             fake_fw = SimpleNamespace(WhisperModel=FakeWhisperModel)
-            with patch.object(sg.subprocess, "run", side_effect=fake_gen_subprocess), patch.dict(
-                sys.modules, {"faster_whisper": fake_fw}
+            with (
+                patch.object(sg, "_stream_subprocess", side_effect=fake_stream),
+                patch.object(sg.subprocess, "run", side_effect=fake_gen_subprocess),
+                patch.dict(sys.modules, {"faster_whisper": fake_fw}),
             ):
-                gen_res = client.post(
-                    "/api/admin/subtitles/enqueue",
-                    json={"kind": "generate", "course_id": course_id, "model": "small", "source_lang": "en", "skip_existing": True, "sync": True},
-                    headers=headers,
-                )
+                # Use auto order with whisper_cpp failing so we test AutoSubs -> faster-whisper fallback
+                client.patch("/api/admin/subtitles/settings", json={"autosubs_engine": "auto"}, headers=headers)
+                with patch.object(sg, "_generate_with_whisper_cpp", side_effect=RuntimeError("skip wcpp in test")):
+                    gen_res = client.post(
+                        "/api/admin/subtitles/enqueue",
+                        json={"kind": "generate", "course_id": course_id, "model": "small", "source_lang": "en", "skip_existing": True, "sync": True},
+                        headers=headers,
+                    )
             self.assertEqual(gen_res.status_code, 201)
             self.assertEqual(gen_res.get_json()["enqueued"], 2)
             self.assertTrue((mod_dir / "01 - Intro.en.srt").is_file())
             self.assertTrue((mod_dir / "02 - Prática.en.srt").is_file())
+
+            # Real-time progress parser unit checks
+            self.assertEqual(sg._parse_whisper_cpp_progress("whisper_print_progress_callback: progress =  42%"), 42)
+            self.assertEqual(sg._parse_autosubs_stage("autosubs: analysing...")[1], "AutoSubs: analisando fala e transcrevendo na GPU...")
+            self.assertEqual(sg._parse_autosubs_progress_line("Transcribing [████░░░░] 50%"), 50.0)
 
             tree1 = client.get(f"/api/admin/subtitles/course/{course_id}").get_json()
             self.assertEqual([l["status_badge"] for l in tree1["lessons"]], ["original", "original"])

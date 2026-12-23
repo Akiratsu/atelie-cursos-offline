@@ -15,6 +15,7 @@ from fs_sync import (
     is_external_folder,
     write_course_manifest,
 )
+from gpu_backend import detect_gpu_hardware
 from subtitle_generator import detect_autosubs_exe, generate_subtitle_for_video
 from subtitle_translator import detect_lesson_subtitle_tracks, translate_lesson_srt
 
@@ -29,6 +30,7 @@ _PAUSED = False
 _CANCEL_REQUESTED_IDS: set[int] = set()
 _CANCEL_ACTIVE = False
 _ACTIVE_JOB_ID: int | None = None
+_ACTIVE_JOB_STARTED_AT: float | None = None
 _RECENT_DURATIONS: list[float] = []
 
 
@@ -195,15 +197,29 @@ def _process_single_job(
         with _STATE_LOCK:
             return _CANCEL_ACTIVE or (job_id in _CANCEL_REQUESTED_IDS)
 
-    def _update_progress(pct: float) -> None:
+    last_progress_write = {"ts": 0.0, "pct": -1.0, "label": ""}
+
+    def _update_progress(pct: float, stage_label: str = "") -> None:
         try:
-            rounded = round(float(pct), 1)
-            if job_row["kind"] == "translate":
+            rounded = round(max(0.0, min(100.0, float(pct))), 1)
+            if stage_label and stage_label.strip():
+                status_label = stage_label.strip()
+            elif job_row["kind"] == "translate":
                 s_lbl = (job_row["source_lang"] or "auto").upper()
                 t_lbl = (job_row["target_lang"] or "pt").upper()
                 status_label = f"Traduzindo {s_lbl} → {t_lbl} ({int(round(rounded))}%)"
             else:
                 status_label = f"Gerando legenda ({int(round(rounded))}%)"
+
+            now = time.monotonic()
+            changed_stage = status_label != last_progress_write["label"]
+            pct_delta = abs(rounded - last_progress_write["pct"])
+            if not changed_stage and pct_delta < 0.8 and (now - last_progress_write["ts"]) < 0.45:
+                return
+            last_progress_write["ts"] = now
+            last_progress_write["pct"] = rounded
+            last_progress_write["label"] = status_label
+
             with conn:
                 conn.execute(
                     "UPDATE subtitle_jobs SET progress=?, detail=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -266,7 +282,7 @@ def _process_single_job(
 
 
 def _worker_loop() -> None:
-    global _ACTIVE_JOB_ID, _CANCEL_ACTIVE
+    global _ACTIVE_JOB_ID, _ACTIVE_JOB_STARTED_AT, _CANCEL_ACTIVE
     while True:
         with _STATE_LOCK:
             while _PAUSED or _WORKER_DB_PATH is None:
@@ -304,6 +320,7 @@ def _worker_loop() -> None:
                             job_row = None
                         else:
                             _ACTIVE_JOB_ID = job_row["id"]
+                            _ACTIVE_JOB_STARTED_AT = time.monotonic()
                             _CANCEL_ACTIVE = False
                     if job_row is not None:
                         with conn:
@@ -335,6 +352,7 @@ def _worker_loop() -> None:
                         finally:
                             with _STATE_LOCK:
                                 _ACTIVE_JOB_ID = None
+                                _ACTIVE_JOB_STARTED_AT = None
                                 _CANCEL_ACTIVE = False
                                 _CANCEL_REQUESTED_IDS.discard(job_row["id"])
             if should_wait_idle:
@@ -461,8 +479,11 @@ def get_subtitle_queue_status(connection: sqlite3.Connection) -> dict:
 
     with _STATE_LOCK:
         paused = _PAUSED
+        active_id = _ACTIVE_JOB_ID
+        active_started = _ACTIVE_JOB_STARTED_AT
         avg_sec = (sum(_RECENT_DURATIONS) / len(_RECENT_DURATIONS)) if _RECENT_DURATIONS else 8.0
 
+    elapsed_now = int(round(max(0.0, time.monotonic() - active_started))) if active_started else 0
     remaining = queued_count + running_count
     eta_seconds = int(round(remaining * avg_sec)) if remaining > 0 else 0
 
@@ -482,12 +503,21 @@ def get_subtitle_queue_status(connection: sqlite3.Connection) -> dict:
             "output_file": r["output_file"],
             "progress": float(r["progress"] or 0),
             "detail": r["detail"] or "",
+            "elapsed_seconds": elapsed_now if (r["id"] == active_id or r["status"] == "running") else 0,
             "created_at": r["created_at"] or "",
             "updated_at": r["updated_at"] or "",
         }
         for r in rows
     ]
     active_job = next((j for j in serialized if j["status"] == "running"), None)
+    total_batch = queued_count + running_count + done_count + error_count
+    active_fraction = (float(active_job["progress"]) / 100.0) if active_job else 0.0
+    overall_progress = (
+        round(min(100.0, ((done_count + error_count + active_fraction) / total_batch) * 100.0), 1)
+        if total_batch > 0
+        else 0.0
+    )
+    hw = detect_gpu_hardware(use_cache=True)
     return {
         "paused": paused,
         "active_job": active_job,
@@ -497,6 +527,13 @@ def get_subtitle_queue_status(connection: sqlite3.Connection) -> dict:
         "error_count": error_count,
         "cancelled_count": cancelled_count,
         "total_pending": remaining,
+        "overall_progress": overall_progress,
         "eta_seconds": eta_seconds,
+        "gpu": {
+            "vendor": hw.get("vendor", "cpu"),
+            "gpu_name": hw.get("gpu_name", "CPU"),
+            "backend": hw.get("recommended_backend", "cpu"),
+            "has_gpu": bool(hw.get("has_gpu")),
+        },
         "jobs": serialized,
     }
