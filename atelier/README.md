@@ -87,8 +87,21 @@ set "ATELIER_OPEN_BROWSER=0"
 
 ---
 
-## 4. Legendas (`.srt`/`.vtt`), Transcrição (`TXT`/`SRT`/`VTT`) e IA Offline
+## 4. Estúdio de Legendas (GPU AMD/NVIDIA), Tradução e IA Offline
 
+* **Detecção Automática de Hardware GPU ([`gpu_backend.py`](gpu_backend.py)):**
+  * **AMD / Intel (Vulkan):** baixa automaticamente `whisper.cpp` Vulkan pré-compilado de [`seethebug/whisper.cpp-windows-vulkan`](https://github.com/seethebug/whisper.cpp-windows-vulkan) (`b5907-1`, verificado por SHA-256; fallback [`lemonade-sdk/whisper.cpp-rocm`](https://github.com/lemonade-sdk/whisper.cpp-rocm)), **sem precisar de CUDA Toolkit, ROCm SDK ou Visual C++ Build Tools**. Testado na **AMD Radeon RX 5700** (`Vulkan 1.4`, ~8× tempo real no modelo `small`).
+  * **NVIDIA (CUDA):** baixa automaticamente `whisper.cpp` CUDA oficial de [`ggml-org/whisper.cpp`](https://github.com/ggml-org/whisper.cpp) (`b5907`, CUDA 12.4 com fallback 11.8).
+  * **CPU:** fallback automático quando não há GPU compatível ou driver Vulkan.
+  * **Cache compartilhado:** reaproveita modelos GGML e Silero VAD (`ggml-silero-v5.1.2.bin`) já baixados pelo AutoSubs em `%LOCALAPPDATA%\com.autosubs\models`.
+  > No **Gerenciador de Tarefas do Windows**, o uso Vulkan da GPU AMD aparece em **`Compute 0`** (não no gráfico padrão `3D`).
+* **Geração de Legendas com Progresso em Tempo Real ([`subtitle_generator.py`](subtitle_generator.py) & [`subtitle_jobs.py`](subtitle_jobs.py)):**
+  * **Ordem padrão (`auto`):** `whisper.cpp` GPU com `-pp` (**porcentagem real em tempo real** direto da GPU) → **`AutoSubs.exe` CLI** (headless com `--gpu`/`--no-gpu` e streaming de etapas ao vivo, sem precisar abrir a interface gráfica) → **`faster-whisper`** (fallback final por segmento).
+  * **Monitor de Fila em Tempo Real (`?secao=legendas`):** polling de `1s`, barra da aula atual (`%` + estágio + cronômetro decorrido), barra geral ponderada da fila, badge da GPU ativa, cancelamento imediato do subprocesso e persistência automática de **Formação**, **Curso selecionado**, **Origem → Destino**, **Motor** e filtros em `localStorage` (`atelier_subtitles_ui_state_v1`).
+  * **Seleção Estrita:** ao marcar 1 ou mais aulas, os botões do topo trocam automaticamente para **`Gerar Selecionadas (N)`** / **`Traduzir Selecionadas (N)`** e a API `/api/admin/subtitles/enqueue` valida estritamente `lesson_ids` (nunca expande para o curso inteiro se a seleção vier vazia).
+* **Tradução em Lote & VobSub ([`subtitle_translator.py`](subtitle_translator.py) & [`vobsub.py`](vobsub.py)):**
+  * Provedores suportados: **Google Tradutor (gratuito em lote)**, **Google Cloud API v2**, **Argos Translate (100% offline)**, **OpenAI GPT** e **DeepSeek**, preservando timestamps 100%.
+  * Suporta `.srt`, `.vtt`, `.txt` e **`.idx/.sub` (VobSub)** com OCR offline e conversão para WebVTT no player; permite correção/exclusão de siglas em massa e mantém pastas externas intactas salvando saídas em `Acervo/_Externos`.
 * **Legendas Nativas + Estilo ao Vivo:** Ao enviar `.srt` ou `.vtt` em qualquer idioma (UTF-8, UTF-16 ou CP1252), o endpoint `/aula/<id>/legendas.vtt` normaliza e entrega WebVTT ao player com overlay estilizado sincronizado, permitindo redimensionar, trocar cores/fundo e subir/descer a legenda livremente na tela (`localStorage`). Transcrições `.txt` puras (sem timestamps) ficam apenas para leitura, botão Copiar e consultas MCP/IA.
 * **Preferência ao Copiar Transcrição:** Por padrão, o botão **`Copiar transcrição`** no topo da aula entrega **`TXT`** limpo (sem timestamps) para facilitar o uso em IAs, com seletor rápido **`TXT | SRT | VTT`** ao lado. Você pode alterar o padrão global e o comportamento automático de legendas em **Admin Studio → Sistema & IA**.
 * **Whisper Local (`faster-whisper`):** Baixe um modelo CTranslate2 (ex: `Systran/faster-whisper-tiny`) em `dados/modelos/whisper-tiny` ou aponte `ATELIER_WHISPER_MODEL`. Configure `ATELIER_SPEECH_LANG=pt` para forçar idioma.
@@ -127,10 +140,18 @@ atelier/
 ├── catalog.py          # Migrações automáticas idempotentes do SQLite (formations..platform_settings)
 ├── services.py         # Regras de negócio, permissões, fila de jobs media, limpeza de mídia órfã
 ├── knowledge.py        # Motor de busca textual e indexação em transcrições, prompts e anexos
-├── media_jobs.py       # Inspeção de vídeo (PyAV), transcrição faster-whisper e OCR Tesseract
-├── uploads.py          # Staging transacional, decodificação de legendas e tratamento Pillow (WEBP)
-├── cover_generator.py  # Gerador de capas com IA (Pillow offline, Pollinations, Gemini, HF, OpenAI, Compatível)
-├── mcp_server.py       # Servidor MCP stdio (FastMCP) para Claude Code / Codex / Cursor
+├── media_jobs.py          # Inspeção de vídeo (PyAV), transcrição faster-whisper e OCR Tesseract
+├── gpu_backend.py         # Detecção de GPU (AMD/Intel Vulkan, NVIDIA CUDA, CPU) e download automático
+├── subtitle_generator.py  # Geração .srt via whisper.cpp (-pp % real), AutoSubs CLI e faster-whisper
+├── subtitle_jobs.py       # Fila persistente de legendas/tradução com progresso, ETA e tempo decorrido
+├── subtitle_translator.py # Tradução em lote (Google, Argos offline, OpenAI GPT, DeepSeek) e faixas
+├── vobsub.py              # Decodificador VobSub (.idx/.sub), OCR offline e conversão para WebVTT
+├── fs_sync.py             # Sincronização com Acervo/pastas externas e manifestos de curso
+├── live_sync.py           # Monitoramento em tempo real das pastas do Acervo
+├── uploads.py             # Staging transacional, decodificação de legendas e tratamento Pillow (WEBP)
+├── cover_generator.py     # Gerador de capas com IA (Pillow offline, Pollinations, Gemini, HF, OpenAI, Compatível)
+├── mcp_server.py          # Servidor MCP stdio (FastMCP) para Claude Code / Codex / Cursor
+├── mcp_http.py            # Servidor MCP sobre HTTP local
 ├── backup.py           # CLI de exportação e restauração de acervo em ZIP
 ├── local_server.py     # Lock de instância única + descoberta automática de porta loopback
 ├── admin_local.py      # CLI interativa de recuperação/gestão de contas Root
@@ -154,6 +175,9 @@ atelier/
 | `ATELIER_PORT` | `8765` | Porta preferida em `127.0.0.1` (incrementa até +20 portas se ocupada). |
 | `ATELIER_OPEN_BROWSER` | `0` (`1` no `Iniciar.cmd`) | Abre o navegador automaticamente ao iniciar o servidor. |
 | `ATELIER_WHISPER_MODEL` | `dados/modelos/whisper-tiny` | Caminho para modelo CTranslate2 do `faster-whisper`. |
+| `ATELIER_WHISPER_CPP_DIR` | `dados/modelos/whisper-cpp-bin` | Diretório onde os binários `whisper.cpp` (Vulkan/CUDA/CPU) são instalados. |
+| `ATELIER_WHISPER_CPP_EXE` | auto-detecção | Caminho manual para um executável `whisper-cli.exe` existente. |
+| `ATELIER_AUTOSUBS_EXE` | auto-detecção | Caminho manual para o `autosubs.exe` / CLI do AutoSubs. |
 | `ATELIER_SPEECH_LANG` | auto-detect | Código ISO do idioma da fala (ex: `pt`, `en`, `ko`). |
 | `ATELIER_TESSERACT` | detecção padrão Windows | Caminho do executável `tesseract`. |
 | `ATELIER_OCR_LANG` | `eng` | Idioma do OCR (`por`, `eng`, etc.). |
@@ -165,6 +189,7 @@ atelier/
 * **Sessão & Auth:** `GET /api/auth/session`, `POST /api/auth/login`, `POST /api/auth/logout` (mutações exigem header `X-CSRF-Token`).
 * **Aluno:** `GET /api/student/formations`, `GET /api/student/library`, `GET /api/student/courses/<id>`, `GET /api/student/lessons/<id>`, `POST /api/student/lessons/<id>/study` (`position`, `notes`, `tasks`, `question`, `resolve`, `favorite`, `like`, `dislike`, `done`, `next`, `undone`), `GET /api/student/search`, `GET /api/student/platform-resources`, `GET /api/student/progress`, `GET|POST /api/student/agenda`, `GET|POST /api/student/profile`, `POST /api/student/assistant`.
 * **Admin (`role=root`):** CRUD de `/api/admin/formations`, `/api/admin/trails`, `/api/admin/trail-sections`, `/api/admin/courses`, `/api/admin/courses/pick-folder` (seletor nativo Windows), `/api/admin/courses/scan-folder`, `/api/admin/courses/import-folder` (ordem natural + 2 níveis `Módulo / Tópico` + `.pt.srt` e pastas `subs/`/`legendas/`), `/api/admin/modules`, `/api/admin/modules/<id>/topics`, `/api/admin/modules/<id>/rename-topic`, `/api/admin/lessons`, `/api/admin/lessons/<id>/topic`, `/api/admin/courses/<id>/upload-queue` (envio idempotente por UUID), `/api/admin/platform-resources`, `/api/admin/settings`, `/api/admin/covers/preview`, `/api/admin/covers/generate-target`, `/api/admin/covers/plan`, `/api/admin/users`, `/api/admin/admins`, `/api/admin/enrollments`, `/api/admin/system-status`.
+* **Estúdio de Legendas & Tradução (`role=root`):** `GET|PATCH /api/admin/subtitles/settings`, `GET /api/admin/subtitles/gpu-status`, `POST /api/admin/subtitles/gpu-install`, `POST /api/admin/subtitles/test-autosubs`, `POST /api/admin/subtitles/test-translator`, `GET /api/admin/subtitles/argos/packages`, `POST /api/admin/subtitles/argos/install`, `GET /api/admin/subtitles/course/<id>`, `POST /api/admin/subtitles/enqueue` (validação estrita de `lesson_ids` / `lesson_id` / `course_id` / `formation_id`), `GET /api/admin/subtitles/queue`, `POST /api/admin/subtitles/queue/pause|resume|cancel|clear`, `POST /api/admin/subtitles/retag-bulk`, `POST /api/admin/subtitles/delete-bulk`.
 * **Mídia & Arquivos:** `/arquivo/<kind>/<id>` (com suporte a HTTP Range `206` em vídeos), `/aula/<id>/legendas.vtt` (SRT/VTT → WebVTT) e `/aula/<id>/transcricao.txt`.
 
 ### Workflow de Desenvolvimento Frontend & Testes
