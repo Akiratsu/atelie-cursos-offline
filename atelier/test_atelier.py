@@ -2013,6 +2013,55 @@ class SubtitleStudioFlow(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 st.translate_srt_content(pt_srt, source_lang="auto", target_lang="en", provider="google_free")
 
+    def test_gpu_hardware_selection_and_endpoints(self):
+        import gpu_backend as gb
+
+        # AMD RX 5700 with Vulkan -> selects vulkan (no CUDA/ROCm needed)
+        vendor, backend, primary = gb.select_recommended_backend(
+            [{"name": "AMD Radeon RX 5700", "vendor": "amd"}],
+            {"available": True, "devices": [{"name": "AMD Radeon RX 5700", "vendor": "amd"}]},
+            {"available": False, "gpu_name": ""},
+        )
+        self.assertEqual((vendor, backend), ("amd", "vulkan"))
+        self.assertIn("RX 5700", primary["name"])
+
+        # NVIDIA RTX -> selects cuda
+        vendor, backend, _ = gb.select_recommended_backend(
+            [{"name": "NVIDIA GeForce RTX 4070", "vendor": "nvidia"}],
+            {"available": True, "devices": []},
+            {"available": True, "gpu_name": "NVIDIA GeForce RTX 4070"},
+        )
+        self.assertEqual((vendor, backend), ("nvidia", "cuda"))
+
+        # AMD without Vulkan -> safe CPU fallback
+        vendor, backend, _ = gb.select_recommended_backend(
+            [{"name": "AMD Radeon RX 5700", "vendor": "amd"}],
+            {"available": False, "devices": []},
+            {"available": False, "gpu_name": ""},
+        )
+        self.assertEqual((vendor, backend), ("amd", "cpu"))
+
+        # No GPU -> cpu
+        vendor, backend, _ = gb.select_recommended_backend([], {"available": False, "devices": []}, {"available": False})
+        self.assertEqual((vendor, backend), ("cpu", "cpu"))
+
+        # Verify pinned download specs differ cleanly by hardware
+        self.assertIn("vulkan", gb.get_backend_dependency_spec("vulkan")["url"].lower())
+        self.assertIn("cuda", gb.get_backend_dependency_spec("cuda")["url"].lower())
+        self.assertIn("whisper-bin-x64.zip", gb.get_backend_dependency_spec("cpu")["url"].lower())
+
+        # API endpoint check
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary) / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            _, client, headers = self._boot_client(data)
+            r = client.get("/api/admin/subtitles/gpu-status", headers=headers)
+            self.assertEqual(r.status_code, 200)
+            body = r.get_json()
+            self.assertTrue(body["ok"])
+            self.assertIn(body["gpu"]["recommended_backend"], {"vulkan", "cuda", "cpu"})
+            self.assertIn("sources", body["gpu"])
+
     def test_subtitle_studio_endpoints_generation_fallback_and_queue(self):
         from types import SimpleNamespace
         from unittest.mock import patch

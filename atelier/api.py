@@ -97,6 +97,7 @@ from live_sync import (
     run_live_acervo_sync,
     set_live_sync_enabled,
 )
+from gpu_backend import ensure_gpu_dependencies, get_gpu_status
 from subtitle_generator import AUTOSUBS_MODELS, AUTOSUBS_RELEASES_URL, test_autosubs_exe
 from subtitle_jobs import (
     cancel_subtitle_queue,
@@ -4601,7 +4602,28 @@ def api_subtitle_settings():
         autosubs_releases_url=AUTOSUBS_RELEASES_URL,
         argos_repo_url=ARGOS_REPO_URL,
         argos_installed=argos_installed,
+        gpu_status=get_gpu_status(),
     )
+
+
+@api_bp.get("/admin/subtitles/gpu-status")
+@api_root_only
+def api_subtitle_gpu_status():
+    refresh = request.args.get("refresh") == "1"
+    return jsonify(ok=True, gpu=get_gpu_status(refresh=refresh))
+
+
+@api_bp.post("/admin/subtitles/gpu-install")
+@api_root_only
+def api_subtitle_gpu_install():
+    data = _payload()
+    backend = _field(data, "backend") or None
+    force = bool(data.get("force"))
+    try:
+        result = ensure_gpu_dependencies(backend=backend, force=force)
+        return jsonify(**result, gpu=get_gpu_status(refresh=True))
+    except Exception as exc:
+        return jsonify(ok=False, error=str(exc), gpu=get_gpu_status()), 400
 
 
 @api_bp.post("/admin/subtitles/test-autosubs")

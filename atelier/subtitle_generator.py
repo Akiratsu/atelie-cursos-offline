@@ -1,4 +1,4 @@
-"""Local subtitle (.srt) generation via AutoSubs CLI with optimized faster-whisper engine."""
+"""Local subtitle (.srt) generation via AutoSubs CLI, hardware-aware whisper.cpp GPU, or faster-whisper."""
 
 from __future__ import annotations
 
@@ -7,11 +7,20 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from typing import Callable
 
 from fs_sync import strip_win_long_prefix, win_long_path
+from gpu_backend import (
+    detect_gpu_hardware,
+    ensure_gpu_dependencies,
+    ensure_vad_model,
+    ensure_whisper_cpp_model,
+    find_whisper_cpp_exe,
+    get_gpu_status,
+)
 from media_jobs import inspect_video
 
 AUTOSUBS_RELEASES_URL = "https://github.com/tmoroney/auto-subs/releases"
@@ -68,6 +77,17 @@ def _detect_cuda_available() -> bool:
         return False
 
 
+def _resolve_use_gpu(gpu_mode: str = "auto") -> tuple[bool, dict]:
+    """Resolve whether GPU acceleration should be used given ``gpu_mode`` ('auto', 'gpu', 'cpu')."""
+    hw = detect_gpu_hardware()
+    mode = str(gpu_mode or "auto").strip().lower()
+    if mode == "cpu":
+        return False, hw
+    if mode == "gpu":
+        return True, hw
+    return bool(hw.get("has_gpu")), hw
+
+
 def detect_autosubs_exe(configured_path: str = "") -> str:
     """Locate AutoSubs.exe / autosubs CLI binary on the local machine."""
     candidates: list[str] = []
@@ -120,16 +140,18 @@ def detect_autosubs_exe(configured_path: str = "") -> str:
 
 
 def test_autosubs_exe(configured_path: str = "") -> dict:
-    """Verify whether the AutoSubs CLI responds to --version."""
+    """Verify whether the AutoSubs CLI responds to --version and include detected GPU info."""
+    gpu_info = get_gpu_status()
     exe = detect_autosubs_exe(configured_path)
     if not exe:
         return {
             "ok": False,
             "exe_path": "",
             "version": "",
+            "gpu": gpu_info,
             "error": (
                 "AutoSubs.exe não encontrado neste PC. Baixe em Releases ou informe o caminho manualmente "
-                "(o motor integrado faster-whisper continua disponível automaticamente)."
+                f"(o motor integrado whisper.cpp [{gpu_info['recommended_backend'].upper()}] / faster-whisper continua disponível automaticamente)."
             ),
         }
     try:
@@ -145,15 +167,16 @@ def test_autosubs_exe(configured_path: str = "") -> dict:
         )
         out = (proc.stdout or proc.stderr or "").strip()
         if proc.returncode == 0:
-            return {"ok": True, "exe_path": exe, "version": out or "OK", "error": ""}
+            return {"ok": True, "exe_path": exe, "version": out or "OK", "gpu": gpu_info, "error": ""}
         return {
             "ok": False,
             "exe_path": exe,
             "version": "",
+            "gpu": gpu_info,
             "error": out or f"AutoSubs retornou código {proc.returncode}.",
         }
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "exe_path": exe, "version": "", "error": str(exc)}
+        return {"ok": False, "exe_path": exe, "version": "", "gpu": gpu_info, "error": str(exc)}
 
 
 def format_srt_timestamp(seconds: float) -> str:
@@ -216,6 +239,7 @@ def _generate_with_autosubs(
     diarize: bool = False,
     max_speakers: int | None = None,
     use_vad: bool = True,
+    use_gpu: bool | None = None,
     prompt: str = "",
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
@@ -232,6 +256,10 @@ def _generate_with_autosubs(
         "-o",
         str(output_srt),
     ]
+    if use_gpu is True:
+        cmd.append("--gpu")
+    elif use_gpu is False:
+        cmd.append("--no-gpu")
     clean_lang = str(lang or "").strip()
     if clean_lang and clean_lang.lower() != "auto":
         cmd.extend(["--lang", clean_lang.split("-")[0].lower()])
@@ -455,6 +483,195 @@ def _generate_with_faster_whisper(
     return srt_content, final_output_srt, detected_lang
 
 
+def _parse_whisper_cpp_device(stderr_text: str) -> str:
+    """Extract GPU device name logged by whisper.cpp (Vulkan or CUDA) from stderr."""
+    text = stderr_text or ""
+    m_vk = re.search(r"ggml_vulkan:\s*\d+\s*=\s*([^\r\n(]+)", text)
+    if m_vk:
+        return f"Vulkan: {m_vk.group(1).strip()}"
+    m_cuda = re.search(r"ggml_cuda_init:.*Device\s+\d+:\s*([^\r\n,]+)", text)
+    if m_cuda:
+        return f"CUDA: {m_cuda.group(1).strip()}"
+    m_back = re.search(r"using\s+(Vulkan|CUDA)\d*\s+backend", text, re.IGNORECASE)
+    if m_back:
+        return m_back.group(1)
+    return ""
+
+
+def _parse_whisper_cpp_lang(stderr_text: str) -> str:
+    m = re.search(r"auto-detected language:\s*([a-z]{2})", stderr_text or "", re.IGNORECASE)
+    return m.group(1).lower() if m else ""
+
+
+def _generate_with_whisper_cpp(
+    video_path: Path,
+    output_srt: Path,
+    model_name: str = "small",
+    lang: str = "",
+    *,
+    output_dir: Path | str | None = None,
+    use_gpu: bool = True,
+    use_vad: bool = True,
+    prompt: str = "",
+    cancel_check: Callable[[], bool] | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+) -> tuple[str, Path, str, str]:
+    """Generate .srt using hardware-matched prebuilt whisper.cpp (Vulkan for AMD/Intel, CUDA for NVIDIA)."""
+    from imageio_ffmpeg import get_ffmpeg_exe
+
+    chosen_model = model_name if model_name in _WHISPER_MODELS else "small"
+    target_backend = None if use_gpu else "cpu"
+
+    if progress_cb:
+        progress_cb(5.0)
+    if not use_gpu:
+        existing_any = find_whisper_cpp_exe("vulkan") or find_whisper_cpp_exe("cuda") or find_whisper_cpp_exe("cpu")
+        if existing_any:
+            dep = {"exe_path": existing_any, "backend": "cpu", "gpu_name": "CPU"}
+        else:
+            dep = ensure_gpu_dependencies(backend="cpu")
+    else:
+        dep = ensure_gpu_dependencies(backend=target_backend)
+    exe_path = dep.get("exe_path") or ""
+    if not exe_path or not Path(exe_path).is_file():
+        raise RuntimeError(dep.get("message") or "whisper-cli.exe indisponível.")
+    backend_used = str(dep.get("backend") or "cpu")
+
+    if cancel_check and cancel_check():
+        raise InterruptedError("Processamento cancelado pelo administrador.")
+
+    if progress_cb:
+        progress_cb(12.0)
+    model_path = ensure_whisper_cpp_model(chosen_model)
+
+    vad_path = ""
+    if use_vad:
+        vad_path = ensure_vad_model()
+
+    if cancel_check and cancel_check():
+        raise InterruptedError("Processamento cancelado pelo administrador.")
+
+    ffmpeg = os.environ.get("ATELIER_FFMPEG") or get_ffmpeg_exe()
+    clean_lang = str(lang or "").strip()
+    wlang = "auto" if (not clean_lang or clean_lang.lower() == "auto") else clean_lang.split("-")[0].lower()
+
+    with tempfile.TemporaryDirectory(prefix="atelie-wcpp-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        wav_path = tmp / "audio.wav"
+        out_prefix = tmp / "subtitle"
+        temp_srt = tmp / "subtitle.srt"
+
+        if progress_cb:
+            progress_cb(20.0)
+        ff_proc = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-i",
+                str(video_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(wav_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=900,
+            check=False,
+            creationflags=_no_window_flags(),
+        )
+        if ff_proc.returncode != 0 or not wav_path.is_file():
+            raise RuntimeError(f"FFmpeg falhou ao extrair áudio: {(ff_proc.stderr or '').strip()[-300:]}")
+
+        if cancel_check and cancel_check():
+            raise InterruptedError("Processamento cancelado pelo administrador.")
+
+        cmd = [
+            exe_path,
+            "-m",
+            model_path,
+            "-f",
+            str(wav_path),
+            "-osrt",
+            "-of",
+            str(out_prefix),
+            "-l",
+            wlang,
+            "-ml",
+            "42",
+        ]
+        if not use_gpu:
+            cmd.append("--no-gpu")
+        if vad_path:
+            cmd.extend(["--vad", "--vad-model", vad_path])
+        if prompt and prompt.strip():
+            cmd.extend(["--prompt", prompt.strip()])
+
+        if progress_cb:
+            progress_cb(35.0)
+        proc = subprocess.run(
+            cmd,
+            cwd=str(Path(exe_path).parent),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3600,
+            check=False,
+            creationflags=_no_window_flags(),
+        )
+        if cancel_check and cancel_check():
+            raise InterruptedError("Processamento cancelado pelo administrador.")
+
+        stderr_text = proc.stderr or ""
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"whisper.cpp ({backend_used}) falhou (código {proc.returncode}): "
+                f"{(stderr_text or proc.stdout or '').strip()[-400:]}"
+            )
+
+        if not temp_srt.is_file():
+            raise RuntimeError("whisper.cpp concluiu sem gerar arquivo .srt.")
+
+        content = temp_srt.read_text(encoding="utf-8-sig", errors="replace").strip()
+        if not content:
+            content = "1\n00:00:00,000 --> 00:00:02,000\n[Sem fala detectada]\n"
+        else:
+            content = content + "\n"
+
+        detected_lang = "" if wlang != "auto" else _parse_whisper_cpp_lang(stderr_text)
+        if not detected_lang and wlang == "auto":
+            from subtitle_translator import detect_text_language
+
+            detected_lang = detect_text_language(content)
+
+        final_output_srt = output_srt
+        if wlang == "auto" and detected_lang:
+            final_output_srt = build_output_srt_path(video_path, lang=detected_lang, output_dir=output_dir)
+
+        os.makedirs(win_long_path(final_output_srt.parent), exist_ok=True)
+        with open(win_long_path(final_output_srt), "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+        if use_gpu:
+            dev_label = _parse_whisper_cpp_device(stderr_text) or (
+                f"{backend_used.upper()} ({dep.get('gpu_name') or 'GPU'})"
+            )
+        else:
+            dev_label = "CPU"
+        return content, final_output_srt, (detected_lang or ("" if wlang == "auto" else wlang)), dev_label
+
+
 def generate_subtitle_for_video(
     video_path: Path | str,
     *,
@@ -467,11 +684,18 @@ def generate_subtitle_for_video(
     diarize: bool = False,
     max_speakers: int | None = None,
     use_vad: bool = True,
+    gpu_mode: str = "auto",
+    engine_preference: str = "auto",
     prompt: str = "",
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[float], None] | None = None,
 ) -> dict:
-    """Generate a .srt subtitle via AutoSubs CLI or faster-whisper.
+    """Generate a .srt subtitle via AutoSubs CLI, hardware-aware whisper.cpp GPU, or faster-whisper.
+
+    Hardware routing when ``gpu_mode`` is ``'auto'`` or ``'gpu'``:
+    - **AMD / Intel GPU**: AutoSubs (``--gpu`` / Vulkan) or ``whisper.cpp`` Vulkan (no CUDA/ROCm needed).
+    - **NVIDIA GPU**: AutoSubs (``--gpu``) or ``whisper.cpp`` CUDA / ``faster-whisper`` CUDA.
+    - **CPU**: CPU fallback.
 
     When ``output_dir`` is provided (e.g. Acervo shadow directory for external courses),
     the generated .srt is written strictly inside ``output_dir`` without touching the
@@ -481,67 +705,121 @@ def generate_subtitle_for_video(
     if not os.path.isfile(win_long_path(vp)):
         raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {vp}")
 
+    use_gpu, hw = _resolve_use_gpu(gpu_mode)
+    pref = str(engine_preference or "auto").strip().lower()
     output_srt = build_output_srt_path(vp, lang=lang, output_dir=output_dir)
     detected_exe = detect_autosubs_exe(exe_path)
     autosubs_err = ""
+    wcpp_err = ""
 
-    if detected_exe:
+    # 1) AutoSubs CLI (supports Vulkan on AMD RX 5700 / GPU on NVIDIA via --gpu)
+    if pref in {"auto", "autosubs"}:
+        if detected_exe:
+            try:
+                if progress_cb:
+                    progress_cb(12.0)
+                content = _generate_with_autosubs(
+                    vp,
+                    output_srt,
+                    detected_exe,
+                    model=model,
+                    lang=lang,
+                    density=density,
+                    diarize=diarize,
+                    max_speakers=max_speakers,
+                    use_vad=use_vad,
+                    use_gpu=use_gpu,
+                    prompt=prompt,
+                    cancel_check=cancel_check,
+                    progress_cb=progress_cb,
+                )
+                final_srt = output_srt
+                clean_req = str(lang or "").strip().lower()
+                detected_lang = ""
+                if not clean_req or clean_req == "auto":
+                    from subtitle_translator import detect_text_language
+
+                    detected_lang = detect_text_language(content)
+                    if detected_lang:
+                        tagged_srt = build_output_srt_path(vp, lang=detected_lang, output_dir=output_dir)
+                        if tagged_srt != output_srt:
+                            try:
+                                if os.path.isfile(win_long_path(tagged_srt)):
+                                    os.unlink(win_long_path(tagged_srt))
+                                os.replace(win_long_path(output_srt), win_long_path(tagged_srt))
+                                final_srt = tagged_srt
+                            except OSError:
+                                final_srt = output_srt
+                if progress_cb:
+                    progress_cb(100.0)
+                accel = f"{hw['recommended_backend'].upper()} • {hw['gpu_name']}" if use_gpu else "CPU"
+                return {
+                    "srt_path": str(final_srt),
+                    "engine_used": "autosubs",
+                    "gpu_backend": hw["recommended_backend"] if use_gpu else "cpu",
+                    "gpu_name": hw["gpu_name"] if use_gpu else "CPU",
+                    "fallback_used": False,
+                    "detected_lang": detected_lang or ("" if clean_req == "auto" else clean_req.split("-")[0]),
+                    "content": content,
+                    "detail": f"Gerada via AutoSubs ({model or 'small'} • {accel})",
+                }
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                autosubs_err = str(exc)
+                if not allow_fallback or pref == "autosubs":
+                    raise RuntimeError(autosubs_err) from exc
+        elif pref == "autosubs" or not allow_fallback:
+            raise RuntimeError("AutoSubs.exe não encontrado e fallback desativado.")
+
+    if cancel_check and cancel_check():
+        raise InterruptedError("Cancelado antes do fallback.")
+
+    # 2) Standalone hardware-aware whisper.cpp (auto-downloads Vulkan for AMD/Intel, CUDA for NVIDIA)
+    if pref in {"auto", "whisper_cpp"}:
         try:
-            if progress_cb:
-                progress_cb(12.0)
-            content = _generate_with_autosubs(
+            content, final_srt_path, detected_lang, dev_label = _generate_with_whisper_cpp(
                 vp,
                 output_srt,
-                detected_exe,
-                model=model,
+                model_name=model or "small",
                 lang=lang,
-                density=density,
-                diarize=diarize,
-                max_speakers=max_speakers,
+                output_dir=output_dir,
+                use_gpu=use_gpu,
                 use_vad=use_vad,
                 prompt=prompt,
                 cancel_check=cancel_check,
                 progress_cb=progress_cb,
             )
-            final_srt = output_srt
-            clean_req = str(lang or "").strip().lower()
-            detected_lang = ""
-            if not clean_req or clean_req == "auto":
-                from subtitle_translator import detect_text_language
-
-                detected_lang = detect_text_language(content)
-                if detected_lang:
-                    tagged_srt = build_output_srt_path(vp, lang=detected_lang, output_dir=output_dir)
-                    if tagged_srt != output_srt:
-                        try:
-                            if os.path.isfile(win_long_path(tagged_srt)):
-                                os.unlink(win_long_path(tagged_srt))
-                            os.replace(win_long_path(output_srt), win_long_path(tagged_srt))
-                            final_srt = tagged_srt
-                        except OSError:
-                            final_srt = output_srt
             if progress_cb:
                 progress_cb(100.0)
+            detail = f"Gerada via whisper.cpp ({model or 'small'} • {dev_label})"
+            if detected_lang:
+                detail += f" [{detected_lang.upper()}]"
+            if autosubs_err:
+                detail += f" — AutoSubs indisponível: {autosubs_err[:120]}"
+            if output_dir is not None:
+                detail += " • salva no Acervo (pasta externa intacta)"
             return {
-                "srt_path": str(final_srt),
-                "engine_used": "autosubs",
-                "fallback_used": False,
-                "detected_lang": detected_lang or ("" if clean_req == "auto" else clean_req.split("-")[0]),
+                "srt_path": str(final_srt_path),
+                "engine_used": "whisper-cpp",
+                "gpu_backend": hw["recommended_backend"] if use_gpu else "cpu",
+                "gpu_name": dev_label,
+                "fallback_used": pref == "auto" and bool(detected_exe or autosubs_err),
+                "detected_lang": detected_lang,
                 "content": content,
-                "detail": f"Gerada via AutoSubs ({model or 'small'})",
+                "detail": detail,
             }
         except InterruptedError:
             raise
         except Exception as exc:
-            autosubs_err = str(exc)
-            if not allow_fallback:
-                raise RuntimeError(autosubs_err) from exc
-    elif not allow_fallback:
-        raise RuntimeError("AutoSubs.exe não encontrado e fallback desativado.")
+            wcpp_err = str(exc)
+            if not allow_fallback or pref == "whisper_cpp":
+                raise RuntimeError(wcpp_err) from exc
 
     if cancel_check and cancel_check():
         raise InterruptedError("Cancelado antes do fallback.")
 
+    # 3) Final fallback: faster-whisper (CUDA on NVIDIA, CPU int8 otherwise)
     content, final_srt_path, detected_lang = _generate_with_faster_whisper(
         vp,
         output_srt,
@@ -559,12 +837,16 @@ def generate_subtitle_for_video(
     if detected_lang:
         detail += f" [{detected_lang.upper()}]"
     if autosubs_err:
-        detail += f" — AutoSubs indisponível: {autosubs_err[:160]}"
+        detail += f" — AutoSubs indisponível: {autosubs_err[:120]}"
+    elif wcpp_err:
+        detail += f" — whisper.cpp indisponível: {wcpp_err[:120]}"
     if output_dir is not None:
         detail += " • salva no Acervo (pasta externa intacta)"
     return {
         "srt_path": str(final_srt_path),
         "engine_used": "faster-whisper",
+        "gpu_backend": "cuda" if (use_gpu and _detect_cuda_available()) else "cpu",
+        "gpu_name": hw["gpu_name"] if (use_gpu and _detect_cuda_available()) else "CPU",
         "fallback_used": True,
         "detected_lang": detected_lang,
         "content": content,

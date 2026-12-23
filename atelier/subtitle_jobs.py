@@ -33,6 +33,8 @@ _RECENT_DURATIONS: list[float] = []
 
 
 _VALID_PROVIDERS = {"argos_offline", "google_free", "google_official", "openai_gpt", "deepseek"}
+_VALID_GPU_MODES = {"auto", "gpu", "cpu"}
+_VALID_ENGINES = {"auto", "autosubs", "whisper_cpp", "faster_whisper"}
 
 
 def _mask_secret(raw_key: str) -> str:
@@ -52,12 +54,20 @@ def get_subtitle_settings(connection, include_secret: bool = False) -> dict:
     raw_google_key = rows.get("google_translate_api_key", "")
     raw_openai_key = rows.get("openai_api_key", "")
     raw_deepseek_key = rows.get("deepseek_api_key", "")
+    gpu_mode = (rows.get("autosubs_gpu_mode", "auto") or "auto").strip().lower()
+    if gpu_mode not in _VALID_GPU_MODES:
+        gpu_mode = "auto"
+    engine_pref = (rows.get("autosubs_engine", "auto") or "auto").strip().lower()
+    if engine_pref not in _VALID_ENGINES:
+        engine_pref = "auto"
     res = {
         "autosubs_exe_path": configured_exe,
         "autosubs_detected_path": detected_exe,
         "autosubs_available": bool(detected_exe),
         "autosubs_model": rows.get("autosubs_model", "small") or "small",
         "autosubs_lang": rows.get("autosubs_lang", "auto") or "auto",
+        "autosubs_gpu_mode": gpu_mode,
+        "autosubs_engine": engine_pref,
         "subtitle_translate_provider": provider,
         "google_translate_api_key_set": bool(raw_google_key),
         "google_translate_api_key_hint": _mask_secret(raw_google_key),
@@ -80,12 +90,18 @@ def save_subtitle_settings(connection, data: dict) -> dict:
         "autosubs_exe_path": str(data.get("autosubs_exe_path") or "").strip(),
         "autosubs_model": str(data.get("autosubs_model") or "small").strip() or "small",
         "autosubs_lang": str(data.get("autosubs_lang") or "auto").strip() or "auto",
+        "autosubs_gpu_mode": str(data.get("autosubs_gpu_mode") or "auto").strip().lower() or "auto",
+        "autosubs_engine": str(data.get("autosubs_engine") or "auto").strip().lower() or "auto",
         "subtitle_translate_provider": str(data.get("subtitle_translate_provider") or "google_free").strip(),
         "openai_model": str(data.get("openai_model") or "gpt-4o-mini").strip() or "gpt-4o-mini",
         "deepseek_model": str(data.get("deepseek_model") or "deepseek-chat").strip() or "deepseek-chat",
     }
     if mapping["subtitle_translate_provider"] not in _VALID_PROVIDERS:
         mapping["subtitle_translate_provider"] = "google_free"
+    if mapping["autosubs_gpu_mode"] not in _VALID_GPU_MODES:
+        mapping["autosubs_gpu_mode"] = "auto"
+    if mapping["autosubs_engine"] not in _VALID_ENGINES:
+        mapping["autosubs_engine"] = "auto"
     for k, v in mapping.items():
         if k in data:
             connection.execute(
@@ -204,6 +220,8 @@ def _process_single_job(
             lang=job_row["source_lang"] or settings["autosubs_lang"],
             output_dir=shadow_dir,
             allow_fallback=True,
+            gpu_mode=settings.get("autosubs_gpu_mode", "auto"),
+            engine_preference=settings.get("autosubs_engine", "auto"),
             cancel_check=_is_cancelled,
             progress_cb=_update_progress,
         )
