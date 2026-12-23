@@ -46,8 +46,61 @@ const POPULAR_ARGOS_PAIRS: Array<{ from: string; to: string; label: string }> = 
   { from: 'ko', to: 'en', label: 'Coreano → Inglês (ko → en)' },
 ];
 
+const SUBTITLES_UI_STATE_KEY = 'atelier_subtitles_ui_state_v1';
+
+interface SubtitlesUiState {
+  selectedFormationId?: number;
+  selectedCourseId?: number;
+  sourceLang?: string;
+  targetLang?: string;
+  targetLangs?: string[];
+  provider?: SubtitleTranslateProvider;
+  model?: string;
+  skipExisting?: boolean;
+  deleteLangFilter?: string;
+  retagFromLang?: string;
+  retagToLang?: string;
+  retagOverwrite?: boolean;
+  lessonFilter?: 'all' | 'none' | 'original' | 'translated';
+  lessonSearch?: string;
+}
+
+function loadSubtitlesUiState(): SubtitlesUiState {
+  try {
+    const raw = window.localStorage.getItem(SUBTITLES_UI_STATE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as SubtitlesUiState) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSubtitlesUiState(state: SubtitlesUiState): void {
+  try {
+    window.localStorage.setItem(SUBTITLES_UI_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+const VALID_PROVIDERS: ReadonlySet<string> = new Set([
+  'argos_offline',
+  'google_free',
+  'google_official',
+  'openai_gpt',
+  'deepseek',
+]);
+
+const VALID_LESSON_FILTERS: ReadonlySet<string> = new Set(['all', 'none', 'original', 'translated']);
+
 export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProps) {
   const { notify } = useAuth();
+  const initialUiRef = useRef<SubtitlesUiState | null>(null);
+  if (initialUiRef.current === null) {
+    initialUiRef.current = loadSubtitlesUiState();
+  }
+  const initialUi = initialUiRef.current;
 
   // Engine settings state
   const [settings, setSettings] = useState<SubtitleStudioSettings>({
@@ -102,28 +155,66 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     () => catalog.formations.filter((f) => !f.archived),
     [catalog.formations],
   );
-  const [selectedFormationId, setSelectedFormationId] = useState<number>(0);
-  const [selectedCourseId, setSelectedCourseId] = useState<number>(0);
+  const [selectedFormationId, setSelectedFormationId] = useState<number>(() =>
+    typeof initialUi.selectedFormationId === 'number' && initialUi.selectedFormationId > 0
+      ? initialUi.selectedFormationId
+      : 0,
+  );
+  const [selectedCourseId, setSelectedCourseId] = useState<number>(() =>
+    typeof initialUi.selectedCourseId === 'number' && initialUi.selectedCourseId > 0
+      ? initialUi.selectedCourseId
+      : 0,
+  );
   const [courseModules, setCourseModules] = useState<
     Array<{ id: number; title: string; position: number }>
   >([]);
   const [courseLessons, setCourseLessons] = useState<SubtitleLessonStatus[]>([]);
   const [loadingTree, setLoadingTree] = useState(false);
 
-  // Batch / Selection / Individual Translation controls
-  const [sourceLang, setSourceLang] = useState('auto');
-  const [targetLang, setTargetLang] = useState('pt');
-  const [targetLangs, setTargetLangs] = useState<string[]>(['pt']);
-  const [provider, setProvider] = useState<SubtitleTranslateProvider>('argos_offline');
-  const [model, setModel] = useState('small');
-  const [skipExisting, setSkipExisting] = useState(true);
+  // Batch / Selection / Individual Translation controls (persisted across reload)
+  const [sourceLang, setSourceLang] = useState<string>(() =>
+    typeof initialUi.sourceLang === 'string' && initialUi.sourceLang ? initialUi.sourceLang : 'auto',
+  );
+  const [targetLang, setTargetLang] = useState<string>(() =>
+    typeof initialUi.targetLang === 'string' && initialUi.targetLang ? initialUi.targetLang : 'pt',
+  );
+  const [targetLangs, setTargetLangs] = useState<string[]>(() =>
+    Array.isArray(initialUi.targetLangs) && initialUi.targetLangs.length > 0
+      ? initialUi.targetLangs.filter((x): x is string => typeof x === 'string' && Boolean(x))
+      : ['pt'],
+  );
+  const [provider, setProvider] = useState<SubtitleTranslateProvider>(() =>
+    initialUi.provider && VALID_PROVIDERS.has(initialUi.provider)
+      ? initialUi.provider
+      : 'google_free',
+  );
+  const [model, setModel] = useState<string>(() =>
+    typeof initialUi.model === 'string' && initialUi.model ? initialUi.model : 'small',
+  );
+  const [skipExisting, setSkipExisting] = useState<boolean>(() =>
+    typeof initialUi.skipExisting === 'boolean' ? initialUi.skipExisting : true,
+  );
   const [enqueuing, setEnqueuing] = useState(false);
   const [deletingBulk, setDeletingBulk] = useState(false);
-  const [deleteLangFilter, setDeleteLangFilter] = useState<string>('all');
+  const [deleteLangFilter, setDeleteLangFilter] = useState<string>(() =>
+    typeof initialUi.deleteLangFilter === 'string' && initialUi.deleteLangFilter
+      ? initialUi.deleteLangFilter
+      : 'all',
+  );
   const [retagging, setRetagging] = useState(false);
-  const [retagFromLang, setRetagFromLang] = useState<string>('all');
-  const [retagToLang, setRetagToLang] = useState<string>('pt');
-  const [retagOverwrite, setRetagOverwrite] = useState(false);
+  const [retagFromLang, setRetagFromLang] = useState<string>(() =>
+    typeof initialUi.retagFromLang === 'string' && initialUi.retagFromLang
+      ? initialUi.retagFromLang
+      : 'all',
+  );
+  const [retagToLang, setRetagToLang] = useState<string>(() =>
+    typeof initialUi.retagToLang === 'string' && initialUi.retagToLang
+      ? initialUi.retagToLang
+      : 'pt',
+  );
+  const [retagOverwrite, setRetagOverwrite] = useState<boolean>(() =>
+    typeof initialUi.retagOverwrite === 'boolean' ? initialUi.retagOverwrite : false,
+  );
   const [editingTrackKey, setEditingTrackKey] = useState<string | null>(null);
   const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState<{
     scope: 'selected' | 'course';
@@ -131,9 +222,50 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
     label: string;
   } | null>(null);
   const [selectedLessonIds, setSelectedLessonIds] = useState<Set<number>>(new Set());
-  const [lessonFilter, setLessonFilter] = useState<'all' | 'none' | 'original' | 'translated'>('all');
-  const [lessonSearch, setLessonSearch] = useState('');
+  const [lessonFilter, setLessonFilter] = useState<'all' | 'none' | 'original' | 'translated'>(() =>
+    initialUi.lessonFilter && VALID_LESSON_FILTERS.has(initialUi.lessonFilter)
+      ? initialUi.lessonFilter
+      : 'all',
+  );
+  const [lessonSearch, setLessonSearch] = useState<string>(() =>
+    typeof initialUi.lessonSearch === 'string' ? initialUi.lessonSearch : '',
+  );
   const prevPendingRef = useRef<number>(0);
+
+  // Persist current selection & filters on change so F5 keeps the exact page state
+  useEffect(() => {
+    saveSubtitlesUiState({
+      selectedFormationId,
+      selectedCourseId,
+      sourceLang,
+      targetLang,
+      targetLangs,
+      provider,
+      model,
+      skipExisting,
+      deleteLangFilter,
+      retagFromLang,
+      retagToLang,
+      retagOverwrite,
+      lessonFilter,
+      lessonSearch,
+    });
+  }, [
+    selectedFormationId,
+    selectedCourseId,
+    sourceLang,
+    targetLang,
+    targetLangs,
+    provider,
+    model,
+    skipExisting,
+    deleteLangFilter,
+    retagFromLang,
+    retagToLang,
+    retagOverwrite,
+    lessonFilter,
+    lessonSearch,
+  ]);
 
   // Queue monitor
   const [queue, setQueue] = useState<SubtitleQueueStatus | null>(null);
@@ -147,18 +279,21 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
   }, [catalog.courses, catalog.trails, selectedFormationId]);
 
   useEffect(() => {
-    if (!selectedFormationId && activeFormations.length > 0) {
+    if (activeFormations.length === 0) return;
+    if (!selectedFormationId || !activeFormations.some((f) => f.id === selectedFormationId)) {
+      // Only auto-fallback if the persisted formation is missing/archived
       setSelectedFormationId(activeFormations[0].id);
     }
   }, [activeFormations, selectedFormationId]);
 
   useEffect(() => {
+    if (catalog.courses.length === 0) return;
     if (visibleCourses.length > 0 && !visibleCourses.some((c) => c.id === selectedCourseId)) {
       setSelectedCourseId(visibleCourses[0].id);
     } else if (visibleCourses.length === 0) {
       setSelectedCourseId(0);
     }
-  }, [visibleCourses, selectedCourseId]);
+  }, [catalog.courses.length, visibleCourses, selectedCourseId]);
 
   const loadSettings = useCallback(async () => {
     try {
@@ -173,8 +308,12 @@ export function SubtitlesPanel({ catalog, onCatalogChanged }: SubtitlesPanelProp
         argos_installed: ArgosPackageInfo[];
       }>('/api/admin/subtitles/settings');
       setSettings(res.settings);
-      setProvider(res.settings.subtitle_translate_provider);
-      setModel(res.settings.autosubs_model || 'small');
+      if (!initialUiRef.current?.provider || !VALID_PROVIDERS.has(initialUiRef.current.provider)) {
+        setProvider(res.settings.subtitle_translate_provider);
+      }
+      if (!initialUiRef.current?.model) {
+        setModel(res.settings.autosubs_model || 'small');
+      }
       setModels(res.autosubs_models || []);
       if (res.openai_models?.length) setOpenaiModels(res.openai_models);
       if (res.deepseek_models?.length) setDeepseekModels(res.deepseek_models);
