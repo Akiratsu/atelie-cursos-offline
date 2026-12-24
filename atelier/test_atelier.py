@@ -2300,6 +2300,76 @@ class SubtitleStudioFlow(unittest.TestCase):
                 self.assertIsNotNone(hidden_row)
                 self.assertEqual(json.loads(hidden_row["hidden_subtitles_json"]), ["01 intro.en.srt"])
 
+    def test_external_course_rename_persists_across_live_sync_without_duplicates(self):
+        import json
+        import fs_sync
+        import live_sync
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            _, client, headers = self._boot_client(data)
+
+            ext_dir = root / "course"
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            (ext_dir / "01 Intro.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+            f_res = client.post("/api/admin/formations", json={"title": "Desenho"}, headers=headers)
+            fid = f_res.get_json()["id"]
+            t_res = client.post("/api/admin/trails", json={"formation": fid, "title": "Geral"}, headers=headers)
+            tid = t_res.get_json()["id"]
+
+            from app import app as _flask_app
+            import app_state as _as
+            with _flask_app.app_context():
+                conn = _as.db()
+                cid, _, _ = fs_sync._upsert_course_from_disk(conn, ext_dir, tid, _as.MEDIA)
+                conn.commit()
+                orig_uid = conn.execute("SELECT uid FROM courses WHERE id=?", (cid,)).fetchone()["uid"]
+                self.assertEqual(conn.execute("SELECT title FROM courses WHERE id=?", (cid,)).fetchone()["title"], "course")
+
+            # Rename via API just like the admin UI
+            new_title = "Master Figure Drawing: Capturing Natural Anatomy from Every Angle"
+            up = client.patch(f"/api/admin/courses/{cid}", json={"title": new_title}, headers=headers)
+            self.assertEqual(up.status_code, 200)
+
+            with _flask_app.app_context():
+                conn = _as.db()
+                acervo_root = fs_sync.get_acervo_root(conn, _as.DATA, _as.MEDIA)
+                ext_root = acervo_root / fs_sync.EXTERNAL_SHADOW_DIR_NAME
+                uid_short = orig_uid[:8]
+                matching_dirs_1 = [d for d in ext_root.iterdir() if d.is_dir() and d.name.endswith(f"[{uid_short}]")]
+                self.assertEqual(len(matching_dirs_1), 1)
+                self.assertFalse((ext_dir / "_curso_meta.json").exists())
+
+                # Run live_sync (the exact background loop that used to revert the title & spawn new UIDs)
+                live_sync.run_live_acervo_sync(conn, _as.DATA, _as.MEDIA, force=True)
+                crow = conn.execute("SELECT uid, title FROM courses WHERE id=?", (cid,)).fetchone()
+                self.assertEqual(crow["uid"], orig_uid)
+                self.assertEqual(crow["title"], new_title)
+
+                # Even calling _upsert_course_from_disk without manifest_dir must preserve DB title & UID
+                fs_sync._upsert_course_from_disk(conn, ext_dir, tid, _as.MEDIA, manifest_dir=None)
+                crow2 = conn.execute("SELECT uid, title FROM courses WHERE id=?", (cid,)).fetchone()
+                self.assertEqual(crow2["uid"], orig_uid)
+                self.assertEqual(crow2["title"], new_title)
+
+                # Rename a second time -> must reuse the same shadow folder (no duplicate dir)
+                second_title = "Master Figure Drawing (Edição Revisada)"
+            up2 = client.patch(f"/api/admin/courses/{cid}", json={"title": second_title}, headers=headers)
+            self.assertEqual(up2.status_code, 200)
+            with _flask_app.app_context():
+                conn = _as.db()
+                live_sync.run_live_acervo_sync(conn, _as.DATA, _as.MEDIA, force=True)
+                crow3 = conn.execute("SELECT uid, title FROM courses WHERE id=?", (cid,)).fetchone()
+                self.assertEqual(crow3["uid"], orig_uid)
+                self.assertEqual(crow3["title"], second_title)
+                matching_dirs_2 = [d for d in ext_root.iterdir() if d.is_dir() and d.name.endswith(f"[{uid_short}]")]
+                self.assertEqual(len(matching_dirs_2), 1)
+                meta = json.loads((matching_dirs_2[0] / "_curso_meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["titulo_original"], second_title)
+
     def test_gpu_hardware_selection_and_endpoints(self):
         import gpu_backend as gb
 

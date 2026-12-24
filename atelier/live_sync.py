@@ -17,6 +17,7 @@ from fs_sync import (
     _upsert_formation_from_disk,
     deduplicate_catalog,
     get_acervo_root,
+    get_external_course_shadow_dir,
     is_internal_write_active,
     is_under_dir,
     norm_path_key,
@@ -275,7 +276,21 @@ def run_live_acervo_sync(connection, data_dir: Path, media_dir: Path, force: boo
                     f_sf = connection.execute("SELECT source_folder FROM formations WHERE id=?", (trow["formation"],)).fetchone()
                     if f_sf and f_sf["source_folder"] and is_under_dir(cdir, f_sf["source_folder"]):
                         continue
-                _upsert_course_from_disk(connection, cdir, crow["trail_id"], resolved_media)
+                shadow_dir = get_external_course_shadow_dir(
+                    connection, crow["id"], resolved_data, resolved_media, create=False
+                )
+                eff_manifest_dir = (
+                    shadow_dir
+                    if shadow_dir is not None and (shadow_dir / "_curso_meta.json").is_file()
+                    else None
+                )
+                _upsert_course_from_disk(
+                    connection,
+                    cdir,
+                    crow["trail_id"],
+                    resolved_media,
+                    manifest_dir=eff_manifest_dir,
+                )
 
     # 4. Prune deleted Explorer items & clean deduplications/orphans
     lessons_pruned, courses_pruned = _prune_deleted_explorer_items(connection, acervo_root, resolved_media)

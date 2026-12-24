@@ -496,7 +496,19 @@ def get_external_course_shadow_dir(
     acervo_root = get_acervo_root(connection, data_dir, resolved_media)
     uid_short = re.sub(r"[^a-zA-Z0-9]", "", str(crow["uid"] or ""))[:8] or f"c{int(course_id)}"
     slug = _sanitize_fs_name(crow["title"] or f"Curso {course_id}", f"Curso {course_id}")[:60].strip(". ")
-    shadow = acervo_root / EXTERNAL_SHADOW_DIR_NAME / f"{slug} [{uid_short}]"
+    ext_root = acervo_root / EXTERNAL_SHADOW_DIR_NAME
+    shadow = ext_root / f"{slug} [{uid_short}]"
+    # Reuse an existing shadow folder for the same course UID so renames never spawn duplicates
+    if not os.path.isdir(win_long_path(shadow)) and os.path.isdir(win_long_path(ext_root)):
+        suffix = f" [{uid_short}]"
+        try:
+            with os.scandir(win_long_path(ext_root)) as entries:
+                for entry in entries:
+                    if entry.is_dir() and not entry.name.startswith("Formacao - ") and entry.name.endswith(suffix):
+                        shadow = ext_root / entry.name
+                        break
+        except OSError:
+            pass
     if create:
         os.makedirs(win_long_path(shadow), exist_ok=True)
     return shadow
@@ -3521,15 +3533,17 @@ def _upsert_course_from_disk(
     )
     c_meta = preview["meta"]
     course_dir_abs = str(Path(os.path.abspath(strip_win_long_prefix(str(course_dir)))))
-    course_uid = str((c_meta.get("uid") if c_meta else "") or "").strip() or uuid4().hex
-    title = (override_title or (c_meta.get("titulo_original") if c_meta else "") or preview["title"]).strip()[:300]
+    raw_meta_uid = str((c_meta.get("uid") if c_meta else "") or "").strip()
+    raw_meta_title = str((c_meta.get("titulo_original") if c_meta else "") or "").strip()
+    course_uid = raw_meta_uid or uuid4().hex
+    title = (override_title or raw_meta_title or preview["title"]).strip()[:300]
     description = override_description if override_description else str((c_meta.get("descricao") if c_meta else "") or "")
 
     trail_row = connection.execute("SELECT title FROM trails WHERE id=?", (trail_id,)).fetchone()
     trail_title = trail_row["title"] if trail_row else "Geral"
 
     # Idempotent match: by uid -> by source_folder -> by (trail_id, title)
-    existing = connection.execute("SELECT * FROM courses WHERE uid=?", (course_uid,)).fetchone()
+    existing = connection.execute("SELECT * FROM courses WHERE uid=?", (raw_meta_uid,)).fetchone() if raw_meta_uid else None
     if not existing:
         for row in connection.execute("SELECT * FROM courses WHERE source_folder<>''").fetchall():
             if norm_path_key(row["source_folder"]) == norm_path_key(course_dir_abs):
@@ -3540,6 +3554,13 @@ def _upsert_course_from_disk(
             "SELECT * FROM courses WHERE trail_id=? AND title=?", (trail_id, title)
         ).fetchone()
 
+    # Never clobber an existing course's UID or custom DB title when no _curso_meta.json is present
+    if existing:
+        if not raw_meta_uid and (existing["uid"] or "").strip():
+            course_uid = existing["uid"]
+        if not override_title and not raw_meta_title and (existing["title"] or "").strip():
+            title = existing["title"]
+
     cop_meta = (c_meta.get("copiloto_ia") if c_meta else {}) or {}
     copilot_prompt = str(cop_meta.get("prompt") or "")
     copilot_sub = str(cop_meta.get("subtitulo") or "")
@@ -3548,10 +3569,14 @@ def _upsert_course_from_disk(
     hcover = _import_cover_if_exists(meta_root, str((c_meta.get("capa_horizontal") if c_meta else "") or ""))
     level = str((c_meta.get("level") if c_meta else "") or "")
     badge = str((c_meta.get("badge") if c_meta else "") or "")
-    display_mode = str((c_meta.get("display_mode") if c_meta else "") or "auto")
-    eff_nested_mode = str((c_meta.get("nested_mode") if c_meta else "") or nested_mode or "split")
-    direct = 1 if (c_meta.get("direct") if c_meta and "direct" in c_meta else True) else 0
-    cover_focus = str((c_meta.get("cover_focus") if c_meta else "") or "center")
+    display_mode = str((c_meta.get("display_mode") if c_meta else "") or (existing["display_mode"] if existing and existing["display_mode"] else "auto"))
+    eff_nested_mode = str((c_meta.get("nested_mode") if c_meta else "") or (existing["nested_mode"] if existing and "nested_mode" in existing.keys() and existing["nested_mode"] else (nested_mode or "split")))
+    direct = (
+        (1 if c_meta.get("direct") else 0)
+        if c_meta and "direct" in c_meta
+        else (existing["direct"] if existing else 1)
+    )
+    cover_focus = str((c_meta.get("cover_focus") if c_meta else "") or (existing["cover_focus"] if existing and existing["cover_focus"] else "center"))
     cover_alt = str((c_meta.get("cover_alt") if c_meta else "") or "")
     pos_val = position if position is not None else int((c_meta.get("ordem") if c_meta else 0) or 0)
 
@@ -4434,6 +4459,7 @@ def restore_from_folder(
         # Also restore external course shadow manifests from Acervo/_Externos when their source folder exists on disk
         ext_root = root / EXTERNAL_SHADOW_DIR_NAME
         if fs_is_dir(ext_root):
+            shadow_candidates: dict[str, tuple[str, Path, dict, Path]] = {}
             for sdir in _natural_subdirs(ext_root):
                 if sdir.name.startswith("Formacao - "):
                     continue
@@ -4444,6 +4470,12 @@ def restore_from_folder(
                 if not ext_src_raw or not fs_is_dir(ext_src_raw):
                     continue
                 ext_src = Path(os.path.abspath(strip_win_long_prefix(ext_src_raw)))
+                dedup_key = str(s_meta.get("uid") or "").strip() or norm_path_key(ext_src)
+                updated_key = str(s_meta.get("updated_at") or "")
+                prev = shadow_candidates.get(dedup_key)
+                if prev is None or updated_key >= prev[0]:
+                    shadow_candidates[dedup_key] = (updated_key, sdir, s_meta, ext_src)
+            for _updated, sdir, s_meta, ext_src in shadow_candidates.values():
                 target_trail_id = None
                 g_uid = str(s_meta.get("grupo_uid") or "").strip()
                 if g_uid:
