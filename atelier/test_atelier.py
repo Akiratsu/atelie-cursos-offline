@@ -2474,6 +2474,76 @@ class SubtitleStudioFlow(unittest.TestCase):
             self.assertEqual(tree_restored["course"]["hidden_external_count"], 0)
             self.assertTrue(any(t["path"] == ext_srt_track["path"] for t in tree_restored["lessons"][0]["tracks"]))
 
+            # Duplicate-filename workflow: upload a fixed EN copy with the SAME filename as the broken torrent EN.
+            fixed_en_bytes = b"1\n00:00:00,000 --> 00:00:02,000\nFixed English subtitle from AI script!\n"
+            up_fixed = client.post(
+                f"/api/admin/subtitles/lesson/{lid}/upload",
+                data={"file": (io.BytesIO(fixed_en_bytes), "01 - Aula Coreana.en.srt"), "lang": "en"},
+                headers=headers,
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(up_fixed.status_code, 201)
+            tree_dup = client.get(f"/api/admin/subtitles/course/{cid}", headers=headers).get_json()
+            en_tracks = [t for t in tree_dup["lessons"][0]["tracks"] if t["name"] == "01 - Aula Coreana.en.srt"]
+            self.assertEqual(len(en_tracks), 2)
+            ext_en = next(t for t in en_tracks if t["external"])
+            acervo_en = next(t for t in en_tracks if not t["external"])
+
+            # Player track list must disambiguate duplicate filenames via &src=acervo / &src=ext
+            from app import app as _flask_app
+            import app_state as _as
+            with _flask_app.app_context():
+                lrow = _as.db().execute("SELECT * FROM lessons WHERE id=?", (lid,)).fetchone()
+                sdir = Path(tree_dup["course"]["shadow_dir"])
+                student_tracks = st_mod.build_student_subtitle_tracks(lrow, course_dir=ext_course, shadow_dir=sdir)
+                dup_student = [t for t in student_tracks if t["name"] == "01 - Aula Coreana.en.srt"]
+                self.assertEqual(len(dup_student), 2)
+                urls = {t["url"] for t in dup_student}
+                self.assertTrue(any("src=acervo" in u for u in urls))
+                self.assertTrue(any("src=ext" in u for u in urls))
+
+            # Hiding the broken external EN while passing BOTH track_path and track_name MUST keep the fixed Acervo EN!
+            hide_dup = client.delete(
+                f"/api/admin/subtitles/lesson/{lid}/track",
+                json={"track_path": ext_en["path"], "track_name": ext_en["name"]},
+                headers=headers,
+            )
+            self.assertEqual(hide_dup.status_code, 200)
+            self.assertTrue(hide_dup.get_json()["hidden_in_db"])
+            self.assertEqual(hide_dup.get_json()["deleted"], [])
+            self.assertTrue(Path(acervo_en["path"]).is_file())
+            self.assertTrue(Path(ext_en["path"]).is_file())
+
+            # Translating EN -> PT now MUST read from the fixed Acervo EN (not the hidden broken external EN).
+            seen_texts = []
+            def _capture_translate(texts, src, tgt, **kw):
+                seen_texts.extend(texts)
+                return ["Legenda em inglês corrigida pelo script de IA!" for _ in texts]
+
+            with patch.object(st_mod, "_google_translate_array_endpoint", side_effect=_capture_translate):
+                tr_fixed = client.post(
+                    "/api/admin/subtitles/enqueue",
+                    json={
+                        "kind": "translate",
+                        "lesson_id": lid,
+                        "provider": "google_free",
+                        "source_lang": "en",
+                        "target_lang": "pt",
+                        "skip_existing": False,
+                        "sync": True,
+                    },
+                    headers=headers,
+                )
+            self.assertEqual(tr_fixed.status_code, 201)
+            self.assertTrue(any("Fixed English subtitle" in t for t in seen_texts))
+            self.assertFalse(any("Hello from external folder" in t for t in seen_texts))
+
+            # External torrent folder remains 100% untouched byte-for-byte
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in sorted(ext_course.iterdir())},
+                snap_before,
+            )
+
             # Translate bitmap .idx directly -> auto-triggers VobSub OCR decoder (fails gracefully on stub .sub)
             idx_tr = client.post(
                 "/api/admin/subtitles/enqueue",

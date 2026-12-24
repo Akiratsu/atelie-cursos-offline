@@ -712,9 +712,12 @@ def build_student_subtitle_tracks(
 
     ordered = sorted(disk_tracks, key=_sort_key)
     lang_counts: dict[str, int] = {}
+    name_counts: dict[str, int] = {}
     for t in ordered:
         k = (t["lang"] or "").lower()
         lang_counts[k] = lang_counts.get(k, 0) + 1
+        nk = t["name"].casefold()
+        name_counts[nk] = name_counts.get(nk, 0) + 1
 
     has_pt = any((t["lang"] or "").lower() == "pt" for t in ordered)
     out: list[dict] = []
@@ -723,19 +726,26 @@ def build_student_subtitle_tracks(
         lg = (t["lang"] or "").lower()
         base_label = LANG_DISPLAY_NAMES.get(lg, lg.upper() if lg else "Padrão")
         ext_lbl = t["ext"].lstrip(".").upper()
+        dup_name = name_counts.get(t["name"].casefold(), 0) > 1
         if t["ext"] == ".idx":
             label = f"{base_label} (IDX)"
+        elif dup_name:
+            origin_lbl = "EXT" if t.get("external") else "Acervo"
+            label = f"{base_label} ({ext_lbl} · {origin_lbl})"
         elif lang_counts.get(lg, 0) > 1:
             label = f"{base_label} ({ext_lbl})"
         else:
             label = base_label
-        track_id = t["name"]
+        track_id = f"{t['name']}::ext" if (dup_name and t.get("external")) else t["name"]
         if track_id in seen_ids:
-            track_id = f"{idx}-{t['name']}"
+            track_id = f"{idx}-{track_id}"
         seen_ids.add(track_id)
         is_default = (lg == "pt") if has_pt else (idx == 0)
         if is_default and any(item["default"] for item in out):
             is_default = False
+        url = f"/aula/{lesson_id}/legendas.vtt?track={quote(t['name'])}"
+        if dup_name:
+            url += f"&src={'ext' if t.get('external') else 'acervo'}"
         out.append(
             {
                 "id": track_id,
@@ -743,7 +753,7 @@ def build_student_subtitle_tracks(
                 "lang": lg or "und",
                 "label": label,
                 "ext": t["ext"],
-                "url": f"/aula/{lesson_id}/legendas.vtt?track={quote(t['name'])}",
+                "url": url,
                 "default": is_default,
             }
         )
@@ -895,13 +905,18 @@ def delete_lesson_subtitle_track(
     if track_path or track_name:
         req_key = norm_path_key(track_path) if track_path else ""
         matched = None
-        for tr in tracks:
-            if req_key and norm_path_key(tr["path"]) == req_key:
-                matched = tr
-                break
-            if track_name and tr["name"].casefold() == track_name.strip().casefold():
-                matched = tr
-                break
+        if req_key:
+            # Always match by exact full path first so duplicate filenames (Acervo vs external torrent)
+            # never accidentally delete/hide the wrong copy.
+            for tr in tracks:
+                if norm_path_key(tr["path"]) == req_key:
+                    matched = tr
+                    break
+        if matched is None and track_name and not req_key:
+            for tr in tracks:
+                if tr["name"].casefold() == track_name.strip().casefold():
+                    matched = tr
+                    break
         if not matched:
             raise ValueError("Arquivo de legenda não encontrado para esta aula.")
         if matched.get("external"):

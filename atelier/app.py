@@ -177,6 +177,7 @@ def lesson_subtitles_vtt(identifier):
 
     req_track = (request.args.get("track") or "").strip()
     req_lang = (request.args.get("lang") or "").strip().lower()
+    req_src = (request.args.get("src") or "").strip().lower()
     raw_sub = ""
 
     conn = db()
@@ -191,10 +192,21 @@ def lesson_subtitles_vtt(identifier):
     ]
     matched = None
     if req_track:
-        matched = next(
-            (t for t in disk_tracks if t["name"].casefold() == req_track.casefold()),
-            None,
-        )
+        if req_src == "ext":
+            matched = next(
+                (t for t in disk_tracks if t["name"].casefold() == req_track.casefold() and t.get("external")),
+                None,
+            )
+        elif req_src == "acervo":
+            matched = next(
+                (t for t in disk_tracks if t["name"].casefold() == req_track.casefold() and not t.get("external")),
+                None,
+            )
+        if matched is None:
+            matched = next(
+                (t for t in disk_tracks if t["name"].casefold() == req_track.casefold()),
+                None,
+            )
     elif req_lang:
         matched = next(
             (t for t in disk_tracks if (t["lang"] or "").lower() == req_lang),
