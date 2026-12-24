@@ -465,6 +465,7 @@ export function CourseModal({
         title={title || 'Novo Curso'}
         description={description}
         kind="course"
+        targetId={course?.id ?? null}
         orientation={genTarget === 'vertical' ? 'portrait' : 'landscape'}
         onClose={() => setGenTarget(null)}
         onApplyFile={(file) => {

@@ -2013,6 +2013,138 @@ class SubtitleStudioFlow(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 st.translate_srt_content(pt_srt, source_lang="auto", target_lang="en", provider="google_free")
 
+    def test_openrouter_cover_catalog_and_llm_prompt_pipeline(self):
+        from unittest.mock import patch
+        import cover_generator as cg
+
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary) / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            _, client, headers = self._boot_client(data)
+
+            patch_res = client.patch(
+                "/api/admin/settings",
+                json={
+                    "image_provider": "openrouter",
+                    "image_model": "google/gemini-2.5-flash-image",
+                    "image_style": "auto",
+                    "image_llm_model": "deepseek/deepseek-chat",
+                    "image_use_llm_prompt": True,
+                    "openrouter_api_key": "sk-or-test-key-9999",
+                },
+                headers=headers,
+            )
+            self.assertEqual(patch_res.status_code, 200)
+            st = patch_res.get_json()["image_settings"]
+            self.assertEqual(st["image_provider"], "openrouter")
+            self.assertEqual(st["image_style"], "auto")
+            self.assertTrue(st["openrouter_api_key_set"])
+            self.assertEqual(st["openrouter_api_key_hint"], "•••9999")
+            self.assertNotIn("openrouter_api_key", st)
+
+            f_res = client.post("/api/admin/formations", json={"title": "Arte Digital"}, headers=headers)
+            fid = f_res.get_json()["id"]
+            t_res = client.post("/api/admin/trails", json={"formation": fid, "title": "Base"}, headers=headers)
+            tid = t_res.get_json()["id"]
+            c_res = client.post("/api/admin/courses", json={"trail_id": tid, "title": "Perspectiva Dinâmica"}, headers=headers)
+            cid = c_res.get_json()["id"]
+            m_res = client.post("/api/admin/modules", json={"course": cid, "title": "Módulo 1"}, headers=headers)
+            mid = m_res.get_json()["id"]
+            l_res = client.post(
+                f"/api/admin/courses/{cid}/lessons",
+                json={
+                    "module_id": mid,
+                    "title": "Enfoque e Distorção",
+                },
+                headers=headers,
+            )
+            self.assertEqual(l_res.status_code, 201)
+            lid = l_res.get_json()["id"]
+            from app import app as _flask_app
+            import app_state as _as
+            with _flask_app.app_context():
+                _as.db().execute(
+                    "UPDATE lessons SET transcript=? WHERE id=?",
+                    (
+                        "1\n00:00:00,000 --> 00:00:05,000\nHoje vamos aprender perspectiva de três pontos e anatomia dinâmica em movimento.",
+                        lid,
+                    ),
+                )
+                _as.db().commit()
+
+            fake_img_resp = {
+                "data": [
+                    {
+                        "id": "google/gemini-2.5-flash-image",
+                        "name": "Nano Banana",
+                        "architecture": {"output_modalities": ["image", "text"], "input_modalities": ["text", "image"]},
+                        "supported_parameters": {"aspect_ratio": {"values": ["16:9", "9:16"]}},
+                        "created": 100,
+                    },
+                    {
+                        "id": "black-forest-labs/flux-3-image-klein",
+                        "name": "FLUX 3 Image Klein",
+                        "architecture": {"output_modalities": ["image"], "input_modalities": ["text"]},
+                        "created": 90,
+                    },
+                ]
+            }
+            fake_llm_resp = {
+                "data": [
+                    {
+                        "id": "deepseek/deepseek-chat",
+                        "name": "DeepSeek Chat",
+                        "architecture": {"output_modalities": ["text"]},
+                        "pricing": {"prompt": "0.0000002", "completion": "0.0000006"},
+                        "context_length": 64000,
+                        "created": 100,
+                    },
+                    {
+                        "id": "meta-llama/llama-3:free",
+                        "name": "Llama 3 Free",
+                        "architecture": {"output_modalities": ["text"]},
+                        "pricing": {"prompt": "0", "completion": "0"},
+                        "context_length": 8192,
+                        "created": 90,
+                    },
+                ]
+            }
+            with patch.object(cg, "_http_get_json", side_effect=[fake_img_resp, fake_llm_resp]):
+                cat_res = client.get("/api/admin/covers/openrouter/models?kind=all&refresh=1", headers=headers)
+            self.assertEqual(cat_res.status_code, 200)
+            cat_body = cat_res.get_json()
+            self.assertEqual(len(cat_body["image_models"]), 2)
+            self.assertEqual(cat_body["image_models"][0]["endpoint_mode"], "chat")
+            self.assertEqual(cat_body["image_models"][1]["endpoint_mode"], "images")
+            self.assertTrue(any(m["is_free"] for m in cat_body["llm_models"]))
+
+            seen_payloads = []
+            def _fake_post(url, payload, hdrs, timeout=120):
+                seen_payloads.append((url, payload))
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"summary": "Ensina perspectiva dinâmica e anatomia.", "prompt": "Dynamic dramatic 3-point perspective drawing figure artwork, vibrant chiaroscuro lighting, no text"}'
+                            }
+                        }
+                    ]
+                }
+
+            with patch.object(cg, "_http_json", side_effect=_fake_post):
+                dp = client.post(
+                    "/api/admin/covers/draft-prompt",
+                    json={"kind": "course", "target_id": cid, "orientation": "portrait"},
+                    headers=headers,
+                )
+            self.assertEqual(dp.status_code, 200)
+            dp_body = dp.get_json()
+            self.assertEqual(dp_body["summary"], "Ensina perspectiva dinâmica e anatomia.")
+            self.assertIn("3-point perspective", dp_body["prompt"])
+            self.assertEqual(dp_body["sources_used"]["transcripts"], 1)
+            sent_user = seen_payloads[0][1]["messages"][1]["content"]
+            self.assertIn("perspectiva de três pontos", sent_user)
+
     def test_gpu_hardware_selection_and_endpoints(self):
         import gpu_backend as gb
 
@@ -3449,6 +3581,7 @@ class ExplorerHierarchyFlow(unittest.TestCase):
             self.assertTrue(all(l["video_exists"] for l in det_after["lessons"]))
         finally:
             shutil.rmtree(win_long_path(tmp_dir), ignore_errors=True)
+
 
 
 

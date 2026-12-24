@@ -714,6 +714,7 @@ function SortableModuleCard({
         title={title || module.title}
         description={description}
         kind="module"
+        targetId={module.id}
         orientation="landscape"
         onClose={() => setModCoverGenOpen(false)}
         onApplyFile={(file) => {

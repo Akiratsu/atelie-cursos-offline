@@ -2748,6 +2748,7 @@ export function AdminPage() {
         title={editTrailTitle || editingTrail?.title || 'Trilha'}
         description={editTrailDescription}
         kind="trail"
+        targetId={editingTrail?.id ?? null}
         orientation="landscape"
         onClose={() => setTrailGenOpen(false)}
         onApplyFile={(file) => {

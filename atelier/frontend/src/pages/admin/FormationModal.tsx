@@ -441,6 +441,7 @@ export function FormationModal({
         title={title || 'Nova Formação'}
         description={description}
         kind="formation"
+        targetId={formation?.id ?? null}
         orientation={genTarget === 'mobile' ? 'portrait' : 'landscape'}
         onClose={() => setGenTarget(null)}
         onApplyFile={(file) => {

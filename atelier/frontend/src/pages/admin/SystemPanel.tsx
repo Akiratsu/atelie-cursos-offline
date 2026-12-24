@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Cpu, RefreshCw, Sparkles, Subtitles, Wand2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { AlertCircle, CheckCircle2, Cpu, RefreshCw, Search, Sparkles, Subtitles, Wand2 } from 'lucide-react';
 import { ApiError, apiFetch } from '../../api/client';
 import { useAuth } from '../../context/AuthContext';
 import type {
   ImageProviderInfo,
   ImageSettings,
   ImageStylePreset,
+  OpenRouterImageModel,
+  OpenRouterKeyInfo,
+  OpenRouterLlmModel,
   SystemStatus,
   TranscriptCopyFormat,
 } from '../../types';
@@ -27,16 +30,55 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
   const [providers, setProviders] = useState<ImageProviderInfo[]>([]);
   const [styles, setStyles] = useState<ImageStylePreset[]>([]);
   const [imgSettings, setImgSettings] = useState<ImageSettings>({
-    image_provider: 'pollinations',
-    image_model: 'flux',
-    image_base_url: 'https://image.pollinations.ai',
-    image_style: 'saas_dark',
+    image_provider: 'openrouter',
+    image_model: 'google/gemini-2.5-flash-image',
+    image_base_url: 'https://openrouter.ai/api/v1',
+    image_style: 'auto',
     image_api_key_set: false,
     image_api_key_hint: '',
+    openrouter_api_key_set: false,
+    openrouter_api_key_hint: '',
+    image_llm_model: 'deepseek/deepseek-chat',
+    image_use_llm_prompt: true,
   });
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [testingCover, setTestingCover] = useState(false);
   const [testPreviewUrl, setTestPreviewUrl] = useState<string | null>(null);
+  const [orImageModels, setOrImageModels] = useState<OpenRouterImageModel[]>([]);
+  const [orLlmModels, setOrLlmModels] = useState<OpenRouterLlmModel[]>([]);
+  const [loadingOrCatalog, setLoadingOrCatalog] = useState(false);
+  const [orKeyInfo, setOrKeyInfo] = useState<OpenRouterKeyInfo | null>(null);
+  const [orImgSearch, setOrImgSearch] = useState('');
+  const [orLlmSearch, setOrLlmSearch] = useState('');
+  const [orOnlyFreeLlm, setOrOnlyFreeLlm] = useState(false);
+
+  const loadOpenRouterCatalog = useCallback(async (refresh = false) => {
+    setLoadingOrCatalog(true);
+    try {
+      const res = await apiFetch<{
+        image_models?: OpenRouterImageModel[];
+        llm_models?: OpenRouterLlmModel[];
+      }>(`/api/admin/covers/openrouter/models?kind=all${refresh ? '&refresh=1' : ''}`);
+      if (res.image_models) setOrImageModels(res.image_models);
+      if (res.llm_models) setOrLlmModels(res.llm_models);
+    } catch (err) {
+      if (refresh) {
+        notify(err instanceof ApiError ? err.message : 'Erro ao consultar catálogo OpenRouter.', 'error');
+      }
+    } finally {
+      setLoadingOrCatalog(false);
+    }
+  }, [notify]);
+
+  const checkOpenRouterCredits = useCallback(async (explicitKey?: string) => {
+    try {
+      const qs = explicitKey ? `?api_key=${encodeURIComponent(explicitKey)}` : '';
+      const info = await apiFetch<OpenRouterKeyInfo>(`/api/admin/covers/openrouter/key-info${qs}`);
+      setOrKeyInfo(info);
+    } catch {
+      setOrKeyInfo(null);
+    }
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -58,10 +100,19 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
       setImgSettings(settingsData.image_settings);
       setProviders(settingsData.image_providers);
       setStyles(settingsData.image_styles);
+      if (
+        settingsData.image_settings.image_provider === 'openrouter' ||
+        settingsData.image_settings.openrouter_api_key_set
+      ) {
+        void loadOpenRouterCatalog(false);
+        if (settingsData.image_settings.openrouter_api_key_set) {
+          void checkOpenRouterCredits();
+        }
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadOpenRouterCatalog, checkOpenRouterCredits]);
 
   const saveImageSettings = async (clearKey = false) => {
     setSavingPrefs(true);
@@ -71,9 +122,18 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
         image_model: imgSettings.image_model,
         image_base_url: imgSettings.image_base_url,
         image_style: imgSettings.image_style,
+        image_llm_model: imgSettings.image_llm_model || 'deepseek/deepseek-chat',
+        image_use_llm_prompt: imgSettings.image_use_llm_prompt !== false,
       };
-      if (clearKey) payload.clear_image_api_key = true;
-      else if (apiKeyDraft.trim()) payload.image_api_key = apiKeyDraft.trim();
+      if (clearKey) {
+        payload.clear_image_api_key = true;
+        if (imgSettings.image_provider === 'openrouter') payload.clear_openrouter_api_key = true;
+      } else if (apiKeyDraft.trim()) {
+        payload.image_api_key = apiKeyDraft.trim();
+        if (imgSettings.image_provider === 'openrouter' || apiKeyDraft.trim().startsWith('sk-or-')) {
+          payload.openrouter_api_key = apiKeyDraft.trim();
+        }
+      }
 
       const res = await apiFetch<{ image_settings: ImageSettings }>('/api/admin/settings', {
         method: 'PATCH',
@@ -81,6 +141,11 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
       });
       setImgSettings(res.image_settings);
       setApiKeyDraft('');
+      if (res.image_settings.openrouter_api_key_set) {
+        void checkOpenRouterCredits();
+      } else if (clearKey) {
+        setOrKeyInfo(null);
+      }
       notify('Configuração de geração de capas salva!', 'success');
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Erro ao salvar API de capas.', 'error');
@@ -88,6 +153,21 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
       setSavingPrefs(false);
     }
   };
+
+  const filteredOrImgModels = useMemo(() => {
+    const q = orImgSearch.trim().toLowerCase();
+    if (!q) return orImageModels;
+    return orImageModels.filter((m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q));
+  }, [orImageModels, orImgSearch]);
+
+  const filteredOrLlmModels = useMemo(() => {
+    const q = orLlmSearch.trim().toLowerCase();
+    return orLlmModels.filter((m) => {
+      if (orOnlyFreeLlm && !m.is_free) return false;
+      if (!q) return true;
+      return m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
+    });
+  }, [orLlmModels, orLlmSearch, orOnlyFreeLlm]);
 
   const testCoverGen = async () => {
     setTestingCover(true);
@@ -366,7 +446,7 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
 
           <label className="block space-y-1">
             <span className="text-xs font-semibold uppercase text-[var(--muted)]">
-              DNA Visual Padrão
+              Direção Criativa Padrão
             </span>
             <select
               value={imgSettings.image_style}
@@ -383,7 +463,11 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
 
           <label className="block space-y-1">
             <span className="text-xs font-semibold uppercase text-[var(--muted)]">
-              Chave API / Token {imgSettings.image_api_key_set && `(${imgSettings.image_api_key_hint})`}
+              Chave API / Token{' '}
+              {(imgSettings.image_provider === 'openrouter'
+                ? imgSettings.openrouter_api_key_set
+                : imgSettings.image_api_key_set) &&
+                `(${imgSettings.image_provider === 'openrouter' ? imgSettings.openrouter_api_key_hint : imgSettings.image_api_key_hint})`}
             </span>
             <div className="flex gap-1.5">
               <input
@@ -391,13 +475,17 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
                 value={apiKeyDraft}
                 onChange={(e) => setApiKeyDraft(e.target.value)}
                 placeholder={
-                  imgSettings.image_api_key_set
+                  (imgSettings.image_provider === 'openrouter'
+                    ? imgSettings.openrouter_api_key_set
+                    : imgSettings.image_api_key_set)
                     ? 'Chave salva — digite apenas para trocar'
-                    : 'Cole sua API Key / HF Token (opcional p/ grátis)'
+                    : 'Cole sua OpenRouter Key (sk-or-...) ou API Key'
                 }
                 className="min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs text-[var(--ink)]"
               />
-              {imgSettings.image_api_key_set && (
+              {(imgSettings.image_provider === 'openrouter'
+                ? imgSettings.openrouter_api_key_set
+                : imgSettings.image_api_key_set) && (
                 <button
                   type="button"
                   onClick={() => void saveImageSettings(true)}
@@ -409,6 +497,127 @@ export function SystemPanel({ onJumpCourse }: { onJumpCourse: (courseId: number)
             </div>
           </label>
         </div>
+
+        {(imgSettings.image_provider === 'openrouter' || imgSettings.openrouter_api_key_set) && (
+          <div className="space-y-3 rounded-xl border border-[var(--accent)]/30 bg-[var(--bg)]/60 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-bold text-[var(--ink)]">
+                  Catálogo OpenRouter ({orImageModels.length} modelos de imagem • {orLlmModels.length} LLMs)
+                </span>
+                {orKeyInfo && (
+                  <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-500">
+                    {orKeyInfo.limit_remaining !== null && orKeyInfo.limit_remaining !== undefined
+                      ? `Crédito restante: $${Number(orKeyInfo.limit_remaining).toFixed(2)}`
+                      : `Uso: $${Number(orKeyInfo.usage || 0).toFixed(2)}`}
+                  </span>
+                )}
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={loadingOrCatalog}
+                  onClick={() => void loadOpenRouterCatalog(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingOrCatalog ? 'animate-spin' : ''}`} />
+                  {loadingOrCatalog ? 'Atualizando...' : 'Atualizar catálogo'}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                  Modelo de Imagem (OpenRouter)
+                </span>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-[var(--muted)]" />
+                  <input
+                    type="search"
+                    value={orImgSearch}
+                    onChange={(e) => setOrImgSearch(e.target.value)}
+                    placeholder="Buscar flux, banana, seedream, gpt-image..."
+                    className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] py-1 pr-2 pl-7 text-[11px] text-[var(--ink)]"
+                  />
+                </div>
+                <select
+                  value={imgSettings.image_model}
+                  onChange={(e) => setImgSettings((s) => ({ ...s, image_model: e.target.value }))}
+                  className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                >
+                  {!filteredOrImgModels.some((m) => m.id === imgSettings.image_model) && (
+                    <option value={imgSettings.image_model}>{imgSettings.image_model}</option>
+                  )}
+                  {filteredOrImgModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                    LLM p/ Ler Transcrições &amp; Criar Prompts
+                  </span>
+                  <label className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-[var(--muted)]">
+                    <input
+                      type="checkbox"
+                      checked={orOnlyFreeLlm}
+                      onChange={(e) => setOrOnlyFreeLlm(e.target.checked)}
+                      className="h-3 w-3 accent-[var(--accent)]"
+                    />
+                    Só grátis
+                  </label>
+                </div>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-[var(--muted)]" />
+                  <input
+                    type="search"
+                    value={orLlmSearch}
+                    onChange={(e) => setOrLlmSearch(e.target.value)}
+                    placeholder="Buscar deepseek, gemini, llama, qwen..."
+                    className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] py-1 pr-2 pl-7 text-[11px] text-[var(--ink)]"
+                  />
+                </div>
+                <select
+                  value={imgSettings.image_llm_model || 'deepseek/deepseek-chat'}
+                  onChange={(e) => setImgSettings((s) => ({ ...s, image_llm_model: e.target.value }))}
+                  className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                >
+                  {!filteredOrLlmModels.some(
+                    (m) => m.id === (imgSettings.image_llm_model || 'deepseek/deepseek-chat'),
+                  ) && (
+                    <option value={imgSettings.image_llm_model || 'deepseek/deepseek-chat'}>
+                      {imgSettings.image_llm_model || 'deepseek/deepseek-chat'}
+                    </option>
+                  )}
+                  {filteredOrLlmModels.slice(0, 120).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.is_free ? '[GRÁTIS] ' : ''}
+                      {m.name}
+                      {!m.is_free && m.prompt_per_1m !== null ? ` · $${m.prompt_per_1m}/1M` : ''} ({m.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-[var(--ink)]">
+              <input
+                type="checkbox"
+                checked={imgSettings.image_use_llm_prompt !== false}
+                onChange={(e) =>
+                  setImgSettings((s) => ({ ...s, image_use_llm_prompt: e.target.checked }))
+                }
+                className="h-4 w-4 accent-[var(--accent)]"
+              />
+              Usar o LLM automaticamente para ler títulos/transcrições dos cursos e gerar prompts criativos em massa
+            </label>
+          </div>
+        )}
 
         {imgSettings.image_provider === 'openai_compatible' && (
           <label className="block space-y-1">

@@ -657,6 +657,41 @@ export interface ImageSettings {
   image_style: string;
   image_api_key_set: boolean;
   image_api_key_hint: string;
+  openrouter_api_key_set?: boolean;
+  openrouter_api_key_hint?: string;
+  image_llm_model?: string;
+  image_use_llm_prompt?: boolean;
+}
+
+export interface OpenRouterImageModel {
+  id: string;
+  name: string;
+  description: string;
+  output_modalities: string[];
+  input_modalities: string[];
+  endpoint_mode: 'images' | 'chat';
+  aspect_ratios: string[];
+}
+
+export interface OpenRouterLlmModel {
+  id: string;
+  name: string;
+  context_length: number;
+  is_free: boolean;
+  prompt_per_1m: number | null;
+  completion_per_1m: number | null;
+}
+
+export interface OpenRouterKeyInfo {
+  ok: boolean;
+  label: string;
+  limit: number | null;
+  limit_remaining: number | null;
+  usage: number;
+  usage_daily: number;
+  usage_monthly: number;
+  is_free_tier: boolean;
+  free_daily_remaining: number | null;
 }
 
 export interface CoverPlanItem {

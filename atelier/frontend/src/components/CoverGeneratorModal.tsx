@@ -1,5 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Layers, Loader2, Play, Sparkles, Square, Wand2, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Layers,
+  Loader2,
+  Play,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Square,
+  Wand2,
+  X,
+} from 'lucide-react';
 import { ApiError, apiFetch } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import type {
@@ -7,6 +18,8 @@ import type {
   ImageProviderInfo,
   ImageSettings,
   ImageStylePreset,
+  OpenRouterImageModel,
+  OpenRouterLlmModel,
 } from '../types';
 
 interface CoverGeneratorModalProps {
@@ -14,9 +27,16 @@ interface CoverGeneratorModalProps {
   title: string;
   description?: string;
   kind: 'formation' | 'trail' | 'course' | 'module';
+  targetId?: number | null;
   orientation: 'portrait' | 'landscape';
   onClose: () => void;
   onApplyFile: (file: File) => void;
+}
+
+function formatLlmOption(m: OpenRouterLlmModel): string {
+  if (m.is_free) return `[GRÁTIS] ${m.name} (${m.id})`;
+  const price = m.prompt_per_1m !== null ? `$${m.prompt_per_1m}/1M` : '';
+  return `${m.name}${price ? ` · ${price}` : ''} (${m.id})`;
 }
 
 export function CoverGeneratorModal({
@@ -24,6 +44,7 @@ export function CoverGeneratorModal({
   title,
   description = '',
   kind,
+  targetId = null,
   orientation,
   onClose,
   onApplyFile,
@@ -31,16 +52,50 @@ export function CoverGeneratorModal({
   const { notify } = useAuth();
   const [providers, setProviders] = useState<ImageProviderInfo[]>([]);
   const [styles, setStyles] = useState<ImageStylePreset[]>([]);
-  const [provider, setProvider] = useState('pollinations');
-  const [styleId, setStyleId] = useState('saas_dark');
+  const [provider, setProvider] = useState('openrouter');
+  const [imageModel, setImageModel] = useState('google/gemini-2.5-flash-image');
+  const [llmModel, setLlmModel] = useState('deepseek/deepseek-chat');
+  const [useLlmPrompt, setUseLlmPrompt] = useState(true);
+  const [hasOrKey, setHasOrKey] = useState(false);
+  const [styleId, setStyleId] = useState('auto');
+  const [customStyle, setCustomStyle] = useState('');
   const [prompt, setPrompt] = useState('');
+  const [summary, setSummary] = useState('');
+  const [sourcesNote, setSourcesNote] = useState('');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [drafting, setDrafting] = useState(false);
+
+  // OpenRouter live catalog
+  const [orImageModels, setOrImageModels] = useState<OpenRouterImageModel[]>([]);
+  const [orLlmModels, setOrLlmModels] = useState<OpenRouterLlmModel[]>([]);
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+  const [imgSearch, setImgSearch] = useState('');
+  const [llmSearch, setLlmSearch] = useState('');
+  const [onlyFreeLlm, setOnlyFreeLlm] = useState(false);
+
+  const loadCatalog = useCallback(async (refresh = false) => {
+    setLoadingCatalog(true);
+    try {
+      const res = await apiFetch<{
+        image_models?: OpenRouterImageModel[];
+        llm_models?: OpenRouterLlmModel[];
+      }>(`/api/admin/covers/openrouter/models?kind=all${refresh ? '&refresh=1' : ''}`);
+      if (res.image_models) setOrImageModels(res.image_models);
+      if (res.llm_models) setOrLlmModels(res.llm_models);
+    } catch {
+      // Catalog is optional; keep manual input available
+    } finally {
+      setLoadingCatalog(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!open) return;
     setPreviewUrl(null);
     setPrompt('');
+    setSummary('');
+    setSourcesNote('');
     void apiFetch<{
       image_settings: ImageSettings;
       image_providers: ImageProviderInfo[];
@@ -49,29 +104,105 @@ export function CoverGeneratorModal({
       setProviders(res.image_providers);
       setStyles(res.image_styles);
       setProvider(res.image_settings.image_provider);
-      setStyleId(res.image_settings.image_style);
+      setImageModel(res.image_settings.image_model);
+      setStyleId(res.image_settings.image_style || 'auto');
+      setLlmModel(res.image_settings.image_llm_model || 'deepseek/deepseek-chat');
+      setHasOrKey(Boolean(res.image_settings.openrouter_api_key_set));
+      setUseLlmPrompt(res.image_settings.image_use_llm_prompt !== false);
+      if (res.image_settings.image_provider === 'openrouter' || res.image_settings.openrouter_api_key_set) {
+        void loadCatalog(false);
+      }
     });
-  }, [open]);
+  }, [open, loadCatalog]);
+
+  const filteredImgModels = useMemo(() => {
+    const q = imgSearch.trim().toLowerCase();
+    if (!q) return orImageModels;
+    return orImageModels.filter(
+      (m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q),
+    );
+  }, [orImageModels, imgSearch]);
+
+  const filteredLlmModels = useMemo(() => {
+    const q = llmSearch.trim().toLowerCase();
+    return orLlmModels.filter((m) => {
+      if (onlyFreeLlm && !m.is_free) return false;
+      if (!q) return true;
+      return m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
+    });
+  }, [orLlmModels, llmSearch, onlyFreeLlm]);
 
   if (!open) return null;
+
+  const draftPrompt = async () => {
+    setDrafting(true);
+    try {
+      const res = await apiFetch<{
+        summary: string;
+        prompt: string;
+        llm_model: string;
+        sources_used?: { modules: number; lessons: number; transcripts: number };
+      }>('/api/admin/covers/draft-prompt', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind,
+          target_id: targetId || undefined,
+          title,
+          description,
+          orientation,
+          style_id: styleId,
+          custom_style: customStyle.trim(),
+          llm_model: llmModel,
+        }),
+      });
+      setPrompt(res.prompt);
+      setSummary(res.summary || '');
+      if (res.sources_used) {
+        setSourcesNote(
+          `Baseado em ${res.sources_used.modules} módulo(s), ${res.sources_used.lessons} aula(s) e ${res.sources_used.transcripts} transcrição(ões) via ${res.llm_model}`,
+        );
+      }
+      notify('Resumo e prompt criados pela IA com base no conteúdo do curso!', 'success');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Falha ao criar prompt com IA.', 'error');
+    } finally {
+      setDrafting(false);
+    }
+  };
 
   const generatePreview = async () => {
     setBusy(true);
     try {
-      const res = await apiFetch<{ data_url: string; prompt: string }>('/api/admin/covers/preview', {
+      const res = await apiFetch<{
+        data_url: string;
+        prompt: string;
+        summary?: string;
+        sources_used?: { modules: number; lessons: number; transcripts: number };
+      }>('/api/admin/covers/preview', {
         method: 'POST',
         body: JSON.stringify({
           title,
           description,
           kind,
+          target_id: targetId || undefined,
           orientation,
           provider,
+          model: provider === 'openrouter' ? imageModel : undefined,
           style_id: styleId,
+          custom_style: customStyle.trim(),
+          llm_model: llmModel,
+          use_llm_prompt: useLlmPrompt && hasOrKey && !prompt.trim(),
           prompt: prompt.trim(),
         }),
       });
       setPreviewUrl(res.data_url);
-      if (!prompt.trim()) setPrompt(res.prompt);
+      if (!prompt.trim() && res.prompt) setPrompt(res.prompt);
+      if (res.summary) setSummary(res.summary);
+      if (res.sources_used) {
+        setSourcesNote(
+          `Baseado em ${res.sources_used.modules} módulo(s), ${res.sources_used.lessons} aula(s) e ${res.sources_used.transcripts} transcrição(ões)`,
+        );
+      }
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Falha ao gerar prévia.', 'error');
     } finally {
@@ -82,8 +213,10 @@ export function CoverGeneratorModal({
   const applyGenerated = async () => {
     if (!previewUrl) return;
     const blob = await fetch(previewUrl).then((r) => r.blob());
-    const ext = blob.type.includes('webp') ? 'webp' : 'png';
-    const file = new File([blob], `ia-capa-${kind}-${Date.now()}.${ext}`, { type: blob.type || 'image/png' });
+    const ext = blob.type.includes('webp') ? 'webp' : blob.type.includes('jpeg') ? 'jpg' : 'png';
+    const file = new File([blob], `ia-capa-${kind}-${Date.now()}.${ext}`, {
+      type: blob.type || 'image/png',
+    });
     onApplyFile(file);
     notify('Capa gerada aplicada! Clique em Salvar para confirmar.', 'success');
     onClose();
@@ -98,7 +231,7 @@ export function CoverGeneratorModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="max-h-[92vh] w-full max-w-2xl space-y-4 overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-6 shadow-2xl"
+        className="max-h-[92vh] w-full max-w-3xl space-y-4 overflow-y-auto rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-6 shadow-2xl"
       >
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -108,6 +241,7 @@ export function CoverGeneratorModal({
             </h3>
             <p className="text-xs text-[var(--muted)]">
               Para: <strong>{title || 'Novo item'}</strong>
+              {targetId ? ' • A IA lê módulos, aulas e transcrições reais do curso' : ''}
             </p>
           </div>
           <button
@@ -121,10 +255,16 @@ export function CoverGeneratorModal({
 
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="block space-y-1">
-            <span className="text-xs font-semibold uppercase text-[var(--muted)]">Provedor / API</span>
+            <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+              Provedor de Imagem
+            </span>
             <select
               value={provider}
-              onChange={(e) => setProvider(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setProvider(next);
+                if (next === 'openrouter' && orImageModels.length === 0) void loadCatalog(false);
+              }}
               className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs font-medium text-[var(--ink)]"
             >
               {providers.map((p) => (
@@ -136,13 +276,12 @@ export function CoverGeneratorModal({
           </label>
 
           <label className="block space-y-1">
-            <span className="text-xs font-semibold uppercase text-[var(--muted)]">DNA Visual (Estilo)</span>
+            <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+              Direção Criativa (Opcional)
+            </span>
             <select
               value={styleId}
-              onChange={(e) => {
-                setStyleId(e.target.value);
-                setPrompt('');
-              }}
+              onChange={(e) => setStyleId(e.target.value)}
               className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs font-medium text-[var(--ink)]"
             >
               {styles.map((s) => (
@@ -154,25 +293,157 @@ export function CoverGeneratorModal({
           </label>
         </div>
 
-        {selectedProvider && (
+        {provider === 'openrouter' && (
+          <div className="space-y-3 rounded-xl border border-[var(--accent)]/30 bg-[var(--bg)]/60 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[var(--ink)]">
+                Catálogo OpenRouter ({orImageModels.length} imagem • {orLlmModels.length} LLM)
+              </span>
+              <button
+                type="button"
+                disabled={loadingCatalog}
+                onClick={() => void loadCatalog(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingCatalog ? 'animate-spin' : ''}`} />
+                {loadingCatalog ? 'Atualizando...' : 'Atualizar catálogo'}
+              </button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                    Modelo de Imagem
+                  </span>
+                </div>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-[var(--muted)]" />
+                  <input
+                    type="search"
+                    value={imgSearch}
+                    onChange={(e) => setImgSearch(e.target.value)}
+                    placeholder="Buscar flux, banana, seedream..."
+                    className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] py-1 pr-2 pl-7 text-[11px] text-[var(--ink)]"
+                  />
+                </div>
+                <select
+                  value={imageModel}
+                  onChange={(e) => setImageModel(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                >
+                  {!filteredImgModels.some((m) => m.id === imageModel) && (
+                    <option value={imageModel}>{imageModel}</option>
+                  )}
+                  {filteredImgModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                    LLM p/ Resumo &amp; Prompt
+                  </span>
+                  <label className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-[var(--muted)]">
+                    <input
+                      type="checkbox"
+                      checked={onlyFreeLlm}
+                      onChange={(e) => setOnlyFreeLlm(e.target.checked)}
+                      className="h-3 w-3 accent-[var(--accent)]"
+                    />
+                    Só grátis
+                  </label>
+                </div>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3 w-3 -translate-y-1/2 text-[var(--muted)]" />
+                  <input
+                    type="search"
+                    value={llmSearch}
+                    onChange={(e) => setLlmSearch(e.target.value)}
+                    placeholder="Buscar deepseek, gemini, llama..."
+                    className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] py-1 pr-2 pl-7 text-[11px] text-[var(--ink)]"
+                  />
+                </div>
+                <select
+                  value={llmModel}
+                  onChange={(e) => setLlmModel(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                >
+                  {!filteredLlmModels.some((m) => m.id === llmModel) && (
+                    <option value={llmModel}>{llmModel}</option>
+                  )}
+                  {filteredLlmModels.slice(0, 120).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {formatLlmOption(m)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {selectedProvider && provider !== 'openrouter' && (
           <p className="rounded-xl bg-[var(--bg)] px-3 py-2 text-[11px] text-[var(--muted)]">
             {selectedProvider.note}{' '}
             {selectedProvider.needs_key && '(Configure sua chave em Admin → Sistema & IA.)'}
           </p>
         )}
 
-        <label className="block space-y-1">
-          <span className="text-xs font-semibold uppercase text-[var(--muted)]">
-            Prompt personalizado (deixe em branco para gerar automático sem texto)
-          </span>
+        <input
+          type="text"
+          value={customStyle}
+          onChange={(e) => setCustomStyle(e.target.value)}
+          placeholder="Instrução visual livre opcional (ex.: pintura a óleo quente, anime clean, fotografia dramática...)"
+          className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-xs text-[var(--ink)]"
+        />
+
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+              Prompt da Capa (editável)
+            </span>
+            {hasOrKey && (
+              <div className="flex items-center gap-3">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--muted)]">
+                  <input
+                    type="checkbox"
+                    checked={useLlmPrompt}
+                    onChange={(e) => setUseLlmPrompt(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                  Auto-criar prompt via LLM
+                </label>
+                <button
+                  type="button"
+                  disabled={drafting || busy}
+                  onClick={() => void draftPrompt()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                >
+                  {drafting ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                  {drafting ? 'Lendo transcrições...' : 'Gerar Prompt com IA'}
+                </button>
+              </div>
+            )}
+          </div>
+          {summary && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-[var(--ink)]">
+              <strong className="text-emerald-500">Resumo do conteúdo:</strong> {summary}
+              {sourcesNote && <span className="mt-0.5 block text-[10px] text-[var(--muted)]">{sourcesNote}</span>}
+            </div>
+          )}
           <textarea
-            rows={3}
+            rows={4}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            placeholder="Opcional: descreva a cena em inglês para melhores resultados..."
+            placeholder="Clique em 'Gerar Prompt com IA' para analisar as transcrições do curso, ou escreva livremente sua ideia..."
             className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3 text-xs text-[var(--ink)]"
           />
-        </label>
+        </div>
 
         {previewUrl && (
           <div className="flex justify-center rounded-2xl border border-[var(--line)] bg-black/50 p-4">
@@ -189,12 +460,12 @@ export function CoverGeneratorModal({
         <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || drafting}
             onClick={() => void generatePreview()}
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-4 py-2 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
           >
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Wand2 className="h-4 w-4" />}
-            {busy ? 'Gerando...' : previewUrl ? 'Gerar outra variação' : 'Gerar Prévia'}
+            {busy ? 'Gerando imagem...' : previewUrl ? 'Gerar outra variação' : 'Gerar Prévia'}
           </button>
           {previewUrl && (
             <button
@@ -232,15 +503,45 @@ export function BatchCoverModal({
   const { notify } = useAuth();
   const [providers, setProviders] = useState<ImageProviderInfo[]>([]);
   const [styles, setStyles] = useState<ImageStylePreset[]>([]);
-  const [provider, setProvider] = useState('pollinations');
-  const [styleId, setStyleId] = useState('saas_dark');
+  const [provider, setProvider] = useState('openrouter');
+  const [imageModel, setImageModel] = useState('google/gemini-2.5-flash-image');
+  const [llmModel, setLlmModel] = useState('deepseek/deepseek-chat');
+  const [useLlmPrompt, setUseLlmPrompt] = useState(true);
+  const [hasOrKey, setHasOrKey] = useState(false);
+  const [styleId, setStyleId] = useState('auto');
   const [customStyle, setCustomStyle] = useState('');
   const [onlyMissing, setOnlyMissing] = useState(true);
   const [includeModules, setIncludeModules] = useState(true);
   const [plan, setPlan] = useState<CoverPlanItem[]>([]);
-  const [results, setResults] = useState<Record<string, { status: string; url?: string; error?: string }>>({});
+  const [results, setResults] = useState<
+    Record<string, { status: string; url?: string; error?: string; summary?: string }>
+  >({});
   const [running, setRunning] = useState(false);
   const stopRef = useRef(false);
+
+  // OpenRouter live catalog
+  const [orImageModels, setOrImageModels] = useState<OpenRouterImageModel[]>([]);
+  const [orLlmModels, setOrLlmModels] = useState<OpenRouterLlmModel[]>([]);
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+  const [imgSearch, setImgSearch] = useState('');
+  const [llmSearch, setLlmSearch] = useState('');
+  const [onlyFreeLlm, setOnlyFreeLlm] = useState(false);
+
+  const loadCatalog = useCallback(async (refresh = false) => {
+    setLoadingCatalog(true);
+    try {
+      const res = await apiFetch<{
+        image_models?: OpenRouterImageModel[];
+        llm_models?: OpenRouterLlmModel[];
+      }>(`/api/admin/covers/openrouter/models?kind=all${refresh ? '&refresh=1' : ''}`);
+      if (res.image_models) setOrImageModels(res.image_models);
+      if (res.llm_models) setOrLlmModels(res.llm_models);
+    } catch {
+      // Optional
+    } finally {
+      setLoadingCatalog(false);
+    }
+  }, []);
 
   const loadPlan = async () => {
     const res = await apiFetch<{ items: CoverPlanItem[] }>(
@@ -260,14 +561,38 @@ export function BatchCoverModal({
       setProviders(res.image_providers);
       setStyles(res.image_styles);
       setProvider(res.image_settings.image_provider);
-      setStyleId(res.image_settings.image_style);
+      setImageModel(res.image_settings.image_model);
+      setStyleId(res.image_settings.image_style || 'auto');
+      setLlmModel(res.image_settings.image_llm_model || 'deepseek/deepseek-chat');
+      setHasOrKey(Boolean(res.image_settings.openrouter_api_key_set));
+      setUseLlmPrompt(res.image_settings.image_use_llm_prompt !== false);
+      if (res.image_settings.image_provider === 'openrouter' || res.image_settings.openrouter_api_key_set) {
+        void loadCatalog(false);
+      }
     });
-  }, [open]);
+  }, [open, loadCatalog]);
 
   useEffect(() => {
     if (!open || !targetId) return;
     void loadPlan();
   }, [open, scope, targetId, onlyMissing, includeModules]);
+
+  const filteredImgModels = useMemo(() => {
+    const q = imgSearch.trim().toLowerCase();
+    if (!q) return orImageModels;
+    return orImageModels.filter(
+      (m) => m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q),
+    );
+  }, [orImageModels, imgSearch]);
+
+  const filteredLlmModels = useMemo(() => {
+    const q = llmSearch.trim().toLowerCase();
+    return orLlmModels.filter((m) => {
+      if (onlyFreeLlm && !m.is_free) return false;
+      if (!q) return true;
+      return m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
+    });
+  }, [orLlmModels, llmSearch, onlyFreeLlm]);
 
   if (!open) return null;
 
@@ -284,21 +609,27 @@ export function BatchCoverModal({
       const k = keyOf(item);
       setResults((prev) => ({ ...prev, [k]: { status: 'gerando' } }));
       try {
-        const res = await apiFetch<{ cover_url: string }>('/api/admin/covers/generate-target', {
-          method: 'POST',
-          body: JSON.stringify({
-            kind: item.kind,
-            target_id: item.target_id,
-            field: item.field,
-            provider,
-            style_id: styleId,
-            custom_style: customStyle.trim(),
-          }),
-        });
+        const res = await apiFetch<{ cover_url: string; summary?: string }>(
+          '/api/admin/covers/generate-target',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              kind: item.kind,
+              target_id: item.target_id,
+              field: item.field,
+              provider,
+              model: provider === 'openrouter' ? imageModel : undefined,
+              style_id: styleId,
+              custom_style: customStyle.trim(),
+              llm_model: llmModel,
+              use_llm_prompt: useLlmPrompt && hasOrKey,
+            }),
+          },
+        );
         okCount++;
         setResults((prev) => ({
           ...prev,
-          [k]: { status: 'ok', url: `${res.cover_url}?t=${Date.now()}` },
+          [k]: { status: 'ok', url: `${res.cover_url}?t=${Date.now()}`, summary: res.summary },
         }));
       } catch (err) {
         setResults((prev) => ({
@@ -322,16 +653,16 @@ export function BatchCoverModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] shadow-2xl"
+        className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--surface)] shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-[var(--line)] px-6 py-4">
           <div>
             <h3 className="flex items-center gap-2 text-lg font-bold text-[var(--ink)]">
               <Layers className="h-5 w-5 text-[var(--accent)]" />
-              Gerar Capas em Cadeia com IA
+              Gerar Capas em Massa com IA
             </h3>
             <p className="text-xs text-[var(--muted)]">
-              Escopo: <strong>{targetTitle}</strong> • Mantém a identidade visual unificada em toda a hierarquia.
+              Escopo: <strong>{targetTitle}</strong> • Cada curso ganha resumo + prompt próprios a partir das suas aulas/transcrições.
             </p>
           </div>
           {!running && (
@@ -348,11 +679,17 @@ export function BatchCoverModal({
         <div className="flex-1 space-y-4 overflow-y-auto p-6">
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="block space-y-1">
-              <span className="text-xs font-semibold uppercase text-[var(--muted)]">Provedor / API</span>
+              <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+                Provedor de Imagem
+              </span>
               <select
                 disabled={running}
                 value={provider}
-                onChange={(e) => setProvider(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setProvider(next);
+                  if (next === 'openrouter' && orImageModels.length === 0) void loadCatalog(false);
+                }}
                 className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-xs font-medium text-[var(--ink)]"
               >
                 {providers.map((p) => (
@@ -364,7 +701,9 @@ export function BatchCoverModal({
             </label>
 
             <label className="block space-y-1">
-              <span className="text-xs font-semibold uppercase text-[var(--muted)]">DNA Visual da Cadeia</span>
+              <span className="text-xs font-semibold uppercase text-[var(--muted)]">
+                Direção Criativa (Opcional)
+              </span>
               <select
                 disabled={running}
                 value={styleId}
@@ -380,16 +719,118 @@ export function BatchCoverModal({
             </label>
           </div>
 
+          {provider === 'openrouter' && (
+            <div className="space-y-3 rounded-xl border border-[var(--accent)]/30 bg-[var(--bg)]/60 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[var(--ink)]">
+                  Catálogo OpenRouter ({orImageModels.length} imagem • {orLlmModels.length} LLM)
+                </span>
+                <button
+                  type="button"
+                  disabled={loadingCatalog || running}
+                  onClick={() => void loadCatalog(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingCatalog ? 'animate-spin' : ''}`} />
+                  {loadingCatalog ? 'Atualizando...' : 'Atualizar catálogo'}
+                </button>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                    Modelo de Imagem
+                  </span>
+                  <input
+                    type="search"
+                    disabled={running}
+                    value={imgSearch}
+                    onChange={(e) => setImgSearch(e.target.value)}
+                    placeholder="Buscar flux, banana, seedream..."
+                    className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[11px] text-[var(--ink)]"
+                  />
+                  <select
+                    disabled={running}
+                    value={imageModel}
+                    onChange={(e) => setImageModel(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                  >
+                    {!filteredImgModels.some((m) => m.id === imageModel) && (
+                      <option value={imageModel}>{imageModel}</option>
+                    )}
+                    {filteredImgModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase text-[var(--muted)]">
+                      LLM p/ Resumo &amp; Prompt
+                    </span>
+                    <label className="inline-flex cursor-pointer items-center gap-1 text-[10px] text-[var(--muted)]">
+                      <input
+                        type="checkbox"
+                        disabled={running}
+                        checked={onlyFreeLlm}
+                        onChange={(e) => setOnlyFreeLlm(e.target.checked)}
+                        className="h-3 w-3 accent-[var(--accent)]"
+                      />
+                      Só grátis
+                    </label>
+                  </div>
+                  <input
+                    type="search"
+                    disabled={running}
+                    value={llmSearch}
+                    onChange={(e) => setLlmSearch(e.target.value)}
+                    placeholder="Buscar deepseek, gemini, llama..."
+                    className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1 text-[11px] text-[var(--ink)]"
+                  />
+                  <select
+                    disabled={running}
+                    value={llmModel}
+                    onChange={(e) => setLlmModel(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                  >
+                    {!filteredLlmModels.some((m) => m.id === llmModel) && (
+                      <option value={llmModel}>{llmModel}</option>
+                    )}
+                    {filteredLlmModels.slice(0, 120).map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {formatLlmOption(m)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
+
           <input
             type="text"
             disabled={running}
             value={customStyle}
             onChange={(e) => setCustomStyle(e.target.value)}
-            placeholder="Estilo personalizado opcional para toda a cadeia (em inglês melhora consistência)..."
+            placeholder="Instrução visual livre opcional (ex.: deixar cada curso com seu próprio estilo temático)..."
             className="w-full rounded-xl border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2 text-xs text-[var(--ink)]"
           />
 
           <div className="flex flex-wrap gap-4 text-xs text-[var(--ink)]">
+            {hasOrKey && (
+              <label className="flex items-center gap-2 font-semibold text-[var(--accent)]">
+                <input
+                  type="checkbox"
+                  disabled={running}
+                  checked={useLlmPrompt}
+                  onChange={(e) => setUseLlmPrompt(e.target.checked)}
+                  className="h-4 w-4 accent-[var(--accent)]"
+                />
+                Criar prompt por curso via LLM (lendo transcrições)
+              </label>
+            )}
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"
@@ -421,7 +862,7 @@ export function BatchCoverModal({
                 Todos os itens deste escopo já possuem capa! Desmarque &ldquo;Somente itens sem capa&rdquo; para regerar.
               </p>
             ) : (
-              <div className="max-h-60 divide-y divide-[var(--line)] overflow-y-auto">
+              <div className="max-h-64 divide-y divide-[var(--line)] overflow-y-auto">
                 {plan.map((item) => {
                   const st = results[keyOf(item)];
                   return (
@@ -434,16 +875,21 @@ export function BatchCoverModal({
                           <img
                             src={st.url}
                             alt={item.label}
-                            className="h-8 w-12 shrink-0 rounded object-cover"
+                            className="h-9 w-14 shrink-0 rounded object-cover"
                           />
                         )}
                         <div className="min-w-0">
                           <span className="block truncate font-semibold text-[var(--ink)]">
                             {item.label}
                           </span>
-                          <span className="text-[10px] text-[var(--muted)]">
+                          <span className="block text-[10px] text-[var(--muted)]">
                             {item.orientation === 'portrait' ? '607×1080 (Vertical)' : '1080×607 (Horizontal)'}
                           </span>
+                          {st?.summary && (
+                            <span className="mt-0.5 block line-clamp-2 text-[10px] text-emerald-500">
+                              {st.summary}
+                            </span>
+                          )}
                         </div>
                       </div>
                       <span
@@ -462,7 +908,9 @@ export function BatchCoverModal({
                           : st?.status === 'erro'
                             ? st.error || 'Erro'
                             : st?.status === 'gerando'
-                              ? 'Gerando...'
+                              ? useLlmPrompt && hasOrKey
+                                ? 'Resumindo e gerando...'
+                                : 'Gerando...'
                               : 'Na fila'}
                       </span>
                     </div>

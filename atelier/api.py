@@ -26,9 +26,14 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from app_state import DATA, MEDIA, PORT, ROOT, db, get
 from catalog import append_group, named_group
 from cover_generator import (
+    OPENROUTER_DEFAULT_LLM_MODEL,
     PROVIDERS as IMAGE_PROVIDERS,
     STYLE_PRESETS as IMAGE_STYLE_PRESETS,
     build_cover_prompt,
+    collect_target_context,
+    draft_cover_prompt_with_llm,
+    fetch_openrouter_key_info,
+    fetch_openrouter_models,
     generate_cover_bytes,
     save_generated_cover_webp,
 )
@@ -874,14 +879,19 @@ def _get_image_settings(include_secret=False):
         r["key"]: r["value"]
         for r in db().execute("SELECT key, value FROM platform_settings").fetchall()
     }
-    provider = rows.get("image_provider", "pollinations")
+    provider = rows.get("image_provider", "openrouter" if (rows.get("openrouter_api_key") or os.environ.get("OPENROUTER_API_KEY")) else "pollinations")
     if provider not in IMAGE_PROVIDERS:
         provider = "pollinations"
-    style = rows.get("image_style", "saas_dark")
+    style = rows.get("image_style", "auto")
     if style not in IMAGE_STYLE_PRESETS:
-        style = "saas_dark"
+        style = "auto"
     raw_key = rows.get("image_api_key") or os.environ.get("ATELIER_IMAGE_API_KEY", "")
+    raw_or_key = rows.get("openrouter_api_key") or os.environ.get("OPENROUTER_API_KEY", "")
+    if not raw_or_key and provider == "openrouter":
+        raw_or_key = raw_key
     hint = f"•••{raw_key[-4:]}" if len(raw_key) >= 4 else ("Configurada" if raw_key else "")
+    or_hint = f"•••{raw_or_key[-4:]}" if len(raw_or_key) >= 4 else ("Configurada" if raw_or_key else "")
+    use_llm_raw = rows.get("image_use_llm_prompt", "1")
     payload = {
         "image_provider": provider,
         "image_model": rows.get("image_model") or IMAGE_PROVIDERS[provider]["default_model"],
@@ -889,10 +899,23 @@ def _get_image_settings(include_secret=False):
         "image_style": style,
         "image_api_key_set": bool(raw_key),
         "image_api_key_hint": hint,
+        "openrouter_api_key_set": bool(raw_or_key),
+        "openrouter_api_key_hint": or_hint,
+        "image_llm_model": rows.get("image_llm_model") or OPENROUTER_DEFAULT_LLM_MODEL,
+        "image_use_llm_prompt": str(use_llm_raw).lower() not in {"0", "false", "off"},
     }
     if include_secret:
         payload["image_api_key"] = raw_key
+        payload["openrouter_api_key"] = raw_or_key
     return payload
+
+
+def _resolve_provider_key(saved: dict, provider: str, explicit_key: str = "") -> str:
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
+    if provider == "openrouter":
+        return saved.get("openrouter_api_key") or (saved.get("image_api_key") if saved.get("image_provider") == "openrouter" else "")
+    return saved.get("image_api_key", "") if provider == saved.get("image_provider") else ""
 
 
 def _set_setting(connection, key, value):
@@ -955,10 +978,22 @@ def api_admin_settings():
                 st = _field(data, "image_style")
                 if st in IMAGE_STYLE_PRESETS:
                     _set_setting(connection, "image_style", st)
+            if "image_llm_model" in data:
+                _set_setting(connection, "image_llm_model", _field(data, "image_llm_model")[:160])
+            if "image_use_llm_prompt" in data:
+                val = "1" if str(data.get("image_use_llm_prompt")).lower() in {"1", "true", "on"} else "0"
+                _set_setting(connection, "image_use_llm_prompt", val)
+            if data.get("clear_openrouter_api_key"):
+                connection.execute("DELETE FROM platform_settings WHERE key='openrouter_api_key'")
+            elif _field(data, "openrouter_api_key"):
+                _set_setting(connection, "openrouter_api_key", _field(data, "openrouter_api_key"))
             if data.get("clear_image_api_key"):
                 connection.execute("DELETE FROM platform_settings WHERE key='image_api_key'")
             elif _field(data, "image_api_key"):
-                _set_setting(connection, "image_api_key", _field(data, "image_api_key"))
+                val_key = _field(data, "image_api_key")
+                _set_setting(connection, "image_api_key", val_key)
+                if _field(data, "image_provider") == "openrouter" or val_key.startswith("sk-or-"):
+                    _set_setting(connection, "openrouter_api_key", val_key)
     return jsonify(
         ok=True,
         preferences=_get_platform_preferences(),
@@ -968,6 +1003,70 @@ def api_admin_settings():
     )
 
 
+@api_bp.get("/admin/covers/openrouter/models")
+@api_root_only
+def api_openrouter_models():
+    kind = (request.args.get("kind") or "all").strip().lower()
+    if kind not in {"all", "image", "llm"}:
+        kind = "all"
+    refresh = request.args.get("refresh") == "1"
+    saved = _get_image_settings(include_secret=True)
+    try:
+        catalog = fetch_openrouter_models(kind=kind, refresh=refresh, api_key=saved.get("openrouter_api_key", ""))
+        return jsonify(ok=True, **catalog)
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+
+
+@api_bp.get("/admin/covers/openrouter/key-info")
+@api_root_only
+def api_openrouter_key_info():
+    saved = _get_image_settings(include_secret=True)
+    explicit_key = (request.args.get("api_key") or "").strip()
+    api_key = _resolve_provider_key(saved, "openrouter", explicit_key)
+    try:
+        info = fetch_openrouter_key_info(api_key)
+        return jsonify(**info)
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+
+
+@api_bp.post("/admin/covers/draft-prompt")
+@api_root_only
+def api_draft_cover_prompt():
+    data = _payload()
+    kind = _field(data, "kind", "course")
+    target_id = _int_or_none(data.get("target_id"))
+    title = _field(data, "title") or "Curso Ateliê"
+    description = _field(data, "description")
+    orientation = "portrait" if _field(data, "orientation") == "portrait" else "landscape"
+    saved = _get_image_settings(include_secret=True)
+    style_id = _field(data, "style_id") or saved["image_style"]
+    custom_style = _field(data, "custom_style")
+    llm_model = _field(data, "llm_model") or saved["image_llm_model"]
+    api_key = _resolve_provider_key(saved, "openrouter", _field(data, "openrouter_api_key") or _field(data, "api_key"))
+
+    ctx = None
+    if target_id and kind in {"formation", "trail", "course", "module"}:
+        ctx = collect_target_context(db(), kind, target_id)
+
+    try:
+        result = draft_cover_prompt_with_llm(
+            api_key=api_key,
+            llm_model=llm_model,
+            title=title,
+            description=description,
+            kind=kind,
+            orientation=orientation,
+            style_id=style_id,
+            custom_style=custom_style,
+            context=ctx,
+        )
+        return jsonify(**result)
+    except ValueError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+
+
 @api_bp.post("/admin/covers/preview")
 @api_root_only
 def api_preview_generated_cover():
@@ -975,16 +1074,42 @@ def api_preview_generated_cover():
     title = _field(data, "title") or "Curso Ateliê"
     description = _field(data, "description")
     kind = _field(data, "kind", "course")
+    target_id = _int_or_none(data.get("target_id"))
     orientation = "portrait" if _field(data, "orientation") == "portrait" else "landscape"
     saved = _get_image_settings(include_secret=True)
     provider = _field(data, "provider") or saved["image_provider"]
     style_id = _field(data, "style_id") or saved["image_style"]
     custom_style = _field(data, "custom_style")
-    prompt = _field(data, "prompt") or build_cover_prompt(title, description, kind, style_id, custom_style)
-    api_key = _field(data, "api_key") or (saved["image_api_key"] if provider == saved["image_provider"] else "")
+    llm_model = _field(data, "llm_model") or saved["image_llm_model"]
+    use_llm_prompt = bool(data.get("use_llm_prompt", False))
+    api_key = _resolve_provider_key(saved, provider, _field(data, "api_key"))
+    or_key = _resolve_provider_key(saved, "openrouter", _field(data, "openrouter_api_key") or (_field(data, "api_key") if provider == "openrouter" else ""))
     model = _field(data, "model") or (saved["image_model"] if provider == saved["image_provider"] else IMAGE_PROVIDERS.get(provider, {}).get("default_model", ""))
     base_url = _field(data, "base_url") or (saved["image_base_url"] if provider == saved["image_provider"] else IMAGE_PROVIDERS.get(provider, {}).get("default_base_url", ""))
+
+    prompt = _field(data, "prompt")
+    summary = ""
+    sources_used = None
     try:
+        if not prompt and use_llm_prompt and or_key:
+            ctx = collect_target_context(db(), kind, target_id) if (target_id and kind in {"formation", "trail", "course", "module"}) else None
+            draft = draft_cover_prompt_with_llm(
+                api_key=or_key,
+                llm_model=llm_model,
+                title=title,
+                description=description,
+                kind=kind,
+                orientation=orientation,
+                style_id=style_id,
+                custom_style=custom_style,
+                context=ctx,
+            )
+            prompt = draft["prompt"]
+            summary = draft["summary"]
+            sources_used = draft["sources_used"]
+        if not prompt:
+            prompt = build_cover_prompt(title, description, kind, style_id, custom_style)
+
         raw_bytes = generate_cover_bytes(
             provider=provider,
             prompt=prompt,
@@ -996,7 +1121,14 @@ def api_preview_generated_cover():
             base_url=base_url,
         )
         encoded = base64.b64encode(raw_bytes).decode("ascii")
-        return jsonify(ok=True, prompt=prompt, data_url=f"data:image/webp;base64,{encoded}" if provider == "local_pillow" else f"data:image/png;base64,{encoded}")
+        mime = "image/webp" if provider == "local_pillow" else ("image/jpeg" if raw_bytes[:2] == b"\xff\xd8" else "image/png")
+        return jsonify(
+            ok=True,
+            prompt=prompt,
+            summary=summary,
+            sources_used=sources_used,
+            data_url=f"data:{mime};base64,{encoded}",
+        )
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
 
@@ -1010,6 +1142,8 @@ def api_generate_target_cover():
     field = _field(data, "field", "cover")
     if not target_id:
         return jsonify(error="Informe o destino da capa."), 400
+    summary = ""
+    sources_used = None
     try:
         table, row, column, orientation, cover_url = _resolve_cover_target(kind, target_id, field)
         preview_data_url = _field(data, "preview_data_url")
@@ -1021,14 +1155,17 @@ def api_generate_target_cover():
             provider = _field(data, "provider") or saved["image_provider"]
             style_id = _field(data, "style_id") or saved["image_style"]
             custom_style = _field(data, "custom_style")
+            llm_model = _field(data, "llm_model") or saved["image_llm_model"]
+            use_llm_prompt = bool(
+                data.get("use_llm_prompt")
+                if "use_llm_prompt" in data
+                else (saved["image_use_llm_prompt"] and bool(saved.get("openrouter_api_key")))
+            )
             title = row["title"]
             description = row["description"] if "description" in row.keys() else ""
-            used_prompt = _field(data, "prompt") or build_cover_prompt(
-                title, description, kind, style_id, custom_style
-            )
-            api_key = _field(data, "api_key") or (
-                saved["image_api_key"] if provider == saved["image_provider"] else ""
-            )
+            used_prompt = _field(data, "prompt")
+            api_key = _resolve_provider_key(saved, provider, _field(data, "api_key"))
+            or_key = _resolve_provider_key(saved, "openrouter", _field(data, "openrouter_api_key") or (_field(data, "api_key") if provider == "openrouter" else ""))
             model = _field(data, "model") or (
                 saved["image_model"]
                 if provider == saved["image_provider"]
@@ -1039,6 +1176,24 @@ def api_generate_target_cover():
                 if provider == saved["image_provider"]
                 else IMAGE_PROVIDERS.get(provider, {}).get("default_base_url", "")
             )
+            if not used_prompt and use_llm_prompt and or_key:
+                ctx = collect_target_context(db(), kind, target_id)
+                draft = draft_cover_prompt_with_llm(
+                    api_key=or_key,
+                    llm_model=llm_model,
+                    title=title,
+                    description=description,
+                    kind=kind,
+                    orientation=orientation,
+                    style_id=style_id,
+                    custom_style=custom_style,
+                    context=ctx,
+                )
+                used_prompt = draft["prompt"]
+                summary = draft["summary"]
+                sources_used = draft["sources_used"]
+            if not used_prompt:
+                used_prompt = build_cover_prompt(title, description, kind, style_id, custom_style)
             raw_bytes = generate_cover_bytes(
                 provider=provider,
                 prompt=used_prompt,
@@ -1054,7 +1209,7 @@ def api_generate_target_cover():
         with db() as connection:
             connection.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (saved_path, target_id))
             cleanup_orphaned_media(connection, [old_path])
-        return jsonify(ok=True, cover_url=cover_url, prompt=used_prompt)
+        return jsonify(ok=True, cover_url=cover_url, prompt=used_prompt, summary=summary, sources_used=sources_used)
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
 
