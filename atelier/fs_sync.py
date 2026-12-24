@@ -1216,6 +1216,19 @@ def _consolidate_platform_ebooks_and_write_acervo_manifest(
         "acervo_root": str(acervo_root),
         "categorias": cats,
         "recursos_globais": resources_out,
+        "preferencias": {
+            r["key"]: r["value"]
+            for r in connection.execute(
+                """SELECT key, value FROM platform_settings
+                   WHERE key IN (
+                       'transcript_copy_format', 'auto_captions', 'show_student_transcript',
+                       'image_provider', 'image_model', 'image_style',
+                       'image_llm_model', 'image_use_llm_prompt',
+                       'autosubs_model', 'autosubs_lang', 'autosubs_gpu_mode', 'autosubs_engine',
+                       'subtitle_translate_provider', 'openai_model', 'deepseek_model'
+                   )"""
+            ).fetchall()
+        },
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     target = acervo_root / "_acervo_meta.json"
@@ -1897,6 +1910,37 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
                 links_raw = []
         except ValueError:
             links_raw = []
+        try:
+            hidden_raw = json.loads(
+                (l["hidden_subtitles_json"] if "hidden_subtitles_json" in l.keys() else "[]") or "[]"
+            )
+            hidden_list = [str(x).strip() for x in hidden_raw if str(x).strip()] if isinstance(hidden_raw, list) else []
+        except ValueError:
+            hidden_list = []
+        shadow_subs_rels: list[str] = []
+        if manifest_dir != course_dir and vpath:
+            vp_stem_cf = Path(strip_win_long_prefix(vpath)).stem.casefold()
+            try:
+                for dp, _dn, fns in os.walk(win_long_path(manifest_dir)):
+                    c_dp = Path(strip_win_long_prefix(dp))
+                    if c_dp.name.casefold() == ASSETS_DIR_NAME:
+                        continue
+                    for fn in fns:
+                        fp = c_dp / fn
+                        if fp.suffix.lower() not in {".srt", ".vtt", ".txt", ".idx"}:
+                            continue
+                        if fn.lower().endswith(".idx.srt"):
+                            continue
+                        fs_cf = fp.stem.casefold()
+                        if fs_cf == vp_stem_cf or any(
+                            fs_cf.startswith(f"{vp_stem_cf}{sep}") and " " not in fs_cf[len(vp_stem_cf) + 1 :]
+                            for sep in (".", "_", "-")
+                        ):
+                            rel_s = _safe_rel_path(fp, manifest_dir)
+                            if rel_s and rel_s not in shadow_subs_rels:
+                                shadow_subs_rels.append(rel_s)
+            except OSError:
+                pass
         links_clean = [
             {
                 "title": str(lk.get("title") or ""),
@@ -1921,6 +1965,8 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
                 "descricao_inferior": (l["footer_description"] if "footer_description" in l.keys() else "") or "",
                 "legenda_rel_path": legenda_rel,
                 "legendas_rel_paths": legendas_rels,
+                "legendas_shadow_rel_paths": shadow_subs_rels,
+                "hidden_subtitles": hidden_list,
                 "transcricao": l["transcript"] or "",
                 "visual_text": l["visual_text"] or "",
                 "prompts": parse_prompts(l),
@@ -2013,6 +2059,8 @@ def write_course_manifest(connection, course_id: int, media_dir: Path | None = N
         "uid": course_row["uid"] or uuid4().hex,
         "titulo_original": course_row["title"],
         "pasta_fisica": course_dir.name,
+        "is_external": manifest_dir != course_dir,
+        "external_source_folder": str(course_dir) if manifest_dir != course_dir else "",
         "ordem": course_row["position"],
         "grupo_titulo": trail_row["title"] if trail_row else "",
         "grupo_uid": trail_row["uid"] if trail_row else "",
@@ -3178,9 +3226,13 @@ def _discover_formation_courses(formation_dir: Path) -> tuple[dict | None, list[
 
 
 def _parse_course_preview(
-    course_dir: Path, nested_mode: str = "split", session_title: str = "Aulas"
+    course_dir: Path,
+    nested_mode: str = "split",
+    session_title: str = "Aulas",
+    manifest_dir: Path | None = None,
 ) -> dict:
-    c_meta = _read_json_file(course_dir / "_curso_meta.json")
+    meta_root = manifest_dir or course_dir
+    c_meta = _read_json_file(meta_root / "_curso_meta.json")
     videos = _collect_course_videos_ordered(course_dir)
     meta_aulas_by_rel: dict[str, dict] = {}
     if c_meta and isinstance(c_meta.get("aulas"), list):
@@ -3455,11 +3507,18 @@ def _upsert_course_from_disk(
     override_title: str = "",
     override_description: str = "",
     position: int | None = None,
+    manifest_dir: Path | None = None,
 ) -> tuple[int, int, int]:
     """Idempotently create or update a course and all its modules, lessons, attachments, links, and progress."""
     from services import serialize_prompts, serialize_tasks
 
-    preview = _parse_course_preview(course_dir, nested_mode=nested_mode, session_title=session_title)
+    meta_root = manifest_dir or course_dir
+    preview = _parse_course_preview(
+        course_dir,
+        nested_mode=nested_mode,
+        session_title=session_title,
+        manifest_dir=manifest_dir,
+    )
     c_meta = preview["meta"]
     course_dir_abs = str(Path(os.path.abspath(strip_win_long_prefix(str(course_dir)))))
     course_uid = str((c_meta.get("uid") if c_meta else "") or "").strip() or uuid4().hex
@@ -3485,8 +3544,8 @@ def _upsert_course_from_disk(
     copilot_prompt = str(cop_meta.get("prompt") or "")
     copilot_sub = str(cop_meta.get("subtitulo") or "")
     copilot_video = _import_cover_if_exists(course_dir, str(cop_meta.get("video_rel_path") or ""))
-    cover = _import_cover_if_exists(course_dir, str((c_meta.get("capa") if c_meta else "") or ""))
-    hcover = _import_cover_if_exists(course_dir, str((c_meta.get("capa_horizontal") if c_meta else "") or ""))
+    cover = _import_cover_if_exists(meta_root, str((c_meta.get("capa") if c_meta else "") or ""))
+    hcover = _import_cover_if_exists(meta_root, str((c_meta.get("capa_horizontal") if c_meta else "") or ""))
     level = str((c_meta.get("level") if c_meta else "") or "")
     badge = str((c_meta.get("badge") if c_meta else "") or "")
     display_mode = str((c_meta.get("display_mode") if c_meta else "") or "auto")
@@ -3707,6 +3766,12 @@ def _upsert_course_from_disk(
         footer_desc_str = str((a_meta.get("descricao_inferior") if a_meta else "") or "")
         vis_text = str((a_meta.get("visual_text") if a_meta else "") or "")
         pos_val = int((a_meta.get("ordem") if a_meta else 0) or item_idx)
+        raw_hidden = a_meta.get("hidden_subtitles") if (a_meta and isinstance(a_meta.get("hidden_subtitles"), list)) else None
+        hidden_json_val = (
+            json.dumps(sorted({str(x).strip().lower() for x in raw_hidden if str(x).strip()}), ensure_ascii=False)
+            if raw_hidden is not None
+            else None
+        )
 
         # Idempotent match by aula_uid -> normalized video path -> (module_id, title)
         l_existing = connection.execute(
@@ -3725,10 +3790,13 @@ def _upsert_course_from_disk(
 
         if l_existing:
             lesson_id = l_existing["id"]
+            existing_hidden = (
+                l_existing["hidden_subtitles_json"] if "hidden_subtitles_json" in l_existing.keys() else "[]"
+            )
             connection.execute(
                 """UPDATE lessons SET section=?, topic=?, title=?, video=?, transcript=?, prompt=?, prompts_json=?,
                    tasks=?, tasks_json=?, module_id=?, duration=?, subtitle=?, description=?, footer_description=?, resource_links=?, visual_text=?,
-                   position=?, aula_uid=? WHERE id=?""",
+                   position=?, aula_uid=?, hidden_subtitles_json=? WHERE id=?""",
                 (
                     mod_name,
                     topic_name,
@@ -3748,6 +3816,7 @@ def _upsert_course_from_disk(
                     vis_text or l_existing["visual_text"],
                     pos_val,
                     auid,
+                    hidden_json_val if hidden_json_val is not None else existing_hidden,
                     lesson_id,
                 ),
             )
@@ -3755,8 +3824,8 @@ def _upsert_course_from_disk(
             lesson_id = connection.execute(
                 """INSERT INTO lessons(course, section, topic, title, video, transcript, prompt, prompts_json,
                                        tasks, tasks_json, module_id, duration, subtitle, description, footer_description, resource_links, visual_text,
-                                       position, aula_uid)
-                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                       position, aula_uid, hidden_subtitles_json)
+                   VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     course_id,
                     mod_name,
@@ -3777,6 +3846,7 @@ def _upsert_course_from_disk(
                     vis_text,
                     pos_val,
                     auid,
+                    hidden_json_val if hidden_json_val is not None else "[]",
                 ),
             ).lastrowid
 
@@ -4324,6 +4394,32 @@ def restore_from_folder(
                             int(res.get("position") or 0),
                         ),
                     )
+            allowed_pref_keys = {
+                "transcript_copy_format",
+                "auto_captions",
+                "show_student_transcript",
+                "image_provider",
+                "image_model",
+                "image_style",
+                "image_llm_model",
+                "image_use_llm_prompt",
+                "autosubs_model",
+                "autosubs_lang",
+                "autosubs_gpu_mode",
+                "autosubs_engine",
+                "subtitle_translate_provider",
+                "openai_model",
+                "deepseek_model",
+            }
+            prefs_meta = a_meta.get("preferencias")
+            if isinstance(prefs_meta, dict):
+                for pk, pv in prefs_meta.items():
+                    if pk in allowed_pref_keys and pv is not None and str(pv).strip() != "":
+                        connection.execute(
+                            "INSERT INTO platform_settings(key, value) VALUES(?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (pk, str(pv)),
+                        )
 
         for f_idx, fdir in enumerate(_natural_subdirs(root), 1):
             res = _upsert_formation_from_disk(
@@ -4335,7 +4431,65 @@ def restore_from_folder(
                 courses_restored += res["courses"]
                 lessons_restored += res["lessons"]
                 attachments_restored += res["attachments"]
-        if formations_restored == 0:
+        # Also restore external course shadow manifests from Acervo/_Externos when their source folder exists on disk
+        ext_root = root / EXTERNAL_SHADOW_DIR_NAME
+        if fs_is_dir(ext_root):
+            for sdir in _natural_subdirs(ext_root):
+                if sdir.name.startswith("Formacao - "):
+                    continue
+                s_meta = _read_json_file(sdir / "_curso_meta.json")
+                if not isinstance(s_meta, dict):
+                    continue
+                ext_src_raw = str(s_meta.get("external_source_folder") or "").strip()
+                if not ext_src_raw or not fs_is_dir(ext_src_raw):
+                    continue
+                ext_src = Path(os.path.abspath(strip_win_long_prefix(ext_src_raw)))
+                target_trail_id = None
+                g_uid = str(s_meta.get("grupo_uid") or "").strip()
+                if g_uid:
+                    t_row = connection.execute("SELECT id FROM trails WHERE uid=?", (g_uid,)).fetchone()
+                    if t_row:
+                        target_trail_id = t_row["id"]
+                if not target_trail_id:
+                    if formation_ids:
+                        base_fid = formation_ids[0]
+                    else:
+                        ph = connection.execute(
+                            "SELECT id FROM formations WHERE archived=0 ORDER BY position, id LIMIT 1"
+                        ).fetchone()
+                        if ph:
+                            base_fid = ph["id"]
+                        else:
+                            base_fid = connection.execute(
+                                "INSERT INTO formations(title, description, position) VALUES('Minha biblioteca', '', 1)"
+                            ).lastrowid
+                            formation_ids.append(base_fid)
+                    t_row = connection.execute(
+                        "SELECT id FROM trails WHERE formation=? AND kind='grupo' ORDER BY position, id LIMIT 1",
+                        (base_fid,),
+                    ).fetchone()
+                    if t_row:
+                        target_trail_id = t_row["id"]
+                    else:
+                        target_trail_id = connection.execute(
+                            "INSERT INTO trails(formation, title, kind, position) VALUES(?, 'Cursos externos', 'grupo', 1)",
+                            (base_fid,),
+                        ).lastrowid
+                c_id, l_cnt, a_cnt = _upsert_course_from_disk(
+                    connection,
+                    ext_src,
+                    target_trail_id,
+                    media_dir,
+                    nested_mode=nested_mode,
+                    manifest_dir=sdir,
+                )
+                if c_id:
+                    course_ids.append(c_id)
+                    courses_restored += 1
+                    lessons_restored += l_cnt
+                    attachments_restored += a_cnt
+
+        if formations_restored == 0 and courses_restored == 0:
             raise ValueError("Nenhuma formação ou curso encontrado na pasta de acervo.")
 
         # Clean default empty 'Minha biblioteca' placeholder after restoring Acervo formations

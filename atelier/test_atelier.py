@@ -2145,6 +2145,161 @@ class SubtitleStudioFlow(unittest.TestCase):
             sent_user = seen_payloads[0][1]["messages"][1]["content"]
             self.assertIn("perspectiva de três pontos", sent_user)
 
+    def test_backup_strips_secrets_and_acervo_restore_preserves_state(self):
+        import base64
+        import io
+        import json
+        import sqlite3
+        from contextlib import closing
+        from zipfile import ZipFile
+        from PIL import Image
+        import backup as bk
+        import fs_sync
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            _, client, headers = self._boot_client(data)
+
+            # Seed secrets + non-secret preferences
+            from app import app as _flask_app
+            import app_state as _as
+            secret_keys = {
+                "image_api_key": "sk-img-secret-1111",
+                "openrouter_api_key": "sk-or-secret-2222",
+                "google_translate_api_key": "gt-secret-3333",
+                "openai_api_key": "sk-oai-secret-4444",
+                "deepseek_api_key": "sk-ds-secret-5555",
+            }
+            patch_res = client.patch(
+                "/api/admin/settings",
+                json={
+                    "transcript_copy_format": "srt",
+                    "image_provider": "openrouter",
+                    "image_model": "google/gemini-2.5-flash-image",
+                    "image_style": "auto",
+                    "image_llm_model": "deepseek/deepseek-chat",
+                    "image_use_llm_prompt": True,
+                },
+                headers=headers,
+            )
+            self.assertEqual(patch_res.status_code, 200)
+            with _flask_app.app_context():
+                conn = _as.db()
+                for k, v in secret_keys.items():
+                    conn.execute(
+                        "INSERT OR REPLACE INTO platform_settings (key, value) VALUES (?, ?)",
+                        (k, v),
+                    )
+                conn.commit()
+
+            # Create an internal course and generate a cover via preview_data_url
+            f_res = client.post("/api/admin/formations", json={"title": "Formação Backup"}, headers=headers)
+            fid = f_res.get_json()["id"]
+            t_res = client.post("/api/admin/trails", json={"formation": fid, "title": "Trilha Backup"}, headers=headers)
+            tid = t_res.get_json()["id"]
+            c_res = client.post("/api/admin/courses", json={"trail_id": tid, "title": "Curso Backup"}, headers=headers)
+            cid = c_res.get_json()["id"]
+
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 96), (40, 90, 160)).save(buf, format="PNG")
+            data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            cov_res = client.post(
+                "/api/admin/covers/generate-target",
+                json={"kind": "course", "target_id": cid, "field": "cover", "preview_data_url": data_url},
+                headers=headers,
+            )
+            self.assertEqual(cov_res.status_code, 200)
+
+            # Verify _curso_meta.json and _atelier_assets/ were synced immediately after cover generation
+            with _flask_app.app_context():
+                conn = _as.db()
+                acervo_root = fs_sync.get_acervo_root(conn, _as.DATA, _as.MEDIA)
+                crow = conn.execute("SELECT source_folder, cover FROM courses WHERE id=?", (cid,)).fetchone()
+                self.assertTrue(crow["source_folder"])
+                c_meta_path = Path(crow["source_folder"]) / "_curso_meta.json"
+                self.assertTrue(c_meta_path.is_file())
+                c_meta = json.loads(c_meta_path.read_text(encoding="utf-8"))
+                self.assertTrue(c_meta.get("capa"))
+                self.assertTrue((Path(crow["source_folder"]) / c_meta["capa"]).is_file())
+
+                # Verify _acervo_meta.json contains non-secret prefs and NO secret keys
+                a_meta_path = acervo_root / "_acervo_meta.json"
+                self.assertTrue(a_meta_path.is_file())
+                a_meta = json.loads(a_meta_path.read_text(encoding="utf-8"))
+                self.assertEqual(a_meta["preferencias"].get("transcript_copy_format"), "srt")
+                self.assertEqual(a_meta["preferencias"].get("image_provider"), "openrouter")
+                for sk in secret_keys:
+                    self.assertNotIn(sk, a_meta["preferencias"])
+
+            # Verify backup.backup() strips ALL 5 API keys from archived SQLite
+            zip_out = root / "backup.zip"
+            bk.backup(data, zip_out)
+            with ZipFile(zip_out) as zf:
+                extracted = root / "extracted.sqlite"
+                extracted.write_bytes(zf.read("biblioteca.sqlite"))
+            with closing(sqlite3.connect(extracted)) as zdb:
+                keys_left = {r[0] for r in zdb.execute("SELECT key FROM platform_settings").fetchall()}
+            for sk in secret_keys:
+                self.assertNotIn(sk, keys_left)
+            self.assertIn("image_provider", keys_left)
+            self.assertIn("transcript_copy_format", keys_left)
+
+            # Create an external course with a shadow subtitle and hidden_subtitles_json
+            ext_dir = root / "TorrentCourse"
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            (ext_dir / "01 Intro.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            (ext_dir / "01 Intro.en.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\nBroken EN\n", encoding="utf-8")
+            with _flask_app.app_context():
+                conn = _as.db()
+                ext_cid = conn.execute(
+                    "INSERT INTO courses (title, description, source_folder, position, trail_id, uid) VALUES (?, '', ?, 2, ?, 'extuid01')",
+                    ("TorrentCourse", str(ext_dir), tid),
+                ).lastrowid
+                ext_mid = conn.execute(
+                    "INSERT INTO modules (course, title, position, uid) VALUES (?, 'Aulas', 1, 'extmod01')",
+                    (ext_cid,),
+                ).lastrowid
+                conn.execute(
+                    "INSERT INTO lessons (course, module_id, title, video, position, section, aula_uid, hidden_subtitles_json) VALUES (?, ?, ?, ?, 1, 'Aulas', 'uid-ext-1', ?)",
+                    (ext_cid, ext_mid, "01 Intro", str(ext_dir / "01 Intro.mp4"), json.dumps(["01 Intro.en.srt"])),
+                )
+                shadow_dir = fs_sync.get_external_course_shadow_dir(conn, ext_cid, _as.DATA, _as.MEDIA, create=True)
+                (shadow_dir / "01 Intro.pt.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\nPT Shadow\n", encoding="utf-8")
+                conn.commit()
+                ext_meta_path = fs_sync.write_course_manifest(conn, ext_cid, media_dir=_as.MEDIA)
+                self.assertIsNotNone(ext_meta_path)
+                ext_meta = json.loads(ext_meta_path.read_text(encoding="utf-8"))
+                self.assertTrue(ext_meta.get("is_external"))
+                self.assertEqual(ext_meta.get("external_source_folder"), str(ext_dir))
+                self.assertEqual(ext_meta["aulas"][0]["hidden_subtitles"], ["01 Intro.en.srt"])
+                self.assertIn("01 Intro.pt.srt", ext_meta["aulas"][0]["legendas_shadow_rel_paths"])
+                # External torrent folder must never be touched with _curso_meta.json
+                self.assertFalse((ext_dir / "_curso_meta.json").exists())
+
+            # Restore Acervo into a brand-new empty DB and verify non-secret prefs + hidden_subtitles_json
+            data2 = root / "data2"
+            data2.mkdir(parents=True, exist_ok=True)
+            _, client2, _ = self._boot_client(data2)
+            with _flask_app.app_context():
+                conn2 = _as.db()
+                fs_sync.restore_from_folder(conn2, acervo_root, _as.DATA, _as.MEDIA)
+                restored_settings = {
+                    r["key"]: r["value"]
+                    for r in conn2.execute("SELECT key, value FROM platform_settings").fetchall()
+                }
+                self.assertEqual(restored_settings.get("transcript_copy_format"), "srt")
+                self.assertEqual(restored_settings.get("image_provider"), "openrouter")
+                for sk in secret_keys:
+                    self.assertNotIn(sk, restored_settings)
+                # External course shadow manifest should have been auto-restored with hidden_subtitles_json!
+                hidden_row = conn2.execute(
+                    "SELECT hidden_subtitles_json FROM lessons WHERE aula_uid='uid-ext-1'"
+                ).fetchone()
+                self.assertIsNotNone(hidden_row)
+                self.assertEqual(json.loads(hidden_row["hidden_subtitles_json"]), ["01 intro.en.srt"])
+
     def test_gpu_hardware_selection_and_endpoints(self):
         import gpu_backend as gb
 

@@ -994,6 +994,21 @@ def api_admin_settings():
                 _set_setting(connection, "image_api_key", val_key)
                 if _field(data, "image_provider") == "openrouter" or val_key.startswith("sk-or-"):
                     _set_setting(connection, "openrouter_api_key", val_key)
+            pref_keys = {
+                "transcript_copy_format",
+                "auto_captions",
+                "show_student_transcript",
+                "image_provider",
+                "image_model",
+                "image_style",
+                "image_llm_model",
+                "image_use_llm_prompt",
+            }
+            if any(k in data for k in pref_keys):
+                try:
+                    _consolidate_platform_ebooks_and_write_acervo_manifest(connection, DATA, MEDIA)
+                except OSError:
+                    pass
     return jsonify(
         ok=True,
         preferences=_get_platform_preferences(),
@@ -1209,6 +1224,17 @@ def api_generate_target_cover():
         with db() as connection:
             connection.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (saved_path, target_id))
             cleanup_orphaned_media(connection, [old_path])
+            try:
+                if kind == "course":
+                    write_course_manifest(connection, target_id, media_dir=MEDIA)
+                elif kind == "module":
+                    write_course_manifest(connection, row["course"], media_dir=MEDIA)
+                elif kind == "formation":
+                    write_formation_manifest(connection, target_id, media_dir=MEDIA)
+                elif kind == "trail":
+                    write_formation_manifest(connection, row["formation"], media_dir=MEDIA)
+            except OSError:
+                pass
         return jsonify(ok=True, cover_url=cover_url, prompt=used_prompt, summary=summary, sources_used=sources_used)
     except (OSError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
