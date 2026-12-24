@@ -419,7 +419,7 @@ export function BackupPanel({
               O sistema de arquivos do Windows é a Fonte Única da Verdade (sem duplicar vídeos).
               Cada Formação armazena <code>_formacao_meta.json</code> e cada Curso armazena{' '}
               <code>_curso_meta.json</code> com títulos limpos, ordem exata, anexos (.rar, .zip,
-              .pdf), links externos, Copiloto IA, prompts e progresso do aluno.
+              .pdf), links externos, Copilot AI, prompts e progresso do aluno.
             </p>
           </div>
           <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-300">

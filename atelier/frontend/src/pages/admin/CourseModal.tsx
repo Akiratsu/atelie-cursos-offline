@@ -251,7 +251,7 @@ export function CourseModal({
 
           <div className="space-y-3 rounded-2xl border border-[var(--line)] bg-[var(--bg)] p-4">
             <p className="text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
-              Copiloto IA do Curso (Modal Copiar para a IA)
+              Copilot AI do Curso (Modal Copiar para a IA)
             </p>
             <label className="block space-y-1">
               <span className="text-xs font-semibold text-[var(--muted)]">
@@ -267,7 +267,7 @@ export function CourseModal({
             </label>
             <label className="block space-y-1">
               <span className="text-xs font-semibold text-[var(--muted)]">
-                Prompt completo do Copiloto IA
+                Prompt completo do Copilot AI
               </span>
               <textarea
                 rows={4}

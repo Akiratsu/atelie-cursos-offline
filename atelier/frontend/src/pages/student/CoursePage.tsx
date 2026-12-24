@@ -183,7 +183,7 @@ export function CoursePage() {
               onClick={() => setCopilotOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent-soft)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
             >
-              <Sparkles className="h-3.5 w-3.5" /> Copiloto IA
+              <Sparkles className="h-3.5 w-3.5" /> Copilot AI
             </button>
           )}
           {user?.role === 'root' && (

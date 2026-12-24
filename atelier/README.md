@@ -8,7 +8,7 @@ Plataforma LMS privada e offline para estudar acervos locais com vídeos, legend
 
 1. [Instalação e Execução (Windows)](#1-instalação-e-execução-windows)
 2. [Recursos da Plataforma (Aluno & Admin)](#2-recursos-da-plataforma-aluno--admin)
-3. [Copiloto IA + Servidor MCP Local](#3-copiloto-ia--servidor-mcp-local)
+3. [Copilot AI + Servidor MCP Local](#3-copilot-ai--servidor-mcp-local)
 4. [Legendas (`.srt`/`.vtt`), Transcrição (`TXT`/`SRT`/`VTT`) e IA Offline](#4-legendas-srtvtt-transcrição-txtsrtvtt-e-ia-offline)
 5. [Backup, Restauração e Recuperação de Senha](#5-backup-restauração-e-recuperação-de-senha)
 6. [Guia para Desenvolvedores (DEV)](#6-guia-para-desenvolvedores-dev)
@@ -67,11 +67,11 @@ set "ATELIER_OPEN_BROWSER=0"
 
 ---
 
-## 3. Copiloto IA + Servidor MCP Local
+## 3. Copilot AI + Servidor MCP Local
 
-### Copiloto IA nos Módulos
-* Em **Admin Studio → Curso**, clique em **`+ Copiloto IA`** / **`Copiloto IA`** no cabeçalho de qualquer módulo para cadastrar subtítulo, prompt estruturado em Markdown e vídeo explicativo (com botão **`Pré-visualizar como aluno`**).
-* Quando cadastrado, o card **`COPILOTO IA — Copie e cole na sua IA`** aparece automaticamente na barra direita das aulas daquele módulo, oferecendo **`Copiar para a IA`** e **`Copiar + MCP`**.
+### Copilot AI nos Módulos
+* Em **Admin Studio → Curso**, clique em **`+ Copilot AI`** / **`Copilot AI`** no cabeçalho de qualquer módulo para cadastrar subtítulo, prompt estruturado em Markdown e vídeo explicativo (com botão **`Pré-visualizar como aluno`**).
+* Quando cadastrado, o card **`COPILOT AI — Copie e cole na sua IA`** aparece automaticamente na barra direita das aulas daquele módulo, oferecendo **`Copiar para a IA`** e **`Copiar + MCP`**.
 
 ### Conectar Claude Code, Codex CLI, Cursor ou Antigravity via MCP
 1. Acesse **`/perfil`** na barra superior, dê um nome para a conexão e marque os cursos autorizados.
@@ -82,8 +82,8 @@ set "ATELIER_OPEN_BROWSER=0"
    * `buscar_conteudo(pergunta, curso=None)` (alias `buscar_trechos`) — busca textual em transcrições, prompts, tarefas e anexos;
    * `ler_aula(aula, pagina=1)` (alias `consultar_aula`) — descrição, transcrição paginada (12k chars), lista de prompts, tarefas, OCR, links e copiloto;
    * `ler_recurso(recurso_id)` — lê arquivos de texto anexados (`.txt`, `.md`, `.json`, `.excalidraw`, código-fonte, `.sql`, etc.);
-   * `obter_copiloto(curso, modulo=None)` — retorna o prompt completo do Copiloto IA do módulo/curso + aulas vinculadas;
-   * `preparar_projeto(curso, objetivo, modulo=None)` — agrega Copiloto IA, aulas e trechos relacionados para iniciar projetos no IDE/CLI.
+   * `obter_copiloto(curso, modulo=None)` — retorna o prompt completo do Copilot AI do módulo/curso + aulas vinculadas;
+   * `preparar_projeto(curso, objetivo, modulo=None)` — agrega Copilot AI, aulas e trechos relacionados para iniciar projetos no IDE/CLI.
 
 ---
 

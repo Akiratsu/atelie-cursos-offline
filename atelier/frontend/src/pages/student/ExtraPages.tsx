@@ -824,11 +824,11 @@ export function ProfilePage() {
           </div>
           <div>
             <code className="font-semibold text-[var(--accent)]">obter_copiloto</code> — Prompt
-            completo do Copiloto IA do módulo/curso
+            completo do Copilot AI do módulo/curso
           </div>
           <div>
             <code className="font-semibold text-[var(--accent)]">preparar_projeto</code> — Pacote do
-            Copiloto IA + trechos relacionados ao objetivo
+            Copilot AI + trechos relacionados ao objetivo
           </div>
         </div>
       </section>

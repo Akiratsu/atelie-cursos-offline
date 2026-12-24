@@ -465,7 +465,7 @@ function SortableModuleCard({
           )}
           {module.copilot.trim() && (
             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-              <Sparkles className="h-3 w-3" /> Copiloto IA ativo
+              <Sparkles className="h-3 w-3" /> Copilot AI ativo
             </span>
           )}
         </div>
@@ -484,14 +484,14 @@ function SortableModuleCard({
                   ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
                   : 'border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white'
             }`}
-            title="Configurar comando / prompt do Copiloto IA deste módulo"
+            title="Configurar comando / prompt do Copilot AI deste módulo"
           >
             <Sparkles className="h-3.5 w-3.5" />
             {editMode === 'copiloto'
               ? 'Fechar Copiloto'
               : module.copilot.trim()
-                ? 'Copiloto IA'
-                : '+ Copiloto IA'}
+                ? 'Copilot AI'
+                : '+ Copilot AI'}
           </button>
           <button
             type="button"
@@ -540,10 +540,10 @@ function SortableModuleCard({
             <div>
               <h4 className="flex items-center gap-1.5 text-sm font-bold text-[var(--ink)]">
                 <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                Copiloto IA desta Sessão / Módulo
+                Copilot AI desta Sessão / Módulo
               </h4>
               <p className="text-xs text-[var(--muted)]">
-                Este prompt aparece no card &ldquo;Copiloto IA&rdquo; do player e fica disponível via MCP local (ferramenta <code>obter_copiloto</code>).
+                Este prompt aparece no card &ldquo;Copilot AI&rdquo; do player e fica disponível via MCP local (ferramenta <code>obter_copiloto</code>).
               </p>
             </div>
             {copilot.trim() && (
@@ -560,7 +560,7 @@ function SortableModuleCard({
 
           <label className="block space-y-1">
             <span className="text-xs font-semibold text-[var(--muted)]">
-              Subtítulo / Entregável (exibido no cabeçalho do modal Copiloto IA)
+              Subtítulo / Entregável (exibido no cabeçalho do modal Copilot AI)
             </span>
             <input
               type="text"
@@ -587,7 +587,7 @@ function SortableModuleCard({
           <div className="space-y-2">
             <DropzoneField
               label="Vídeo explicando como usar este Copiloto (opcional)"
-              hint="Aparece recolhível dentro do modal Copiloto IA do aluno"
+              hint="Aparece recolhível dentro do modal Copilot AI do aluno"
               accept="video/*,.mp4,.webm,.mov"
               files={copilotVideoFiles}
               onFilesChange={(f) => {
@@ -613,7 +613,7 @@ function SortableModuleCard({
               className="inline-flex items-center gap-1 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              Salvar Copiloto IA
+              Salvar Copilot AI
             </button>
           </div>
         </form>

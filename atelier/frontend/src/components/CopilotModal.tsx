@@ -69,7 +69,7 @@ export function CopilotModal({
               <Sparkles className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-[var(--ink)]">Copiloto IA: {title}</h2>
+              <h2 className="text-base font-bold text-[var(--ink)]">Copilot AI: {title}</h2>
               {subtitle && (
                 <p className="mt-0.5 line-clamp-2 text-xs text-[var(--muted)]">{subtitle}</p>
               )}

@@ -422,7 +422,7 @@ MCP_TOOL_SPECS = [
     },
     {
         "name": "obter_copiloto",
-        "description": "Leia o prompt completo do Copiloto IA de um módulo (ou curso) junto às aulas e recursos para execução via MCP.",
+        "description": "Leia o prompt completo do Copilot AI de um módulo (ou curso) junto às aulas e recursos para execução via MCP.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -434,7 +434,7 @@ MCP_TOOL_SPECS = [
     },
     {
         "name": "preparar_projeto",
-        "description": "Prepare um projeto usando o Copiloto IA do curso/módulo, prompts das aulas e trechos relacionados.",
+        "description": "Prepare um projeto usando o Copilot AI do curso/módulo, prompts das aulas e trechos relacionados.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -532,14 +532,14 @@ def ler_recurso(recurso_id: int) -> dict:
 
 @server.tool()
 def obter_copiloto(curso: int, modulo: int | None = None) -> dict:
-    """Leia o prompt completo do Copiloto IA de um módulo (ou curso) junto às aulas e recursos para execução via MCP."""
+    """Leia o prompt completo do Copilot AI de um módulo (ou curso) junto às aulas e recursos para execução via MCP."""
     with access() as (db, connection):
         return _tool_obter_copiloto(db, connection, curso=curso, modulo=modulo)
 
 
 @server.tool()
 def preparar_projeto(curso: int, objetivo: str, modulo: int | None = None) -> dict:
-    """Prepare um projeto usando o Copiloto IA do curso/módulo, prompts das aulas e trechos relacionados."""
+    """Prepare um projeto usando o Copilot AI do curso/módulo, prompts das aulas e trechos relacionados."""
     with access() as (db, connection):
         return _tool_preparar_projeto(db, connection, curso=curso, objetivo=objetivo, modulo=modulo)
 

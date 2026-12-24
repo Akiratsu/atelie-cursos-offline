@@ -465,7 +465,7 @@ export function LessonPage() {
               </div>
               <div>
                 <p className="text-xs font-bold tracking-wide text-[var(--ink)] uppercase">
-                  Copiloto IA
+                  Copilot AI
                 </p>
                 <p className="text-[11px] text-[var(--muted)]">Copie e cole na sua IA</p>
               </div>
@@ -480,7 +480,7 @@ export function LessonPage() {
           >
             <span className="flex items-center gap-2 font-semibold">
               <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-              Configurar Copiloto IA deste módulo
+              Configurar Copilot AI deste módulo
             </span>
             <Settings className="h-3.5 w-3.5" />
           </Link>
