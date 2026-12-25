@@ -31,7 +31,7 @@ from uuid import uuid4
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, UnidentifiedImageError
 
-from app_state import MEDIA
+import app_state
 
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 OPENROUTER_DEFAULT_IMAGE_MODEL = "google/gemini-2.5-flash-image"
@@ -984,14 +984,16 @@ def generate_cover_bytes(
     raise ValueError("Endpoint compatível não retornou imagem.")
 
 
-def save_generated_cover_webp(raw_bytes: bytes, orientation: str) -> str:
+def save_generated_cover_webp(raw_bytes: bytes, orientation: str, media_dir=None) -> str:
     size = _final_size(orientation)
+    dest_dir = media_dir if media_dir is not None else app_state.MEDIA
     try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
         with Image.open(io.BytesIO(raw_bytes)) as img:
             img.verify()
         with Image.open(io.BytesIO(raw_bytes)) as img:
             fitted = ImageOps.fit(img.convert("RGB"), size, Image.Resampling.LANCZOS)
-            target = (MEDIA / f"{uuid4().hex}.webp").resolve()
+            target = (dest_dir / f"{uuid4().hex}.webp").resolve()
             fitted.save(target, format="WEBP", quality=90)
             return str(target)
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:

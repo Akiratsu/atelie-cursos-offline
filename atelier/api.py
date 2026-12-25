@@ -1219,19 +1219,23 @@ def api_generate_target_cover():
                 model=model,
                 base_url=base_url,
             )
-        saved_path = save_generated_cover_webp(raw_bytes, orientation)
+        saved_path = save_generated_cover_webp(raw_bytes, orientation, media_dir=MEDIA)
         old_path = row[column]
         with db() as connection:
             connection.execute(f"UPDATE {table} SET {column}=? WHERE id=?", (saved_path, target_id))
             cleanup_orphaned_media(connection, [old_path])
             try:
                 if kind == "course":
+                    consolidate_course_assets(connection, target_id, DATA, MEDIA)
                     write_course_manifest(connection, target_id, media_dir=MEDIA)
                 elif kind == "module":
+                    consolidate_course_assets(connection, row["course"], DATA, MEDIA)
                     write_course_manifest(connection, row["course"], media_dir=MEDIA)
                 elif kind == "formation":
+                    consolidate_formation_assets(connection, target_id, DATA, MEDIA)
                     write_formation_manifest(connection, target_id, media_dir=MEDIA)
                 elif kind == "trail":
+                    consolidate_formation_assets(connection, row["formation"], DATA, MEDIA)
                     write_formation_manifest(connection, row["formation"], media_dir=MEDIA)
             except OSError:
                 pass
@@ -3050,9 +3054,12 @@ def api_add_lesson_resources(lesson_id):
     with staged_uploads(), db() as connection:
         ensure_course_folder(connection, lesson_row["course"], DATA, MEDIA)
         course_row = connection.execute("SELECT * FROM courses WHERE id=?", (lesson_row["course"],)).fetchone()
+        ext_att_dir = None
+        if course_row and course_row["source_folder"] and is_external_folder(course_row["source_folder"], connection, DATA, MEDIA):
+            ext_att_dir = get_external_course_shadow_dir(connection, lesson_row["course"], DATA, MEDIA, create=True)
         for item in files:
             target, res_title = store_lesson_attachment_in_course_folder(
-                item, lesson_row, course_row, MEDIA
+                item, lesson_row, course_row, MEDIA, target_dir_override=ext_att_dir
             )
             if not target:
                 target = save_attachment(item)

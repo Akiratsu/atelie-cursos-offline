@@ -2370,6 +2370,86 @@ class SubtitleStudioFlow(unittest.TestCase):
                 meta = json.loads((matching_dirs_2[0] / "_curso_meta.json").read_text(encoding="utf-8"))
                 self.assertEqual(meta["titulo_original"], second_title)
 
+    def test_external_course_assets_and_attachments_stay_in_acervo(self):
+        import base64
+        import io
+        from PIL import Image
+        import fs_sync
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            _, client, headers = self._boot_client(data)
+
+            ext_dir = root / "TorrentExt"
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            (ext_dir / "01 Intro.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+            f_res = client.post("/api/admin/formations", json={"title": "Desenho"}, headers=headers)
+            fid = f_res.get_json()["id"]
+            t_res = client.post("/api/admin/trails", json={"formation": fid, "title": "Geral"}, headers=headers)
+            tid = t_res.get_json()["id"]
+
+            from app import app as _flask_app
+            import app_state as _as
+            with _flask_app.app_context():
+                conn = _as.db()
+                cid, _, _ = fs_sync._upsert_course_from_disk(conn, ext_dir, tid, _as.MEDIA)
+                lid = conn.execute("SELECT id FROM lessons WHERE course=? LIMIT 1", (cid,)).fetchone()["id"]
+                conn.commit()
+                acervo_root = fs_sync.get_acervo_root(conn, _as.DATA, _as.MEDIA)
+
+            # 1) Generate AI cover -> must live in Acervo/_Externos/.../_atelier_assets/, NEVER in ext_dir
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 96), (20, 120, 90)).save(buf, format="PNG")
+            data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            cov = client.post(
+                "/api/admin/covers/generate-target",
+                json={"kind": "course", "target_id": cid, "field": "cover", "preview_data_url": data_url},
+                headers=headers,
+            )
+            self.assertEqual(cov.status_code, 200)
+            self.assertFalse((ext_dir / "_atelier_assets").exists())
+            self.assertFalse((ext_dir / "_curso_meta.json").exists())
+
+            with _flask_app.app_context():
+                conn = _as.db()
+                crow = conn.execute("SELECT cover FROM courses WHERE id=?", (cid,)).fetchone()
+                self.assertTrue(fs_sync.is_under_dir(crow["cover"], acervo_root / fs_sync.EXTERNAL_SHADOW_DIR_NAME))
+                self.assertTrue(Path(crow["cover"]).is_file())
+
+            # 2) Upload a lesson attachment -> must go into Acervo/_Externos/, NEVER into ext_dir
+            att_res = client.post(
+                f"/api/admin/lessons/{lid}/resources",
+                data={"assets": (io.BytesIO(b"%PDF-1.4 fake"), "guia.pdf")},
+                content_type="multipart/form-data",
+                headers=headers,
+            )
+            self.assertEqual(att_res.status_code, 201)
+            self.assertEqual(list(ext_dir.glob("*.pdf")), [])
+            with _flask_app.app_context():
+                conn = _as.db()
+                rrow = conn.execute("SELECT path FROM resources WHERE lesson=?", (lid,)).fetchone()
+                self.assertTrue(fs_sync.is_under_dir(rrow["path"], acervo_root / fs_sync.EXTERNAL_SHADOW_DIR_NAME))
+                self.assertTrue(Path(rrow["path"]).is_file())
+
+            # 3) Legacy asset sitting in <ext_dir>/_atelier_assets/ -> migrated (copied) into Acervo/_Externos/
+            legacy_assets = ext_dir / "_atelier_assets"
+            legacy_assets.mkdir(parents=True, exist_ok=True)
+            legacy_hcover = legacy_assets / "course_hcover.webp"
+            Image.new("RGB", (96, 64), (180, 60, 40)).save(legacy_hcover, format="WEBP")
+            with _flask_app.app_context():
+                conn = _as.db()
+                conn.execute("UPDATE courses SET horizontal_cover=? WHERE id=?", (str(legacy_hcover), cid))
+                conn.commit()
+                fs_sync.consolidate_course_assets(conn, cid, _as.DATA, _as.MEDIA)
+                new_hcover = conn.execute("SELECT horizontal_cover FROM courses WHERE id=?", (cid,)).fetchone()["horizontal_cover"]
+                self.assertTrue(fs_sync.is_under_dir(new_hcover, acervo_root / fs_sync.EXTERNAL_SHADOW_DIR_NAME))
+                self.assertTrue(Path(new_hcover).is_file())
+                # Original external file is untouched (read-only safety for torrent seeding)
+                self.assertTrue(legacy_hcover.is_file())
+
     def test_gpu_hardware_selection_and_endpoints(self):
         import gpu_backend as gb
 

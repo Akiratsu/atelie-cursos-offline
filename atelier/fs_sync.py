@@ -514,6 +514,39 @@ def get_external_course_shadow_dir(
     return shadow
 
 
+def get_external_formation_shadow_dir(
+    connection,
+    formation_id: int,
+    data_dir: Path,
+    media_dir: Path | None = None,
+    *,
+    create: bool = False,
+) -> Path | None:
+    """Return the writable Acervo shadow folder for a formation whose folder sits outside Acervo."""
+    frow = connection.execute("SELECT id, title, uid FROM formations WHERE id=?", (formation_id,)).fetchone()
+    if not frow:
+        return None
+    resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir or (Path(data_dir) / "arquivos")))))
+    acervo_root = get_acervo_root(connection, data_dir, resolved_media)
+    f_uid_short = re.sub(r"[^a-zA-Z0-9]", "", str(frow["uid"] or ""))[:8] or f"f{int(formation_id)}"
+    f_slug = _sanitize_fs_name(frow["title"] or f"Formacao {formation_id}", f"Formacao {formation_id}")[:60].strip(". ")
+    ext_root = acervo_root / EXTERNAL_SHADOW_DIR_NAME
+    shadow = ext_root / f"Formacao - {f_slug} [{f_uid_short}]"
+    if not os.path.isdir(win_long_path(shadow)) and os.path.isdir(win_long_path(ext_root)):
+        suffix = f" [{f_uid_short}]"
+        try:
+            with os.scandir(win_long_path(ext_root)) as entries:
+                for entry in entries:
+                    if entry.is_dir() and entry.name.startswith("Formacao - ") and entry.name.endswith(suffix):
+                        shadow = ext_root / entry.name
+                        break
+        except OSError:
+            pass
+    if create:
+        os.makedirs(win_long_path(shadow), exist_ok=True)
+    return shadow
+
+
 def get_acervo_root(connection, data_dir: Path, media_dir: Path | None = None) -> Path:
     resolved_media = Path(os.path.abspath(strip_win_long_prefix(str(media_dir or (Path(data_dir) / "arquivos")))))
     row = connection.execute("SELECT value FROM platform_settings WHERE key='acervo_root'").fetchone()
@@ -1740,9 +1773,13 @@ def store_lesson_attachment_in_course_folder(
     lesson_row,
     course_row,
     media_dir: Path,
+    *,
+    target_dir_override: Path | None = None,
 ) -> tuple[str, str]:
     """Save an uploaded attachment directly next to the lesson's video if folder-backed.
 
+    For external courses, pass target_dir_override pointing to Acervo/_Externos/<course>/ so the
+    external folder is never modified.
     Returns (stored_path, display_title). Returns ('', '') if no course folder is linked.
     """
     raw_name = Path(file_storage.filename or "anexo").name
@@ -1768,6 +1805,12 @@ def store_lesson_attachment_in_course_folder(
         if os.path.isdir(win_long_path(cf)):
             target_dir = cf
             pos = int(lesson_row["position"] or 1) if lesson_row else 1
+            prefix = f"{pos:02d} - "
+
+    if target_dir_override is not None:
+        target_dir = Path(os.path.abspath(strip_win_long_prefix(str(target_dir_override))))
+        if not prefix and lesson_row:
+            pos = int(lesson_row["position"] or 1)
             prefix = f"{pos:02d} - "
 
     if target_dir is None:
@@ -2116,11 +2159,9 @@ def write_formation_manifest(connection, formation_id: int, media_dir: Path | No
     try:
         from app_state import DATA as _APP_DATA
         if is_external_folder(fdir, connection, _APP_DATA, resolved_media):
-            acervo_root = get_acervo_root(connection, _APP_DATA, resolved_media)
-            f_uid_short = re.sub(r"[^a-zA-Z0-9]", "", str(frow["uid"] or ""))[:8] or f"f{int(formation_id)}"
-            f_slug = _sanitize_fs_name(frow["title"] or f"Formacao {formation_id}", f"Formacao {formation_id}")[:60].strip(". ")
-            manifest_fdir = acervo_root / EXTERNAL_SHADOW_DIR_NAME / f"Formacao - {f_slug} [{f_uid_short}]"
-            os.makedirs(win_long_path(manifest_fdir), exist_ok=True)
+            shadow_fdir = get_external_formation_shadow_dir(connection, formation_id, _APP_DATA, resolved_media, create=True)
+            if shadow_fdir is not None:
+                manifest_fdir = shadow_fdir
     except Exception:
         pass
 
@@ -2554,34 +2595,45 @@ def _consolidate_media_asset_to_folder(
     folder: Path,
     asset_name: str,
     media_dir: Path,
+    *,
+    external_source_dir: Path | None = None,
 ) -> int:
-    """Move a cover/asset file currently sitting in media_dir into <folder>/_atelier_assets/ cleanly."""
-    if not cur_path or not is_under_dir(cur_path, media_dir):
+    """Move a cover/asset file from media_dir into <folder>/_atelier_assets/, or copy out of a legacy external _atelier_assets/."""
+    if not cur_path:
+        return 0
+    in_media = is_under_dir(cur_path, media_dir)
+    in_ext_assets = (
+        external_source_dir is not None
+        and is_under_dir(cur_path, external_source_dir / ASSETS_DIR_NAME)
+        and not is_under_dir(cur_path, folder)
+    )
+    if not in_media and not in_ext_assets:
         return 0
     src = Path(os.path.abspath(strip_win_long_prefix(cur_path)))
     if not os.path.isfile(win_long_path(src)):
         return 0
     dest = folder / ASSETS_DIR_NAME / f"{asset_name}{src.suffix.lower() or '.webp'}"
-    # Only move (instead of copying) if no other row references this exact source path
+    # Only move (instead of copying) if inside media_dir and no other row references this exact source path
     refs = 0
-    src_k = norm_path_key(src)
-    for tbl, cols in (
-        ("formations", ("cover", "mobile_cover")),
-        ("trails", ("cover",)),
-        ("courses", ("cover", "horizontal_cover", "copilot_video")),
-        ("modules", ("cover", "copilot_video")),
-    ):
-        for c_name in cols:
-            for r in connection.execute(f"SELECT id, {c_name} AS v FROM {tbl} WHERE {c_name}<>''").fetchall():
-                if not (tbl == table and c_name == col and r["id"] == row_id):
-                    if norm_path_key(r["v"]) == src_k:
-                        refs += 1
-    if refs == 0:
+    if in_media:
+        src_k = norm_path_key(src)
+        for tbl, cols in (
+            ("formations", ("cover", "mobile_cover")),
+            ("trails", ("cover",)),
+            ("courses", ("cover", "horizontal_cover", "copilot_video")),
+            ("modules", ("cover", "copilot_video")),
+        ):
+            for c_name in cols:
+                for r in connection.execute(f"SELECT id, {c_name} AS v FROM {tbl} WHERE {c_name}<>''").fetchall():
+                    if not (tbl == table and c_name == col and r["id"] == row_id):
+                        if norm_path_key(r["v"]) == src_k:
+                            refs += 1
+    if in_media and refs == 0:
         final_path = _move_file_into(src, dest)
     else:
         os.makedirs(win_long_path(dest.parent), exist_ok=True)
-        final_path = dest if os.path.exists(win_long_path(dest)) else dest
-        if not os.path.exists(win_long_path(final_path)):
+        final_path = dest
+        if norm_path_key(src) != norm_path_key(final_path):
             with open(win_long_path(src), "rb") as rf, open(win_long_path(final_path), "wb") as wf:
                 shutil.copyfileobj(rf, wf)
     connection.execute(f"UPDATE {table} SET {col}=? WHERE id=?", (str(final_path), row_id))
@@ -2589,7 +2641,7 @@ def _consolidate_media_asset_to_folder(
 
 
 def consolidate_formation_assets(connection, formation_id: int, data_dir: Path, media_dir: Path) -> int:
-    """Move a formation's (and its trails') covers out of dados/arquivos/ straight into its Explorer _atelier_assets/ folder."""
+    """Move a formation's (and its trails') covers out of dados/arquivos/ into its _atelier_assets/ (shadow in Acervo/_Externos/ for external folders)."""
     resolved_media = Path(_canon_abs_path(media_dir))
     resolved_data = Path(_canon_abs_path(data_dir))
     f = connection.execute("SELECT * FROM formations WHERE id=?", (formation_id,)).fetchone()
@@ -2598,24 +2650,31 @@ def consolidate_formation_assets(connection, formation_id: int, data_dir: Path, 
     fdir = ensure_formation_folder(connection, formation_id, resolved_data, resolved_media)
     if not fdir:
         return 0
+    ext_src: Path | None = None
+    asset_dir = fdir
+    if is_external_folder(fdir, connection, resolved_data, resolved_media):
+        shadow_fdir = get_external_formation_shadow_dir(connection, formation_id, resolved_data, resolved_media, create=True)
+        if shadow_fdir is not None:
+            asset_dir = shadow_fdir
+            ext_src = fdir
     moved = 0
     moved += _consolidate_media_asset_to_folder(
-        connection, "formations", "cover", f["id"], f["cover"] or "", fdir, "formation_cover", resolved_media
+        connection, "formations", "cover", f["id"], f["cover"] or "", asset_dir, "formation_cover", resolved_media, external_source_dir=ext_src
     )
     moved += _consolidate_media_asset_to_folder(
-        connection, "formations", "mobile_cover", f["id"], f["mobile_cover"] or "", fdir, "formation_mobile_cover", resolved_media
+        connection, "formations", "mobile_cover", f["id"], f["mobile_cover"] or "", asset_dir, "formation_mobile_cover", resolved_media, external_source_dir=ext_src
     )
     for tr in connection.execute("SELECT id, kind, cover FROM trails WHERE formation=?", (formation_id,)).fetchall():
         if (tr["cover"] or "").strip():
             prefix = "trilha" if (tr["kind"] or "catalog") == "trilha" else "grupo"
             moved += _consolidate_media_asset_to_folder(
-                connection, "trails", "cover", tr["id"], tr["cover"], fdir, f"{prefix}_{tr['id']}_cover", resolved_media
+                connection, "trails", "cover", tr["id"], tr["cover"], asset_dir, f"{prefix}_{tr['id']}_cover", resolved_media, external_source_dir=ext_src
             )
     return moved
 
 
 def consolidate_course_assets(connection, course_id: int, data_dir: Path, media_dir: Path) -> int:
-    """Move a course's (and its modules') covers/copilot videos out of dados/arquivos/ straight into _atelier_assets/."""
+    """Move a course's (and its modules') covers/copilot videos out of dados/arquivos/ into _atelier_assets/ (shadow in Acervo/_Externos/ for external folders)."""
     resolved_media = Path(_canon_abs_path(media_dir))
     resolved_data = Path(_canon_abs_path(data_dir))
     c = connection.execute("SELECT * FROM courses WHERE id=?", (course_id,)).fetchone()
@@ -2624,22 +2683,29 @@ def consolidate_course_assets(connection, course_id: int, data_dir: Path, media_
     cdir = ensure_course_folder(connection, course_id, resolved_data, resolved_media)
     if not cdir:
         return 0
+    ext_src: Path | None = None
+    asset_dir = cdir
+    if is_external_folder(cdir, connection, resolved_data, resolved_media):
+        shadow_cdir = get_external_course_shadow_dir(connection, course_id, resolved_data, resolved_media, create=True)
+        if shadow_cdir is not None:
+            asset_dir = shadow_cdir
+            ext_src = cdir
     moved = 0
     moved += _consolidate_media_asset_to_folder(
-        connection, "courses", "cover", c["id"], c["cover"] or "", cdir, "course_cover", resolved_media
+        connection, "courses", "cover", c["id"], c["cover"] or "", asset_dir, "course_cover", resolved_media, external_source_dir=ext_src
     )
     moved += _consolidate_media_asset_to_folder(
-        connection, "courses", "horizontal_cover", c["id"], c["horizontal_cover"] or "", cdir, "course_hcover", resolved_media
+        connection, "courses", "horizontal_cover", c["id"], c["horizontal_cover"] or "", asset_dir, "course_hcover", resolved_media, external_source_dir=ext_src
     )
     moved += _consolidate_media_asset_to_folder(
-        connection, "courses", "copilot_video", c["id"], c["copilot_video"] or "", cdir, "course_copilot", resolved_media
+        connection, "courses", "copilot_video", c["id"], c["copilot_video"] or "", asset_dir, "course_copilot", resolved_media, external_source_dir=ext_src
     )
     for mod in connection.execute("SELECT id, cover, copilot_video FROM modules WHERE course=?", (course_id,)).fetchall():
         moved += _consolidate_media_asset_to_folder(
-            connection, "modules", "cover", mod["id"], mod["cover"] or "", cdir, f"module_{mod['id']}_cover", resolved_media
+            connection, "modules", "cover", mod["id"], mod["cover"] or "", asset_dir, f"module_{mod['id']}_cover", resolved_media, external_source_dir=ext_src
         )
         moved += _consolidate_media_asset_to_folder(
-            connection, "modules", "copilot_video", mod["id"], mod["copilot_video"] or "", cdir, f"module_{mod['id']}_copilot", resolved_media
+            connection, "modules", "copilot_video", mod["id"], mod["copilot_video"] or "", asset_dir, f"module_{mod['id']}_copilot", resolved_media, external_source_dir=ext_src
         )
     return moved
 
@@ -2954,18 +3020,7 @@ def sync_all_manifests(connection, media_dir: Path, data_dir: Path | None = None
             continue
         fdir = ensure_formation_folder(connection, f["id"], resolved_data, resolved_media)
         if fdir:
-            files_consolidated += _consolidate_media_asset_to_folder(
-                connection, "formations", "cover", f["id"], f["cover"] or "", fdir, "formation_cover", resolved_media
-            )
-            files_consolidated += _consolidate_media_asset_to_folder(
-                connection, "formations", "mobile_cover", f["id"], f["mobile_cover"] or "", fdir, "formation_mobile_cover", resolved_media
-            )
-            for tr in connection.execute("SELECT id, kind, cover FROM trails WHERE formation=?", (f["id"],)).fetchall():
-                if (tr["cover"] or "").strip():
-                    prefix = "trilha" if (tr["kind"] or "catalog") == "trilha" else "grupo"
-                    files_consolidated += _consolidate_media_asset_to_folder(
-                        connection, "trails", "cover", tr["id"], tr["cover"], fdir, f"{prefix}_{tr['id']}_cover", resolved_media
-                    )
+            files_consolidated += consolidate_formation_assets(connection, f["id"], resolved_data, resolved_media)
 
     courses = connection.execute("SELECT * FROM courses ORDER BY position, id").fetchall()
     for c in courses:
@@ -2974,24 +3029,7 @@ def sync_all_manifests(connection, media_dir: Path, data_dir: Path | None = None
             warnings.append(f"Curso '{c['title']}' não pôde ter pasta física criada.")
             continue
 
-        files_consolidated += _consolidate_media_asset_to_folder(
-            connection, "courses", "cover", c["id"], c["cover"] or "", cdir, "course_cover", resolved_media
-        )
-        files_consolidated += _consolidate_media_asset_to_folder(
-            connection, "courses", "horizontal_cover", c["id"], c["horizontal_cover"] or "", cdir, "course_hcover", resolved_media
-        )
-        files_consolidated += _consolidate_media_asset_to_folder(
-            connection, "courses", "copilot_video", c["id"], c["copilot_video"] or "", cdir, "course_copilot", resolved_media
-        )
-
-        # Move module covers & copilot_videos if sitting in media_dir
-        for mod in connection.execute("SELECT id, cover, copilot_video FROM modules WHERE course=?", (c["id"],)).fetchall():
-            files_consolidated += _consolidate_media_asset_to_folder(
-                connection, "modules", "cover", mod["id"], mod["cover"] or "", cdir, f"module_{mod['id']}_cover", resolved_media
-            )
-            files_consolidated += _consolidate_media_asset_to_folder(
-                connection, "modules", "copilot_video", mod["id"], mod["copilot_video"] or "", cdir, f"module_{mod['id']}_copilot", resolved_media
-            )
+        files_consolidated += consolidate_course_assets(connection, c["id"], resolved_data, resolved_media)
 
         lessons = connection.execute(
             "SELECT id, video, transcript FROM lessons WHERE course=? ORDER BY position, id",
