@@ -453,7 +453,7 @@ export function VideoPlayer({
         }}
         className="atelie-player"
         style={playerStyle}
-        hotkeys="noarrowleft noarrowright"
+        hotkeys="nospace nok noj nol noarrowleft noarrowright"
       >
         <video
           slot="media"

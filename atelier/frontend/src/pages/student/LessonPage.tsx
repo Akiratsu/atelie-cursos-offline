@@ -280,18 +280,32 @@ export function LessonPage() {
         setCopyPopup(null);
         return;
       }
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
       const vid = videoRef.current;
       if (!vid) return;
-      if (e.key === ' ' || e.key.toLowerCase() === 'k') {
+      const keyLower = e.key.toLowerCase();
+      if (e.key === ' ' || keyLower === 'k') {
+        if (
+          e.key === ' ' &&
+          target?.closest(
+            'button, a, summary, [role="button"], media-play-button, media-seek-backward-button, media-seek-forward-button, media-mute-button, media-fullscreen-button, media-pip-button, media-playback-rate-button, media-time-range, media-volume-range',
+          )
+        ) {
+          return;
+        }
         e.preventDefault();
+        if (e.repeat) return;
         if (vid.paused) void vid.play();
         else vid.pause();
-      } else if (e.key === 'ArrowLeft' || e.key.toLowerCase() === 'j') {
+      } else if (e.key === 'ArrowLeft' || keyLower === 'j') {
         e.preventDefault();
         vid.currentTime = Math.max(0, vid.currentTime - 10);
-      } else if (e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') {
+      } else if (e.key === 'ArrowRight' || keyLower === 'l') {
         e.preventDefault();
         vid.currentTime = Math.min(vid.duration || 0, vid.currentTime + 10);
       }
